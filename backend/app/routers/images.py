@@ -1,13 +1,12 @@
 import asyncio
 import json
-import re
 from typing import Literal
 
 import aiodocker
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.services import imagecopy
+from app.services import hostenv, imagecopy
 from app.services.conflicts import docker_message, safe_start
 from app.services.containers import PROJECT_LABEL
 from app.services.docker_client import get_docker, query_json
@@ -17,12 +16,9 @@ from app.services.helper import HELPER_LABEL
 router = APIRouter(prefix="/images", tags=["images"])
 
 
-_SYSTEM_REPOS = ("rancher/", "ghcr.io/rancher-sandbox/rancher-desktop/")
-
-
 def is_system(repo: str, labels: dict) -> bool:
     """Rancher/k8s plumbing and extension images; hidden by default (like Docker Desktop)."""
-    return repo.startswith(_SYSTEM_REPOS) or "com.docker.desktop.extension.api.version" in labels
+    return repo.startswith(hostenv.SYSTEM_IMAGE_REPOS) or hostenv.EXTENSION_LABEL in labels
 
 
 def split_ref(ref: str) -> tuple[str, str]:
@@ -158,15 +154,9 @@ async def delete_image(ref: str, force: bool = False):
 
 # ---- Run -------------------------------------------------------------------------------------
 
-_WIN_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
-
-
 def host_path(p: str) -> str:
-    r"""Rancher (WSL) exposes Windows drives at /mnt/<drive>: 'C:\x\y' -> '/mnt/c/x/y'."""
-    m = _WIN_PATH.match(p.strip())
-    if not m or not engines.is_local:
-        return p.strip()
-    return f"/mnt/{m.group(1).lower()}/" + m.group(2).replace("\\", "/")
+    """A bind source typed on the user's computer, as the active engine sees it (Windows drives on the local engine)."""
+    return hostenv.engine_path(p) if engines.is_local else p.strip()
 
 
 class PortSpec(BaseModel):

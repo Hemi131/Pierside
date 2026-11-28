@@ -1,0 +1,49 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Pierside",
+  "identifier": "dev.pierside.desktop",
+  "build": {
+    "frontendDist": "../splash"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "appimage", "deb"],
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico", "icons/icon.png"],
+    "externalBin": ["binaries/pierside-mcp-setup"],
+    "resources": { "licenses/": "licenses/" },
+    "publisher": "Pierside",
+    "homepage": "https://pierside.dev",
+    "license": "Apache-2.0",
+    "category": "DeveloperTool",
+    "shortDescription": "Desktop UI for your Docker engines, local and over SSH, with an MCP server for AI assistants",
+    "longDescription": "Pierside is a desktop for all your Docker engines, on your machine and on your servers over SSH: containers, Compose, Swarm, files, logs and shell, with an MCP server for AI assistants. Familiar if you come from Docker Desktop.",
+    "copyright": "Copyright 2026 The Pierside Authors",
+    "createUpdaterArtifacts": false,
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFFM0U1RTY1QUFDRkY0N0EKUldSNjlNK3FaVjQrSGtLMGZLQ3VqS2haU1FJbWprYkZQaVdkWmJta09CUUNreHRpdXpubWJzQUkK",
+      "endpoints": ["https://github.com/Hemi131/Pierside/releases/latest/download/latest.json"],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

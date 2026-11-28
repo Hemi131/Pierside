@@ -44,6 +44,7 @@ import { useFeedback } from "../../components/Feedback";
 import { MONO } from "../../theme";
 import { EngineColorPicker } from "../../components/EngineColor";
 import { activateEngine, cancelSwitch, EngineEntry, EngineList, switchFailed, updateEngine, useSwitching } from "./engineApi";
+import { hostInfo } from "../../hooks/useHostInfo";
 
 interface ProbeResult {
   hostKey: string;
@@ -399,7 +400,7 @@ export function EnginesView() {
     <>
       <PageHeader
         title="Engines"
-        subtitle="Manage the local Rancher Desktop engine and remote Docker hosts over SSH. Every view shows the active engine."
+        subtitle={`Manage the local ${hostInfo().engineLabel ? `${hostInfo().engineLabel} ` : ""}engine and remote Docker hosts over SSH. Every view shows the active engine.`}
         actions={
           <Stack direction="row" spacing={1} alignItems="center">
             {layout.columnsButton}

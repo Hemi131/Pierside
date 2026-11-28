@@ -22,6 +22,7 @@ import time
 import aiodocker
 import aiohttp
 
+from app.services import hostenv
 from app.services.engines import DATA_DIR, LOCAL_URL
 
 log = logging.getLogger("pierside.updates")
@@ -118,12 +119,7 @@ async def version_info() -> dict:
         info["releaseUrl"] = _latest["url"] or RELEASES_PAGE
         me = await _own_container()
         repo, tag = split_ref((me or {}).get("Config", {}).get("Image") or "ghcr.io/hemi131/pierside:latest")
-        if parse_version(tag):
-            # Installed by version: the new tag has never been on this machine, so install pulls it.
-            info["commands"] = [f"rdctl extension uninstall {repo}:{tag}", f"rdctl extension install {repo}:{_latest['version']}"]
-        else:
-            # A moving tag (latest): Rancher reuses the local image and never pulls, so pull first.
-            info["commands"] = [f"docker pull {repo}:{tag}", f"rdctl extension uninstall {repo}:{tag}", f"rdctl extension install {repo}:{tag}"]
+        info["commands"] = hostenv.update_commands(repo, tag, _latest["version"], versioned=bool(parse_version(tag)))
     return info
 
 

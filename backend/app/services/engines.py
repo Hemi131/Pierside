@@ -26,6 +26,7 @@ from typing import Any
 
 import asyncssh
 
+from app.services import hostenv
 from app.services.store import keep_unreadable, write_json
 
 log = logging.getLogger("pierside.engines")
@@ -458,12 +459,12 @@ class EngineManager:
 
     def active_meta(self) -> dict:
         if self.is_local:
-            return {"id": LOCAL_ID, "name": "Local (Rancher Desktop)", "type": "local", "publicHost": "localhost", "color": self.registry.local_color}
+            return {"id": LOCAL_ID, "name": hostenv.local_engine_name(), "type": "local", "publicHost": "localhost", "color": self.registry.local_color}
         cfg = self.registry.engines[self.registry.active]
         return {"id": cfg.id, "name": cfg.name, "type": "ssh", "publicHost": cfg.publicHost or cfg.host, "target": f"{cfg.user}@{cfg.host}:{cfg.port}", "color": cfg.color}
 
     def list(self) -> list[dict]:
-        local = {"id": LOCAL_ID, "name": "Local (Rancher Desktop)", "type": "local", "active": self.is_local, "color": self.registry.local_color}
+        local = {"id": LOCAL_ID, "name": hostenv.local_engine_name(), "type": "local", "active": self.is_local, "color": self.registry.local_color}
         remote = [{**e.public(), "active": e.id == self.registry.active} for e in self.registry.engines.values()]
         return [local, *sorted(remote, key=lambda e: e["name"].lower())]
 

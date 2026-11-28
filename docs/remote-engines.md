@@ -31,6 +31,8 @@ Give an engine a colour (when adding it, or **Engines → Colour**). While that 
 - the CPU and memory its running containers use (100% is one core);
 - which containers need attention: restarting, unhealthy, dead, or exited with an error in the last hours. Hover a problem to see the containers' names; click it to switch to that engine and open the (first) container's logs.
 
+![Engines at a glance: the local engine and a server over SSH, each with its containers, CPU and memory](images/engines-glance.png)
+
 The page keeps itself up to date while it is open: every 30 seconds by default, or every 10 seconds, minute or 5 minutes, or only when you press **Refresh** (the menu at the top right). **Switch** makes an engine the active one.
 
 ### Watching an engine in the background
@@ -41,7 +43,7 @@ Switch on **Watch in the background** on an engine's card to keep an eye on it w
 - its [alerts](alerts.md) (restart loops, out of memory, unhealthy, failing Swarm services) are shown like the active engine's, with the engine's name;
 - you are told when it can't be reached, and again when it is back.
 
-Pierside keeps a connection to each watched engine open for this. The alerts of every engine are listed under **Recent alerts** on the page, also those that came while no Pierside window was open (until Rancher Desktop is restarted).
+Pierside keeps a connection to each watched engine open for this. The alerts of every engine are listed under **Recent alerts** on the page, also those that came while no Pierside window was open (until Pierside's backend restarts).
 
 ## Server performance
 
@@ -72,14 +74,16 @@ The full list, with the reason for each difference, is in [What works where](wha
 The **Root terminal** switch in the terminal's header opens that server's terminal as root, without a password. It is off by default, remembered per server, and asks before it turns on. A red **root** mark shows while a session really is root.
 
 - **How it works:** Pierside starts a privileged helper container on the server, and the shell enters the server's own namespaces. It is a shell on the server, not in a container. Anyone who may use Docker on a server can already become root there; this makes it one switch.
-- **Not recorded by sudo:** it bypasses the server's sudo rules and sudo log. Use it only if you are allowed to be root on that server.
+- **What it can do:** anything root can do on that server. Pierside doesn't filter commands: `reboot`, `shutdown`, `systemctl stop docker`, loading kernel modules, formatting disks and deleting system files all work. It sees every process and the server's own network. After a `reboot` the engine shows as unreachable until the server is back; after `shutdown` someone has to start the server again.
+- **Not recorded as a login:** it bypasses the server's sudo rules and sudo log, and it doesn't appear in `who`, `last` or the SSH login log, because no SSH or PAM login takes place. The server's Docker records it only as a privileged container plus an exec. Use it only if you are allowed to be root on that server.
 - **When the terminal closes or loses its connection** (network drop, computer asleep, switching engines), the helper is removed and everything started in the session ends, including `tmux`, `screen` and `nohup` jobs. A system upgrade or a migration could be left half done, so start long jobs through the server's service manager (`systemd-run`, `systemctl start`), which keeps them running.
+- **Restarting or stopping Docker ends the session,** because the shell lives in a container. This includes upgrades that restart Docker or containerd. Run those through `systemd-run` too, for example `systemd-run --wait apt-get -y upgrade`.
 - **It needs no SSH terminal,** so it can work where the SSH account isn't allowed one. It does need a privileged container and the `alpine` helper image.
 - **When it isn't possible** (rootless Docker, user namespace remapping, or privileged containers refused), the terminal says why and opens your normal shell, without the root mark.
 - **AI assistants** can't use it.
 
 ## Where credentials are stored
 
-Keys and passwords are stored in Pierside's data volume (`pierside-data`) on your machine and are only used to open the SSH connection. Removing an engine deletes its stored key. Anyone who can use Docker on your machine can read that volume, as they can read any volume.
+Keys and passwords are stored in Pierside's data volume on your local engine (`pierside-app-data` for the desktop app, a volume whose name ends in `pierside-data` for an extension) and are only used to open the SSH connection. Removing an engine deletes its stored key. Anyone who can use Docker on your machine can read that volume, as they can read any volume.
 
-They are stored as they are needed to connect: a password in plain text, a key together with its passphrase. A passphrase therefore doesn't protect the key while it is stored there; nothing inside Rancher Desktop's VM could keep it better. Give Pierside a key of its own (for example `ssh-keygen -t ed25519 -f ~/.ssh/pierside`, added to the server's `authorized_keys`) rather than your personal one, so you can revoke it on its own.
+They are stored as they are needed to connect: a password in plain text, a key together with its passphrase. A passphrase therefore doesn't protect the key while it is stored there; a backend that has to connect on its own, inside a container, couldn't keep it better. Give Pierside a key of its own (for example `ssh-keygen -t ed25519 -f ~/.ssh/pierside`, added to the server's `authorized_keys`) rather than your personal one, so you can revoke it on its own.

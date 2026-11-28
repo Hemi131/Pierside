@@ -8,6 +8,9 @@ services:
     # Lets the backend signal orphaned exec processes (their Pid is a VM-namespace PID).
     # No real privilege gain: the backend already has the docker socket.
     pid: host
+    environment:
+      # Where Pierside runs (backend/app/services/hostenv.py); Pierside's own app sets "app".
+      PIERSIDE_HOST: rancher-extension
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # Remote engine registry + SSH keys (survives reinstalls of the same extension).

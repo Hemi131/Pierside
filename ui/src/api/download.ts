@@ -1,11 +1,12 @@
-import { ApiError, dd, extensionToken, fromDetail } from "./ddclient";
+import { ApiError, fromDetail } from "./ddclient";
+import { host } from "../host";
 import { getWsInfo } from "./ws";
 
 /** Fetch a binary endpoint straight from the backend's TCP port (vm.service can't carry binary) and save it. */
 export async function downloadFromBackend(path: string, filename: string): Promise<void> {
   const info = await getWsInfo();
   const port = info.port;
-  const token = dd ? await extensionToken() : info.token;
+  const token = (await host.token()) || info.token;
   const sep = path.includes("?") ? "&" : "?";
   const res = await fetch(`http://localhost:${port}${path}${sep}token=${encodeURIComponent(token)}`);
   if (!res.ok) {
@@ -41,7 +42,7 @@ export function saveBlob(blob: Blob, filename: string) {
  */
 export async function uploadToBackend(path: string, file: Blob, onProgress?: (sent: number, total: number) => void): Promise<unknown> {
   const info = await getWsInfo();
-  const token = dd ? await extensionToken() : info.token;
+  const token = (await host.token()) || info.token;
   const sep = path.includes("?") ? "&" : "?";
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();

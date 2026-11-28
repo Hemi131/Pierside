@@ -7,6 +7,7 @@ import { useCallback, useSyncExternalStore } from "react";
 import { api, ApiError } from "../api/ddclient";
 import type { Container } from "../api/types";
 import { copyText } from "../utils/format";
+import { isExtensionProject } from "../utils/extension";
 import { RANCHER_WARNING, useFeedback } from "../components/Feedback";
 
 export type ContainerAction = "start" | "stop" | "restart" | "pause" | "unpause" | "kill";
@@ -176,7 +177,7 @@ export function useActions() {
       const ok = await confirm({
         title: "Delete compose project?",
         message: `All ${count} container${count > 1 ? "s" : ""} of "${name}" and its networks will be removed. Volumes are kept.`,
-        warning: name.startsWith("rd-extension-") ? RANCHER_WARNING.extension : undefined,
+        warning: isExtensionProject(name) ? RANCHER_WARNING.extension : undefined,
         confirmLabel: "Delete forever",
         destructive: true,
       });

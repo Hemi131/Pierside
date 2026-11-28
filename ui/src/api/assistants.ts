@@ -4,7 +4,7 @@
  * the assistant's own CLI (`claude mcp add …`), for all the user's projects or for one folder. Only inside
  * Rancher Desktop: the standalone window and the dev server can't run programs on the computer.
  */
-import { dd, inExtension } from "./ddclient";
+import { host } from "../host";
 import { readPref, writePref } from "./prefs";
 
 export type Assistant = "claude" | "devin";
@@ -18,15 +18,14 @@ interface SetupResult {
   found?: Partial<Record<Assistant, string>>;
 }
 
-const binary = () => (dd?.host.platform === "win32" ? "pierside-mcp-setup.exe" : "pierside-mcp-setup");
+const binary = () => (host.platform === "win32" ? "pierside-mcp-setup.exe" : "pierside-mcp-setup");
 
-export const canSetUp = inExtension;
+export const canSetUp = !!host.runHostBinary;
 
 async function setup(args: string[]): Promise<SetupResult> {
-  const host = dd?.extension.host;
-  if (!host) throw new Error("Only inside Rancher Desktop");
+  if (!host.runHostBinary) throw new Error("Only inside Rancher Desktop");
   try {
-    const r = await host.cli.exec(binary(), args);
+    const r = await host.runHostBinary(binary(), args);
     return JSON.parse(r.stdout) as SetupResult;
   } catch (e) {
     // The program always exits 0; an exception means it couldn't be started at all.

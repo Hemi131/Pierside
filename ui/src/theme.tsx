@@ -3,8 +3,10 @@
  * injects `window.__ddMuiV5Themes`, but only with `palette.mode` and a `palette.docker` colour
  * ramp, so switching to it would leave MUI's stock defaults (huge headings, uppercase buttons).
  */
-import { ReactNode, useMemo } from "react";
+import { ReactNode, useEffect, useMemo, useSyncExternalStore } from "react";
 import { createTheme, ThemeOptions, ThemeProvider, useMediaQuery } from "@mui/material";
+import { readPref, writePref } from "./api/prefs";
+import { host } from "./host";
 
 const FONT = `"Roboto", "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
 export const MONO = `"Roboto Mono", "Cascadia Mono", Consolas, "SFMono-Regular", Menlo, monospace`;
@@ -69,8 +71,47 @@ function options(mode: "light" | "dark"): ThemeOptions {
   };
 }
 
+/**
+ * Light / dark: "system" follows what the page's webview reports (Rancher's and Docker Desktop's own
+ * theme setting, the OS for the app and the separate window); the user can fix it in About. Kept with
+ * the other view settings (api/prefs.ts), so each view has its own.
+ */
+export type ThemeChoice = "system" | "light" | "dark";
+const THEME_PREF = "theme";
+
+let choice: ThemeChoice | null = null; // read on first use: the separate window loads its prefs before rendering
+const listeners = new Set<() => void>();
+
+function currentChoice(): ThemeChoice {
+  if (choice === null) {
+    const saved = readPref<string>(THEME_PREF);
+    choice = saved === "light" || saved === "dark" ? saved : "system";
+  }
+  return choice;
+}
+
+export function setThemeChoice(next: ThemeChoice): void {
+  choice = next;
+  writePref(THEME_PREF, next);
+  listeners.forEach((l) => l());
+}
+
+export function useThemeChoice(): ThemeChoice {
+  return useSyncExternalStore(
+    (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    currentChoice,
+  );
+}
+
 export function AppThemeProvider({ children }: { children: ReactNode }) {
+  const chosen = useThemeChoice();
   const prefersDark = useMediaQuery("(prefers-color-scheme: dark)", { noSsr: true });
-  const theme = useMemo(() => createTheme(options(prefersDark ? "dark" : "light")), [prefersDark]);
+  // The app's window frame (title bar) follows too; null gives it back to the system.
+  useEffect(() => host.setWindowTheme?.(chosen === "system" ? null : chosen), [chosen]);
+  const mode = chosen === "system" ? (prefersDark ? "dark" : "light") : chosen;
+  const theme = useMemo(() => createTheme(options(mode)), [mode]);
   return <ThemeProvider theme={theme}>{children}</ThemeProvider>;
 }

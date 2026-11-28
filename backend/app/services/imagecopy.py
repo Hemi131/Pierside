@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 import aiodocker
 
+from app.services import hostenv
 from app.services.docker_client import STREAM_TIMEOUT, get_docker
 from app.services.engines import LOCAL_ID, LOCAL_URL, SOCK_DIR, EngineError, Tunnel, engines
 
@@ -125,7 +126,7 @@ async def start_copy(image: str, target: str) -> dict:
     info = await get_docker().images.inspect(image)  # 404 if missing
     _prune()
     jid = secrets.token_hex(6)
-    target_name = "Local (Rancher Desktop)" if target == LOCAL_ID else engines.registry.engines[target].name
+    target_name = hostenv.local_engine_name() if target == LOCAL_ID else engines.registry.engines[target].name
     job = {
         "id": jid,
         "image": image,

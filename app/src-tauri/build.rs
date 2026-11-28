@@ -1,0 +1,31 @@
+fn main() {
+    // bundle.resources names licenses/, which app/licenses.py fills (gitignored). Tauri refuses a
+    // missing resource folder, so a fresh checkout's `cargo test` / `cargo check` would fail without it.
+    let _ = std::fs::create_dir_all("licenses");
+    // Our own commands get permissions (allow-<name>) so the capabilities grant them per page:
+    // the start screen gets start / status, the backend's UI page the rest. Without an app manifest
+    // they'd be open to every page in the window.
+    tauri_build::try_build(
+        tauri_build::Attributes::new().app_manifest(
+            tauri_build::AppManifest::new().commands(&[
+                "start",
+                "status",
+                "start_engine",
+                "start_installed",
+                "contexts",
+                "use_context",
+                "choose_context",
+                "app_context",
+                "reconnect",
+                "docker_cli",
+                "docker_cli_kill",
+                "run_host_binary",
+                "notifications_available",
+                "app_licenses",
+                "update_check",
+                "update_install",
+            ]),
+        ),
+    )
+    .expect("tauri build");
+}

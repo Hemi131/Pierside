@@ -1,0 +1,33 @@
+[package]
+name = "pierside-app"
+# 0.0.0 = not a release: the app then runs the :edge backend image unless PIERSIDE_IMAGE says otherwise.
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "pierside_app_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-updater = "2"
+# A second start focuses the running window instead of racing it on the backend container.
+tauri-plugin-single-instance = "2"
+# The window opens where and as large as it was closed.
+tauri-plugin-window-state = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json"] }
+
+# The notification plugin shows notifications in the background and reports success either way; asking
+# the session bus for the notification service first tells the UI when nothing can appear.
+[target.'cfg(target_os = "linux")'.dependencies]
+notify-rust = "4.19"

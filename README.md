@@ -1,41 +1,28 @@
 # Pierside
 
-A Docker Desktop–style container UI for [Rancher Desktop](https://rancherdesktop.io/). It installs as a Rancher Desktop extension and adds a **Pierside** tab where you manage containers, images, volumes and more, on your own machine or on remote servers over SSH.
+**A desktop for all your Docker engines, on your machine and on your servers over SSH.**
+
+Containers, Compose, Swarm, files, logs and shell, with an MCP server for AI assistants. Familiar if you come from Docker Desktop.
 
 **Website and documentation: [pierside.dev](https://pierside.dev)**
-
-Pierside is an independent open-source project. It is not affiliated with Docker, Inc. or SUSE.
 
 ![Containers list grouped by Compose project](docs/images/containers.png)
 
 | Merged Compose logs | Files and code editor |
 |---|---|
 | ![Logs of all services of a Compose project in one stream](docs/images/compose-logs.png) | ![File browser of a container with a config file open in the editor](docs/images/files-editor.png) |
+| **Engines at a glance** | **AI access, with your approval** |
+| ![The local engine and a server over SSH side by side](docs/images/engines-glance.png) | ![Pierside asking before an assistant deletes an image](docs/images/ai-approval.png) |
 
-## Requirements
+## Get Pierside
 
-- Rancher Desktop 1.23 or newer (Windows, macOS or Linux; amd64 or arm64)
-- Container engine set to **dockerd (moby)** in Rancher Desktop's preferences. containerd/nerdctl is not supported.
+| | How | Details |
+|---|---|---|
+| **Desktop app** (recommended) | From the [newest release](https://github.com/Hemi131/Pierside/releases/latest): Windows `Pierside_<version>_x64-setup.exe`, Linux `Pierside_<version>_amd64.AppImage` or `.deb`. Works with Rancher Desktop, Docker Desktop or Docker Engine, and updates itself. | [Desktop app](docs/desktop-app.md) |
+| **Rancher Desktop extension** | `rdctl extension install ghcr.io/hemi131/pierside:latest` | [Rancher Desktop](docs/rancher-desktop.md) |
+| **Docker Desktop extension** | `docker extension install ghcr.io/hemi131/pierside-extension:latest` | [Docker Desktop](docs/docker-desktop.md) |
 
-## Install
-
-```sh
-rdctl extension install ghcr.io/hemi131/pierside:latest
-```
-
-Then open **Pierside** in Rancher Desktop's sidebar. To pin a version, use its number instead of `latest`, for example `ghcr.io/hemi131/pierside:0.1.0`. All versions are listed under [Releases](https://github.com/Hemi131/Pierside/releases); the image itself is on the [package page](https://github.com/Hemi131/Pierside/pkgs/container/pierside).
-
-## Update
-
-Pierside shows **Update available** in its footer when a newer release exists, with the exact commands for your installation. By hand:
-
-```sh
-docker pull ghcr.io/hemi131/pierside:latest
-rdctl extension uninstall ghcr.io/hemi131/pierside:latest
-rdctl extension install ghcr.io/hemi131/pierside:latest
-```
-
-The `docker pull` matters: Rancher Desktop installs from the image already on your machine and does not download a newer `latest` by itself. Your engines, SSH keys and settings are kept. Details in [Install and update](docs/install-and-update.md).
+Not sure which? See [Choose how to run Pierside](docs/install.md). All three are the same Pierside with the same version number. macOS: the extensions work there; the app isn't available for macOS yet.
 
 ## What it does
 
@@ -47,18 +34,18 @@ The `docker pull` matters: Rancher Desktop installs from the image already on yo
 - **Volumes and networks:** create, inspect, prune; connect and disconnect containers.
 - **Ports:** forward a container port to `localhost` without recreating the container, including from a remote server.
 - **Disk usage:** what takes space, with one-click cleanup.
-- **Remote engines:** manage Docker on other machines over SSH; give each a colour so production is hard to miss. For such a server Pierside also browses and edits its files (switching to Docker where your user has no permission), shows like `htop` what uses its CPU, memory and disks, by process and container, with alerts when it runs short, and shows what takes its disk space.
+- **Remote engines:** manage Docker on other machines over SSH, each with a colour so production is hard to miss. For such a server Pierside also browses and edits its files, shows what uses its CPU, memory and disks by process and container (with alerts when it runs short), and what takes its disk space.
 - **Swarm:** stacks, services, tasks, nodes, secrets and configs.
 - **Terminal:** a Docker console for the local engine, a full shell on SSH engines.
-- **AI access:** a built-in MCP server lets an assistant such as Claude Code work with your engines within limits you set, from reading one project's logs up to nearly everything this window can do, with your approval in Pierside instead of a stored secret. If you allow it, the assistant can also send a short Python script that calls those tools in a sandbox, so a big job takes one step. One click adds a connection to Claude Code or Devin CLI.
+- **AI access:** a built-in MCP server lets an assistant such as Claude Code work with your engines within limits you set, with your approval in Pierside instead of a stored secret. If you allow it, the assistant can also send a short Python script that calls those tools in a sandbox, so a big job takes one step. One click adds a connection to Claude Code or Devin CLI.
 
 ## Documentation
 
 Also on [pierside.dev](https://pierside.dev), with search.
 
-- [Install and update](docs/install-and-update.md)
+- [Choose how to run Pierside](docs/install.md): [desktop app](docs/desktop-app.md), [Rancher Desktop](docs/rancher-desktop.md), [Docker Desktop](docs/docker-desktop.md)
 - [Remote engines over SSH](docs/remote-engines.md)
-- [What works where: Rancher Desktop or separate window, local or SSH engine](docs/what-works-where.md)
+- [What works where: app, extension or separate window; local or SSH engine](docs/what-works-where.md)
 - [Compose projects](docs/compose.md)
 - [Ports and forwarding](docs/ports.md)
 - [Files, volumes and the editor](docs/files-and-volumes.md)
@@ -70,14 +57,17 @@ Also on [pierside.dev](https://pierside.dev), with search.
 
 ## Privacy
 
-Pierside runs entirely on your machine. An AI assistant only sees what you share with it under [AI access](docs/ai-access.md), which is off until you create a connection. The only request Pierside makes on its own is a once-a-day check of this repository's newest release number on GitHub, which sends nothing about your installation and can be switched off (click the version in the footer).
+Pierside runs entirely on your machine and has no telemetry. An AI assistant only sees what you share with it under [AI access](docs/ai-access.md), which is off until you create a connection. The requests Pierside makes on its own:
+
+- a once-a-day check of this repository's newest release number on GitHub, which sends nothing about your installation and can be switched off (click the version in the footer);
+- in the desktop app: pulling its backend image from ghcr.io when it starts a new version, and, after that check found a newer release, downloading the update's description (`latest.json`) and package from GitHub.
 
 ## About this repository
 
-Development happens in a private repository; this one receives the complete source of each release as a single commit. Bug reports and suggestions are welcome as [issues](https://github.com/Hemi131/Pierside/issues).
+Pierside is an independent open-source project, not affiliated with Docker, Inc., SUSE or Microsoft. Development happens in a private repository; this one receives the complete source of each release as a single commit. Bug reports and suggestions are welcome as [issues](https://github.com/Hemi131/Pierside/issues).
 
-## License
+## License and trademarks
 
-Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Third-party components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Third-party components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and their full licence texts are shown in Pierside under **About → Open-source licenses**.
 
-"Docker", "Docker Desktop", "Rancher" and "Rancher Desktop" are trademarks of their respective owners and are used only to describe compatibility.
+"Docker", "Docker Desktop", "Rancher", "Rancher Desktop", "Microsoft" and "Windows" are trademarks of their respective owners and are used only to describe compatibility.

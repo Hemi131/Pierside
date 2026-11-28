@@ -1,18 +1,61 @@
 # Troubleshooting
 
-## "Engine unavailable" or a message about the container engine
+The first part applies everywhere; then come the problems of the [desktop app](#desktop-app), the [Rancher Desktop extension](#rancher-desktop-extension) and the [Docker Desktop extension](#docker-desktop-extension).
+
+## Everywhere
+
+### The footer says "Polling"
+
+Live updates use a WebSocket to Pierside's backend on a localhost port. If that connection can't be made, Pierside refreshes every 3 seconds instead; logs, shell and stats may not work. This can happen right after installing while the engine is still starting. Restart the app, or Rancher Desktop or Docker Desktop.
+
+### A container has no shell
+
+Minimal images have no `sh`. The Exec tab offers a **debug shell**: a helper container that shares the container's processes and network and starts in its filesystem. It is removed when you close the session.
+
+### Compose actions are greyed out
+
+On the local engine, Compose commands run on your computer, so they work in the desktop app and in the extension's tab, but not in the separate browser window. See [Compose projects](compose.md) and [What works where](what-works-where.md).
+
+### `unknown flag: --ansi` when running Compose on a server
+
+The server has no `docker compose` plugin. Install it on the server.
+
+### Backend logs
+
+```sh
+docker ps --filter label=com.pierside.backend=true
+docker logs <container id>
+```
+
+The desktop app's backend is the container `pierside-app`: `docker logs pierside-app`. In Docker Desktop, the extension's container is listed only while **Show Docker Extensions system containers** is on.
+
+Include these when you [report a problem](https://github.com/Hemi131/Pierside/issues).
+
+## Desktop app
+
+### The start screen says the engine isn't running
+
+The app uses the engine your `docker` command uses (`DOCKER_HOST`, or the current docker context). Start that engine, check that `docker info` works in a terminal, then click **Try again**. If it reaches the wrong engine, see `docker context show` and `docker context use <name>`.
+
+### Windows says it "protected your PC"
+
+The installer isn't signed with a paid certificate yet. Click **More info**, then **Run anyway**. See [Desktop app: Install](desktop-app.md#windows).
+
+### Linux: "permission denied" on the Docker socket
+
+Your user isn't allowed to use Docker Engine yet: `sudo usermod -aG docker $USER`, then log out and in.
+
+## Rancher Desktop extension
+
+### "Engine unavailable" or a message about the container engine
 
 Pierside needs the **dockerd (moby)** engine. Check **Preferences → Container Engine** in Rancher Desktop, and that Rancher Desktop has finished starting.
 
-## The footer says "Polling"
+### Installing didn't give me the new version
 
-Live updates use a WebSocket to Pierside's backend on a localhost port. If that connection can't be made, Pierside refreshes every 3 seconds instead; logs, shell and stats may not work. This can happen right after installing while Rancher Desktop is still starting. Restart Rancher Desktop, or uninstall and install Pierside again.
+Rancher Desktop reuses the image already on your machine. Follow [Update](rancher-desktop.md#update): `docker pull`, uninstall, install.
 
-## Installing didn't give me the new version
-
-Rancher Desktop reuses the image already on your machine. Follow [Update](install-and-update.md#update): `docker pull`, uninstall, install.
-
-## `invalid extension metadata` / `422 Unprocessable Entity` when installing
+### `invalid extension metadata` / `422 Unprocessable Entity` when installing
 
 Rancher Desktop could not download the image, usually because of a network or DNS problem, and reports it this way. Download it yourself to see the real error, then install:
 
@@ -23,27 +66,16 @@ rdctl extension install ghcr.io/hemi131/pierside:latest
 
 If `docker pull` fails with a timeout, try again in a moment or check your network, VPN or DNS.
 
-## A container has no shell
-
-Minimal images have no `sh`. The Exec tab offers a **debug shell**: a helper container that shares the container's processes and network and starts in its filesystem. It is removed when you close the session.
-
-## Compose actions are greyed out
-
-On the local engine, Compose commands run through Rancher Desktop and are only available in the Pierside tab inside Rancher Desktop, not in the separate browser window. See [Compose projects](compose.md) and [What works where](what-works-where.md).
-
-## `unknown flag: --ansi` when running Compose on a server
-
-The server has no `docker compose` plugin. Install it on the server.
-
-## Swarm services aren't reachable on their published port
+### Swarm services aren't reachable on their published port
 
 Rancher Desktop doesn't support Swarm's ingress routing mesh. Publish ports with `mode: host`. Pierside flags ingress ports.
 
-## Backend logs
+## Docker Desktop extension
 
-```sh
-docker ps --filter label=com.pierside.backend=true
-docker logs <container id>
-```
+### Docker Desktop refuses to install it
 
-Include these when you [report a problem](https://github.com/Hemi131/Pierside/issues).
+Turn off **Allow only extensions distributed through the Docker Marketplace** in **Settings → Extensions**; Pierside isn't in the Marketplace yet. See [Docker Desktop extension](docker-desktop.md#install).
+
+### No desktop notifications
+
+Docker Desktop doesn't let extensions show system notifications. Alerts still appear in Pierside's window; the [desktop app](desktop-app.md) can show them as system notifications.

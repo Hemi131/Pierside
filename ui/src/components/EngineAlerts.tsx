@@ -15,7 +15,7 @@
  *     last across the reload of an engine switch. Both silence the desktop notifications too.
  *
  * How a desktop notification is shown depends on where Pierside runs:
- *   - inside Rancher Desktop: through Rancher's own toast call (ddClient.desktopUI.toast), which its
+ *   - inside Rancher Desktop: through Rancher's own toast call (host.notify), which its
  *     main program shows as a system notification. The browser's Notification API is allowed there
  *     too, but on Windows nothing appears (verified: created without error, never shown);
  *   - the separate window: the browser's Notification API, after its permission question.
@@ -27,7 +27,7 @@ import type { EngineEvent } from "../api/types";
 import { useEngine } from "../hooks/useEngine";
 import { navigate } from "../hooks/useRoute";
 import { readPref, writePref } from "../api/prefs";
-import { dd } from "../api/ddclient";
+import { host } from "../host";
 import { useFeedback } from "./Feedback";
 
 /** The setting (About dialog): desktop notifications for these problems. */
@@ -41,24 +41,21 @@ const SAME_MS = 60 * 1000;
 const SHOW_MS = 10 * 1000; // how long the window's notification stays after the last alert joined it
 const LISTED = 3;
 
-export const desktopAlertsSupported = () => !!dd || (typeof window !== "undefined" && "Notification" in window);
+export const desktopAlertsSupported = () => !!host.notify || (typeof window !== "undefined" && "Notification" in window);
 
 /** Ask for the permission where it isn't decided yet. Resolves whether notifications may be shown. */
 export async function allowDesktopAlerts(): Promise<boolean> {
-  if (dd) return true; // Rancher Desktop shows them itself: nothing to ask
+  if (host.notify) return true; // the host shows them itself: nothing to ask
   if (!desktopAlertsSupported()) return false;
   if (Notification.permission === "default") await Notification.requestPermission().catch(() => undefined);
   return Notification.permission === "granted";
 }
 
 export function showDesktopAlert(title: string, body: string, onClick?: () => void, severity: "success" | "warning" | "error" = "warning"): boolean {
-  if (dd) {
-    try {
-      dd.desktopUI.toast[severity](`${title}: ${body}`);
-      return true;
-    } catch {
-      return false;
-    }
+  if (host.notify) {
+    // Alerts don't wait for the answer; the test in About does (tryDesktopAlert).
+    host.notify(severity, title, body).catch(() => undefined);
+    return true;
   }
   if (!desktopAlertsSupported() || Notification.permission !== "granted") return false;
   try {
@@ -71,6 +68,20 @@ export function showDesktopAlert(title: string, body: string, onClick?: () => vo
     return true;
   } catch {
     return false; // some embedded browsers have the API but refuse to show anything
+  }
+}
+
+/**
+ * The same, waiting for the host to say whether the system showed it (About's test notification).
+ * Resolves null when shown, else why not, in words for the user.
+ */
+export async function tryDesktopAlert(title: string, body: string): Promise<string | null> {
+  if (!host.notify) return showDesktopAlert(title, body) ? null : "Pierside may show notifications, but this window didn't display one.";
+  try {
+    await host.notify("success", title, body);
+    return null;
+  } catch (e) {
+    return String((e as Error)?.message ?? e) || "The system didn't show the notification.";
   }
 }
 
@@ -141,7 +152,7 @@ export function EngineAlerts() {
     desktop.current.last = now;
     const [first] = live;
     if (live.length === 1) showDesktopAlert(first.title, first.text, first.open, first.severity);
-    else showDesktopAlert(`${dd ? "Pierside: " : ""}${live.length} alerts`, `${first.text} And ${live.length - 1} more.`, () => navigate("glance"), worst(live));
+    else showDesktopAlert(`${host.notify ? "Pierside: " : ""}${live.length} alerts`, `${first.text} And ${live.length - 1} more.`, () => navigate("glance"), worst(live));
   };
 
   useEffect(
@@ -162,7 +173,7 @@ export function EngineAlerts() {
         const item: Item = {
           key,
           subject: e.serviceId || e.id ? `"${e.name}"` : e.action.startsWith("engine-") ? `engine "${engineName}"` : "this server check",
-          title: `${dd ? "Pierside: " : ""}${TITLES[e.action] ?? "Pierside"}${engineName ? ` · ${engineName}` : ""}`,
+          title: `${host.notify ? "Pierside: " : ""}${TITLES[e.action] ?? "Pierside"}${engineName ? ` · ${engineName}` : ""}`,
           text,
           severity,
           open: () =>
@@ -179,7 +190,7 @@ export function EngineAlerts() {
         // In the separate window, on the desktop only when Pierside isn't in front: the notification in
         // the window is enough otherwise. Inside Rancher Desktop always: its extension view keeps
         // reporting itself as focused and visible when another window is in front.
-        if (readPref<boolean>(DESKTOP_ALERTS_PREF) && (dd || document.hidden || !document.hasFocus())) {
+        if (readPref<boolean>(DESKTOP_ALERTS_PREF) && (host.notify || document.hidden || !document.hasFocus())) {
           const d = desktop.current;
           if (now - d.last >= DESKTOP_GAP_MS && !d.waiting.length) sendDesktop([item]);
           else {

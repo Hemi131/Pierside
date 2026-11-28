@@ -7,6 +7,8 @@ func TestPiersideShape(t *testing.T) {
 		{"docker", "exec", "-i", "pierside-backend", "python", "-m", "app.mcp_stdio"},
 		{"docker", "exec", "-i", "pierside-backend", "python", "-m", "app.mcp_stdio", "--profile", "ab12"},
 		{"docker", "exec", "-i", "-e", "PIERSIDE_MCP_TOKEN=pmcp_x", "rd-extension-x", "python", "-m", "app.mcp_stdio"},
+		{"docker", "--context", "desktop-linux", "exec", "-i", "pierside-app", "python", "-m", "app.mcp_stdio", "--profile", "ab12"},
+		{"docker", "--context", "default", "exec", "-i", "-e", "PIERSIDE_MCP_TOKEN=pmcp_x", "pierside-app", "python", "-m", "app.mcp_stdio"},
 	}
 	bad := [][]string{
 		{"docker", "run", "-i", "alpine"},
@@ -15,6 +17,14 @@ func TestPiersideShape(t *testing.T) {
 		{"docker", "exec", "-i", "--privileged", "c", "python", "-m", "app.mcp_stdio"},
 		{"docker", "exec", "-i", "c", "python", "-m", "app.mcp_stdio", "--extra"},
 		{"docker", "exec", "-i", "c", "python", "-m", "app.mcp_stdio", "--profile", "-x"},
+		// --context: a name, only right after docker, only once.
+		{"docker", "--context", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		{"docker", "--context", "-H", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		{"docker", "--context", "a+b", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		{"docker", "--context", "x"},
+		{"docker", "--context", "x", "--context", "y", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		{"docker", "exec", "--context", "x", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		{"docker", "--host", "tcp://evil:2375", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
 	}
 	for _, c := range ok {
 		if !pierside(c) {

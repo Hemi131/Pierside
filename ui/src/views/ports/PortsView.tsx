@@ -20,6 +20,7 @@ import { Forward, openForward } from "../../components/ForwardDialog";
 import { useFeedback } from "../../components/Feedback";
 import { MONO } from "../../theme";
 import { urlHost } from "../../utils/format";
+import { hostInfo } from "../../hooks/useHostInfo";
 
 interface PortRow {
   c: Container;
@@ -167,7 +168,7 @@ export function PortsView() {
 
       <Section
         title="Published ports"
-        hint={remote ? `Published on ${engine?.engine?.name}. If one isn't reachable from here (firewall, or bound to the server's localhost), forward it.` : "Rancher Desktop makes these reachable on this computer automatically."}
+        hint={remote ? `Published on ${engine?.engine?.name}. If one isn't reachable from here (firewall, or bound to the server's localhost), forward it.` : hostInfo().engineLabel ? `${hostInfo().engineLabel} makes these reachable on this computer automatically.` : "Published on this computer."}
       >
         {published.length === 0 ? (
           <Typography color="text.secondary" sx={{ p: 2 }}>

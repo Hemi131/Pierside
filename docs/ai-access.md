@@ -13,7 +13,7 @@ Nothing is shared until you create a connection.
 5. Choose **how the assistant gets in** (see the next section) and create it.
 6. In the dialog that opens, choose **Add to Claude Code** or **Add to Devin CLI**. The dialog shows the command the button runs; where there is no button (see below), run that command in a terminal yourself.
 
-The **Add to …** button runs the command shown in the dialog for you (`claude mcp add …` or `devin mcp add …`) and replaces an older entry of the same name. With **Available in all my projects** switched off, choose the project folder first: the command then runs in that folder and the assistant has the access only there. The entry stays in your own assistant settings; nothing is written into the folder. It appears when Pierside runs inside Rancher Desktop and finds the assistant installed for your user; a running Claude Code session picks the new server up with `/mcp` or at its next start. Removing a connection in Pierside also removes it from the assistants that have it under that name.
+The **Add to …** button runs the command shown in the dialog for you (`claude mcp add …` or `devin mcp add …`) and replaces an older entry of the same name. With **Available in all my projects** switched off, choose the project folder first: the command then runs in that folder and the assistant has the access only there. The entry stays in your own assistant settings; nothing is written into the folder. It appears in the desktop app and in the Rancher Desktop and Docker Desktop tabs (not in the separate window) when Pierside finds the assistant installed for your user; a running Claude Code session picks the new server up with `/mcp` or at its next start. Removing a connection in Pierside also removes it from the assistants that have it under that name.
 
 For Claude Code the command looks like this:
 
@@ -52,6 +52,8 @@ If the connection may change things, Pierside can also ask before **each** such 
 - **Every action that changes something** (the default),
 - **Only deleting, overwriting and running commands** (starting a container with a folder of the host mounted counts as this too, since it can change files on your machine),
 - **Never**.
+
+![A question before an assistant's action: delete image busybox:1.36, with Deny and Allow](images/ai-approval.png)
 
 "Always trust" together with "Never" means the assistant is not held up by any question.
 
@@ -132,7 +134,7 @@ One switch at the top of the dialog: every container, every permission above, al
 
 ### Compose on the local engine
 
-Compose up, down and reading Compose files work on SSH engines, where Pierside runs `docker compose` on the server. On the local engine Compose runs through Rancher Desktop's window, which a connection can't use. There the assistant can start, stop and restart a project's existing containers and recreate single containers, and it is told where the Compose files are on your computer so it can read them from disk itself.
+Compose up, down and reading Compose files work on SSH engines, where Pierside runs `docker compose` on the server. On the local engine Compose runs on your computer through Pierside's window (the app's, or Rancher Desktop's or Docker Desktop's), which a connection can't use. There the assistant can start, stop and restart a project's existing containers and recreate single containers, and it is told where the Compose files are on your computer so it can read them from disk itself.
 
 ### Asking for more
 
@@ -175,7 +177,7 @@ While a script runs, the assistant's other calls wait for it. Claude Code moves 
 
 Not even with "Allow everything":
 
-- Containers, volumes and networks that belong to Pierside itself, to other Rancher Desktop extensions, or to Kubernetes. Pierside's container holds the Docker socket and your saved SSH credentials.
+- Containers, volumes and networks that belong to Pierside itself, to other Rancher Desktop or Docker Desktop extensions, or to Kubernetes. Pierside's container holds the Docker socket and your saved SSH credentials. Pierside recognises an extension's volumes and networks by the name of its Compose project (`rd-extension-…` in Rancher Desktop, `…-desktop-extension` in Docker Desktop), so a Compose project of your own whose name ends in `-desktop-extension` is treated as an extension's too and is never shared.
 - Containers a connection doesn't cover. To the assistant they look the same as containers that don't exist.
 
 ## Things to keep in mind
@@ -202,8 +204,8 @@ Changes apply to the next call; the assistant doesn't need to reconnect, except 
 
 ## Requirements and limits
 
-- The assistant reaches Pierside through `docker exec`, so it needs the `docker` command on your computer, and Rancher Desktop and Pierside must be running.
-- The connection keeps working when Pierside is updated. It stops if you install Pierside from a different image name (for example a build of your own), because the container name in the command changes; copy the command again with the key button.
+- The assistant reaches Pierside through `docker exec`, so it needs the `docker` command on your computer, and Pierside's backend must be running (the app's keeps running when its window is closed; an extension's while Rancher Desktop or Docker Desktop runs).
+- The connection keeps working when Pierside is updated. In an extension it stops if you install Pierside from a different image name (for example a build of your own), because the container name in the command changes: show the command again on the AI access page and add it again (for a token connection, the key button makes a new token with the new command). The desktop app's container is always `pierside-app`.
 - Connections are stored in Pierside's data volume and survive updates.
 - Each answer is kept to a size an assistant can read. When a result is longer (many log lines, a big folder, long command output), Pierside leaves out whole lines or entries and says what it left out and how to get the rest: for example the next page of a folder listing, or the next lines of a file. A single line that is longer than a whole answer (a minified file, for example) is shortened, and the result says so. Some outputs are kept to their end by design: the latest output of each health check (800 characters) and Compose's output after up or down (about 6,000 characters).
 

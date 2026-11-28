@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pierside</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f4f4f6;
+        --card: #ffffff;
+        --text: #17191e;
+        --muted: #5a6070;
+        --blue: #1d63ed;
+        --error: #c62828;
+        --border: #dfe1e6;
+        font-family: "Segoe UI", system-ui, sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #1b1d22;
+          --card: #24272e;
+          --text: #e8eaed;
+          --muted: #9aa0ab;
+          --blue: #6a9cff;
+          --error: #ff7b72;
+          --border: #353943;
+        }
+      }
+      html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); }
+      body { display: flex; align-items: center; justify-content: center; }
+      main { width: min(560px, 90vw); background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 28px 32px; }
+      h1 { font-size: 20px; margin: 0 0 18px; display: flex; align-items: center; gap: 10px; }
+      ol { list-style: none; padding: 0; margin: 0; }
+      li { padding: 5px 0 5px 26px; position: relative; color: var(--muted); font-size: 14px; }
+      li::before { content: "✓"; position: absolute; left: 4px; color: var(--blue); }
+      li.current { color: var(--text); }
+      li.current::before { content: ""; width: 12px; height: 12px; left: 3px; top: 8px; border: 2px solid var(--blue); border-right-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      li .detail { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
+      li .detail:empty { display: none; }
+      .problem, .waiting { display: none; margin-top: 18px; }
+      .problem.shown, .waiting.shown { display: block; }
+      .waiting h2 { font-size: 15px; margin: 0 0 6px; }
+      .waiting p { font-size: 14px; margin: 0 0 12px; color: var(--muted); }
+      .buttons { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+      .buttons:empty { display: none; }
+      button:disabled { opacity: 0.6; cursor: default; }
+      .note { font-size: 13px; color: var(--muted); }
+      .note.error { color: var(--error); }
+      details { margin-bottom: 12px; font-size: 13px; }
+      .problem h2 { font-size: 15px; color: var(--error); margin: 0 0 6px; }
+      .problem p { font-size: 14px; margin: 0 0 12px; }
+      details { font-size: 12px; margin-bottom: 14px; }
+      pre { white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; background: var(--bg); padding: 8px; border-radius: 4px; }
+      button { background: var(--blue); color: #fff; border: 0; border-radius: 4px; padding: 7px 18px; font: inherit; font-size: 14px; cursor: pointer; }
+      a { color: var(--blue); }
+      button[hidden] { display: none; }
+      button.secondary { background: transparent; color: var(--blue); border: 1px solid var(--border); }
+      .choose { display: none; }
+      .choose.shown { display: block; }
+      .choose h2 { font-size: 15px; margin: 0 0 6px; }
+      .choose p { font-size: 13px; margin: 0 0 12px; color: var(--muted); }
+      .contexts { list-style: none; padding: 0; margin: 0 0 14px; max-height: 300px; overflow: auto; }
+      .contexts li { padding: 0; color: var(--text); }
+      .contexts li::before { content: none; }
+      .contexts label { display: flex; gap: 10px; align-items: flex-start; padding: 7px 8px; border-radius: 4px; cursor: pointer; }
+      .contexts label:hover { background: var(--bg); }
+      .contexts input { margin-top: 3px; }
+      .contexts .name { font-weight: 600; font-size: 14px; }
+      .contexts .about { display: block; font-size: 12px; color: var(--muted); word-break: break-all; }
+      .contexts .bad { display: block; font-size: 12px; color: var(--error); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Starting Pierside</h1>
+      <ol id="steps"></ol>
+      <section class="waiting" id="waiting">
+        <h2 id="w-title"></h2>
+        <p id="w-hint"></p>
+        <div class="buttons" id="w-starters"></div>
+        <details><summary>Details</summary><pre id="w-detail"></pre></details>
+      </section>
+      <section class="problem" id="problem">
+        <h2 id="title"></h2>
+        <p id="hint"></p>
+        <details><summary>Details</summary><pre id="detail"></pre></details>
+        <div class="buttons">
+          <button id="retry">Try again</button>
+          <button class="secondary" id="installed" hidden>Continue with the installed version</button>
+          <button class="secondary choose-open">Choose another context</button>
+        </div>
+        <div class="buttons">
+          <button class="secondary" id="copy">Copy details</button>
+          <a class="note" id="help" href="https://github.com/Hemi131/Pierside/blob/main/docs/desktop-app.md#troubleshooting">Troubleshooting</a>
+          <span class="note" id="copied"></span>
+        </div>
+      </section>
+      <section class="choose" id="choose">
+        <h2>Which engine should Pierside use?</h2>
+        <p>
+          Pierside runs its backend on the engine of the docker context you choose. The choice is Pierside's own: your docker command keeps its current context. Each engine's
+          backend keeps its own settings.
+        </p>
+        <p class="note error" id="c-error"></p>
+        <ul class="contexts" id="c-list"></ul>
+        <div class="buttons">
+          <button id="c-use">Use this engine</button>
+          <button class="secondary" id="c-cancel">Cancel</button>
+        </div>
+      </section>
+    </main>
+    <script>
+      const { invoke } = window.__TAURI__.core;
+      const { listen } = window.__TAURI__.event;
+      const steps = document.getElementById("steps");
+      const problem = document.getElementById("problem");
+
+      const waiting = document.getElementById("waiting");
+
+      function step(s) {
+        problem.classList.remove("shown");
+        waiting.classList.remove("shown");
+        let li = steps.lastElementChild;
+        // The same step again: only its progress changed.
+        if (!li || !li.classList.contains("current") || li.dataset.text !== s.text) {
+          steps.querySelectorAll("li.current").forEach((x) => x.classList.remove("current"));
+          li = document.createElement("li");
+          li.className = "current";
+          li.dataset.text = s.text;
+          const text = document.createElement("span");
+          text.textContent = s.text;
+          const detail = document.createElement("span");
+          detail.className = "detail";
+          li.append(text, detail);
+          steps.appendChild(li);
+        }
+        li.querySelector(".detail").textContent = s.detail || "";
+      }
+
+      function wait(s) {
+        document.getElementById("w-title").textContent = s.title;
+        document.getElementById("w-hint").textContent = s.hint;
+        document.getElementById("w-detail").textContent = s.detail;
+        const box = document.getElementById("w-starters");
+        box.textContent = "";
+        for (const st of s.starters) {
+          const b = document.createElement("button");
+          b.textContent = "Start " + st.label;
+          b.onclick = async () => {
+            box.querySelectorAll("button").forEach((x) => (x.disabled = true));
+            note.className = "note";
+            note.textContent = "Starting " + st.label + "…";
+            try {
+              await invoke("start_engine", { id: st.id });
+              note.textContent = "Starting " + st.label + "… Pierside goes on once its engine answers.";
+            } catch (e) {
+              note.className = "note error";
+              note.textContent = "Couldn't start " + st.label + ": " + e;
+              box.querySelectorAll("button").forEach((x) => (x.disabled = false));
+            }
+          };
+          box.appendChild(b);
+        }
+        const other = document.createElement("button");
+        other.className = "secondary choose-open";
+        other.textContent = "Choose another context";
+        other.onclick = openChoose;
+        box.appendChild(other);
+        const note = document.createElement("span");
+        note.className = "note";
+        if (s.starters.length) box.appendChild(note);
+        waiting.classList.add("shown");
+      }
+
+      // ---- choosing the docker context ----
+      const choose = document.getElementById("choose");
+      const cList = document.getElementById("c-list");
+      const cError = document.getElementById("c-error");
+      // The section to show again on Cancel (a wait still going on, or a problem); none: start again.
+      let back = null;
+
+      function option(value, title, about, checked, bad) {
+        const li = document.createElement("li");
+        const label = document.createElement("label");
+        const input = document.createElement("input");
+        input.type = "radio";
+        input.name = "context";
+        input.value = value;
+        input.checked = checked;
+        const text = document.createElement("span");
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = title;
+        const sub = document.createElement("span");
+        sub.className = "about";
+        sub.textContent = about;
+        text.append(name, sub);
+        if (bad) {
+          const b = document.createElement("span");
+          b.className = "bad";
+          b.textContent = bad;
+          text.appendChild(b);
+        }
+        label.append(input, text);
+        li.appendChild(label);
+        cList.appendChild(li);
+      }
+
+      async function openChoose() {
+        back = [waiting, problem].find((x) => x.classList.contains("shown")) || null;
+        waiting.classList.remove("shown");
+        problem.classList.remove("shown");
+        cList.textContent = "";
+        cError.textContent = "Reading the docker contexts…";
+        cError.className = "note";
+        choose.classList.add("shown");
+        let c;
+        try {
+          c = await invoke("contexts");
+        } catch (e) {
+          cError.className = "note error";
+          cError.textContent = String(e);
+          return;
+        }
+        cError.className = "note error";
+        cError.textContent = c.error
+          ? "docker context ls failed: " + c.error
+          : c.dockerHost
+            ? "DOCKER_HOST is set (" + c.dockerHost + "). It wins over every context, so a choice here takes effect only once DOCKER_HOST is unset."
+            : "";
+        const current = c.items.find((x) => x.current);
+        option("", "The docker command's current context" + (current ? " (" + current.name + ")" : ""), "Follows docker context use", !c.chosen, "");
+        for (const x of c.items) {
+          option(x.name, x.name, [x.description, x.endpoint].filter(Boolean).join(" · "), c.chosen === x.name, x.error);
+        }
+      }
+
+      document.getElementById("c-use").onclick = async () => {
+        const picked = cList.querySelector("input:checked");
+        if (!picked) return;
+        try {
+          await invoke("use_context", { name: picked.value || null });
+        } catch (e) {
+          cError.className = "note error";
+          cError.textContent = String(e);
+          return;
+        }
+        choose.classList.remove("shown");
+        steps.textContent = "";
+        back = null;
+      };
+      document.getElementById("c-cancel").onclick = () => {
+        choose.classList.remove("shown");
+        if (back) {
+          back.classList.add("shown");
+        } else {
+          steps.textContent = "";
+          void invoke("start");
+        }
+        back = null;
+      };
+      document.querySelectorAll(".choose-open").forEach((b) => (b.onclick = openChoose));
+
+      function show(s) {
+        if (s.type === "step") {
+          step(s);
+        } else if (s.type === "waiting") {
+          wait(s);
+        } else if (s.type === "failed") {
+          waiting.classList.remove("shown");
+          steps.querySelectorAll("li.current").forEach((li) => li.remove());
+          document.getElementById("title").textContent = s.title;
+          document.getElementById("hint").textContent = s.hint || "";
+          document.getElementById("detail").textContent = s.detail || "";
+          const inst = document.getElementById("installed");
+          inst.hidden = s.installed === null || s.installed === undefined;
+          inst.textContent = "Continue with the installed version" + (s.installed ? " (" + s.installed + ")" : "");
+          document.getElementById("copied").textContent = "";
+          problem.classList.add("shown");
+        } else if (s.type === "ready") {
+          steps.querySelectorAll("li.current").forEach((li) => li.classList.remove("current"));
+        } else if (s.type === "choose") {
+          void openChoose();
+        }
+      }
+
+      document.getElementById("retry").onclick = () => {
+        steps.textContent = "";
+        problem.classList.remove("shown");
+        void invoke("start");
+      };
+      document.getElementById("installed").onclick = () => {
+        steps.textContent = "";
+        problem.classList.remove("shown");
+        void invoke("start_installed");
+      };
+      // Everything a bug report needs, as text.
+      document.getElementById("copy").onclick = async () => {
+        const version = await invoke("plugin:app|version").catch(() => "?");
+        const text = [
+          document.getElementById("title").textContent,
+          document.getElementById("hint").textContent,
+          "",
+          document.getElementById("detail").textContent,
+          "",
+          "Steps: " + [...steps.querySelectorAll("li")].map((li) => li.dataset.text).join(" → "),
+          "Pierside app " + version + " · " + navigator.userAgent,
+        ].join("\n");
+        const copied = document.getElementById("copied");
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          // No clipboard API on this page: the old way, through a selected text field.
+          const area = document.createElement("textarea");
+          area.value = text;
+          document.body.appendChild(area);
+          area.select();
+          const ok = document.execCommand("copy");
+          area.remove();
+          if (!ok) {
+            copied.textContent = "Couldn't copy; select the details above instead.";
+            return;
+          }
+        }
+        copied.textContent = "Copied.";
+      };
+      // What happened before this page listened, then what comes.
+      listen("status", (e) => show(e.payload)).then(() => invoke("status")).then((all) => all.forEach(show));
+    </script>
+  </body>
+</html>

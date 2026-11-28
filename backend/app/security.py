@@ -31,12 +31,12 @@ import secrets
 from urllib.parse import parse_qs
 
 from app.config import WS_TOKEN, public_port
+from app.services import hostenv
 
 log = logging.getLogger("pierside.security")
 
 TOKEN_FILE = os.environ.get("PIERSIDE_TOKEN_FILE", "/run/pierside-token")
 DEV_ORIGINS = {"http://localhost:3000", "http://127.0.0.1:3000"}
-EXTENSION_ORIGIN_PREFIX = "x-rd-extension://"
 
 
 def write_token_file() -> None:
@@ -49,7 +49,7 @@ def write_token_file() -> None:
 def _origin_ok(origin: str) -> bool:
     # The standalone window is served from the TCP port itself.
     self_origins = {f"http://localhost:{public_port()}", f"http://127.0.0.1:{public_port()}"}
-    return not origin or origin in DEV_ORIGINS or origin in self_origins or origin.startswith(EXTENSION_ORIGIN_PREFIX)
+    return not origin or origin in DEV_ORIGINS or origin in self_origins or hostenv.origin_allowed(origin)
 
 
 class Guard:

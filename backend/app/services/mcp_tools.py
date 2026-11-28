@@ -47,6 +47,7 @@ from app.services.docker_client import STREAM_TIMEOUT
 from app.services.engines import LOCAL_ID, engines
 from app.services.forwards import ForwardError, forwards
 from app.services.fsbrowse import exit_code
+from app.services import hostenv
 from app.services.helper import HELPER_IMAGE, HELPER_LABEL
 from app.services.hub import cpu_percent, mem_usage
 from app.services.mcp_access import ACTIONS, REFUSAL_PAUSE_S, Profile, approvals, name_allowed, path_allowed
@@ -402,22 +403,22 @@ def _protected_labels(labels: dict | None, name: str = "") -> bool:
     labels = labels or {}
     return (
         any(k.startswith("com.pierside.") for k in labels)
-        or (labels.get(PROJECT_LABEL) or "").startswith("rd-extension-")
-        or "com.docker.desktop.extension.api.version" in labels
-        or "io.kubernetes.pod.name" in labels
-        or name.startswith(NEVER_SHARED_NAMES)
+        or hostenv.is_extension_project(labels.get(PROJECT_LABEL))
+        or hostenv.EXTENSION_LABEL in labels
+        or hostenv.is_kubernetes(labels)
+        or _never_shared_name(name)
     )
 
 
-# Name starts that _protected_labels refuses by the name alone (others, e.g. Pierside's helpers, are
-# known by their labels, so a request naming them can't be told apart from a user's container).
-NEVER_SHARED_NAMES = ("k8s_", "rd-extension-")
-NEVER_SHARED_PROJECTS = ("rd-extension-",)
+# Names that _protected_labels refuses by the name alone (others, e.g. Pierside's helpers, are known
+# by their labels, so a request naming them can't be told apart from a user's container): Kubernetes'
+# k8s_ containers and the names of extension projects (hostenv.is_extension_name).
+NEVER_SHARED_NAMES = ("k8s_",)
 
 
 def _never_shared_name(pattern: str) -> bool:
     """A container name or pattern (request_access) that can only match containers _protected refuses."""
-    return pattern.startswith(NEVER_SHARED_NAMES)
+    return pattern.startswith(NEVER_SHARED_NAMES) or hostenv.is_extension_name(pattern)
 
 
 def _protected(c: dict) -> bool:
@@ -1271,7 +1272,7 @@ async def _put_tar(cx: Ctx, cid: str, directory: str, info: tarfile.TarInfo, dat
 
 def engine_name(engine_id: str) -> str:
     if engine_id == LOCAL_ID:
-        return "Local (Rancher Desktop)"
+        return hostenv.local_engine_name()
     cfg = engines.registry.engines.get(engine_id)
     return cfg.name if cfg else engine_id
 
@@ -1359,7 +1360,7 @@ async def connection_info(cx: Ctx, args: dict) -> Out:
             "hostSystemMounts": "allowed: run_container may mount the Docker socket and host system folders" if p.host_mounts() else "refused",
             "engines": [{"engine": engine_name(e), "id": e} for e in p.engine_ids()],
             "containers": "all" if p.all_containers() else {"composeProjects": p.projects, "containerNames": p.containers, "patterns": "* matches any text"},
-            "neverShared": "containers, volumes and networks of Pierside, other Rancher Desktop extensions and Kubernetes",
+            "neverShared": f"containers, volumes and networks of Pierside, other {hostenv.extension_host()} extensions and Kubernetes",
             "permissions": {key: text for key, text in _ACTION_TEXT.items() if p.allows(key)},
             "notAllowed": [text for key, text in _ACTION_TEXT.items() if not p.allows(key)],
             "filePaths": {
@@ -1460,9 +1461,9 @@ async def request_access(cx: Ctx, args: dict) -> Out:
         if not match:
             raise ToolError(f"Pierside has no engine called {ref!r} (see list_engines)")
         engine_ids.append(match)
-    never = [x for x in _names(args, "containers") if _never_shared_name(x)] + [x for x in _names(args, "projects") if x.startswith(NEVER_SHARED_PROJECTS)]
+    never = [x for x in _names(args, "containers") if _never_shared_name(x)] + [x for x in _names(args, "projects") if hostenv.is_extension_project(x)]
     if never:
-        raise ToolError(f"{', '.join(never)} can only match containers that are never shared, even when allowed: those of Pierside, other Rancher Desktop extensions and Kubernetes. Leave them out")
+        raise ToolError(f"{', '.join(never)} can only match containers that are never shared, even when allowed: those of Pierside, other {hostenv.extension_host()} extensions and Kubernetes. Leave them out")
     grant = p.missing({"actions": _names(args, "permissions"), "containers": _names(args, "containers"), "projects": _names(args, "projects"), "filePaths": paths, "engines": engine_ids, "showEnv": args.get("show_env_values") is True})
     if not grant:
         raise ToolError("This connection already allows all of that (see connection_info); name what is missing")
@@ -1477,7 +1478,7 @@ async def request_access(cx: Ctx, args: dict) -> Out:
     if answer == "deny_pause":
         raise Denied(f"the user refused ({listed}) and paused further requests for {REFUSAL_PAUSE_S // 60} minutes. Go on without it")
     if answer == "timeout":
-        text = f"The user hasn't answered yet. The request stays open in Pierside (Rancher Desktop) for ten minutes: tell the user it is waiting there, then call connection_info to see whether it was allowed. Asked for: {listed}"
+        text = f"The user hasn't answered yet. The request stays open in {hostenv.phrase('pierside')} for ten minutes: tell the user it is waiting there, then call connection_info to see whether it was allowed. Asked for: {listed}"
         return Out({"answer": "pending", "items": items, "message": text}, text)
     how = "for this session" if answer == "session" else "and added to the connection"
     text = f"Allowed {how}: {listed}. Tools that came with it are in your tool list now."
@@ -1575,7 +1576,7 @@ async def engine_info(cx: Ctx, args: dict) -> Out:
             "memoryBytes": info.get("MemTotal"),
             "storageDriver": info.get("Driver"),
             "containers": {"total": info.get("Containers"), "running": info.get("ContainersRunning"), "paused": info.get("ContainersPaused"), "stopped": info.get("ContainersStopped")},
-            "containersNote": "The engine's own count. It includes containers of Pierside, other Rancher Desktop extensions and Kubernetes, which list_containers never shows, and any the connection doesn't cover.",
+            "containersNote": f"The engine's own count. It includes containers of Pierside, other {hostenv.extension_host()} extensions and Kubernetes, which list_containers never shows, and any the connection doesn't cover.",
             "images": info.get("Images"),
             "swarm": (info.get("Swarm") or {}).get("LocalNodeState"),
         }
@@ -3103,7 +3104,7 @@ def _remembered_project(cx: Ctx, name: str) -> dict | None:
     """A Compose project Pierside remembers on this engine (composereg: its working folder and files,
     also while it is down), if it is in this connection's scope."""
     entry = composereg.projects(cx.engine).get(name) if name else None
-    if entry is None or name.startswith(NEVER_SHARED_PROJECTS):
+    if entry is None or hostenv.is_extension_project(name):
         return None
     return entry if cx.profile.all_containers() or name_allowed(name, cx.profile.projects) else None
 
@@ -4050,7 +4051,7 @@ COMPOSE_TIMEOUT_S = 240
 async def _project_meta(cx: Ctx, ref) -> dict:
     """Where a project's Compose files are: from its containers' labels, or what Pierside remembers of a project that is down."""
     name = ref.strip() if isinstance(ref, str) else ""
-    if not name or name.startswith("rd-extension-"):
+    if not name or hostenv.is_extension_project(name):
         raise ToolError("Give the project's name (see list_projects)")
     members = [c for c in await _containers(cx) if (c.get("Labels") or {}).get(PROJECT_LABEL) == name]
     if members:
@@ -4092,7 +4093,7 @@ def _only_remote(cx: Ctx, meta: dict, what: str) -> None:
     if cx.engine == LOCAL_ID:
         where = f" Its files are on the user's own computer: {', '.join(meta['configFiles']) or meta['workingDir'] or 'location unknown'}."
         raise ToolError(
-            f"On the local engine Pierside can't {what}: Compose there runs through Rancher Desktop's window, which this connection has no access to.{where} "
+            f"On the local engine Pierside can't {what}: Compose there runs through {hostenv.phrase('hostWindow')}, which this connection has no access to.{where} "
             "Read the files from disk yourself, ask the user to run Compose, or use control_project / recreate_container for existing containers."
         )
 
@@ -4439,7 +4440,7 @@ async def delete_image(cx: Ctx, args: dict) -> Out:
             raise ToolError(f"No image {ref!r} on this engine (see list_images)")
         raise
     if _protected_labels((info.get("Config") or {}).get("Labels"), ""):
-        raise Denied("That image belongs to a Rancher Desktop extension")
+        raise Denied(f"That image belongs to a {hostenv.extension_host()} extension")
     result = await cx.docker._query_json(f"images/{ref}", method="DELETE", params={"force": "true" if args.get("force") else "false"})
     done = sorted({"untagged" if "Untagged" in r else "deleted" for r in result}) if result else ["deleted"]
     return Out({"image": ref, "result": done}, f"{ref}: " + ", ".join(done) if result else f"{ref} deleted")
@@ -4487,7 +4488,7 @@ async def _prune_plan(cx: Ctx, what, everything: bool) -> list[tuple[str, str]]:
 
 
 # Images of Kubernetes (k3s) and of Rancher Desktop itself (its extension proxy), kept like extension images.
-_SYSTEM_IMAGES = ("rancher/mirrored-", "rancher/klipper-", "rancher/k3s", "rancher/local-path-provisioner", "registry.k8s.io/", "ghcr.io/rancher-sandbox/")
+_SYSTEM_IMAGES = hostenv.PROTECTED_IMAGE_PREFIXES
 
 
 async def _image_prune_plan(cx: Ctx, everything: bool) -> list[dict]:
@@ -4563,7 +4564,7 @@ async def prune_preview(cx: Ctx, args: dict) -> Out:
             out["wouldOnlyUntag"] = untagged
         protected = [", ".join(e["tags"]) or e["id"] for e in plan if e["kind"] == "protected"]
         if protected:
-            out["kept"] = {"images": protected, "reason": "they belong to Rancher Desktop extensions or Kubernetes"}
+            out["kept"] = {"images": protected, "reason": f"they belong to {hostenv.extension_host()} extensions or Kubernetes"}
     elif what == "build_cache":
         from app.routers.system import summarise_df
 

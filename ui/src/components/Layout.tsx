@@ -5,7 +5,9 @@ import ComputerIcon from "@mui/icons-material/Computer";
 import CloudOutlinedIcon from "@mui/icons-material/CloudOutlined";
 import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import SpaceDashboardOutlinedIcon from "@mui/icons-material/SpaceDashboardOutlined";
-import { api, inExtension, openExternal } from "../api/ddclient";
+import { api, openExternal } from "../api/ddclient";
+import { host } from "../host";
+import { useHostInfo } from "../hooks/useHostInfo";
 import { usePersistentState } from "../hooks/usePersistentState";
 import OpenInNewIcon from "@mui/icons-material/OpenInNew";
 import KeyboardDoubleArrowLeftIcon from "@mui/icons-material/KeyboardDoubleArrowLeft";
@@ -49,6 +51,7 @@ const sectionOf = (route: string[]) => (route[0] === "projects" ? "containers" :
 
 /** The active engine (opens the engine menu), and under it, as its second line, Engines at a glance. */
 function EngineSwitcher({ collapsed, glance }: { collapsed: boolean; glance: boolean }) {
+  const hi = useHostInfo();
   const { engine } = useEngine();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const [list, setList] = useState<EngineList | null>(null);
@@ -73,7 +76,7 @@ function EngineSwitcher({ collapsed, glance }: { collapsed: boolean; glance: boo
             {!collapsed && (
               <ListItemText
                 primary={meta?.name ?? "Local"}
-                secondary={meta?.type === "ssh" ? engineSubtitle(meta.name, meta.target) : "Rancher Desktop"}
+                secondary={meta?.type === "ssh" ? engineSubtitle(meta.name, meta.target) : (hi.engineLabel ?? "This computer")}
                 primaryTypographyProps={{ noWrap: true, fontSize: 12.5, fontWeight: 600 }}
                 secondaryTypographyProps={{ noWrap: true, fontSize: 11 }}
               />
@@ -122,7 +125,7 @@ function EngineSwitcher({ collapsed, glance }: { collapsed: boolean; glance: boo
             <ListItemIcon>
               {switching === e.id ? <CircularProgress size={16} /> : e.type === "ssh" ? <CloudOutlinedIcon fontSize="small" /> : <ComputerIcon fontSize="small" />}
             </ListItemIcon>
-            <ListItemText primary={e.name} secondary={e.type === "ssh" ? engineSubtitle(e.name, `${e.user}@${e.host}`) : "Rancher Desktop"} />
+            <ListItemText primary={e.name} secondary={e.type === "ssh" ? engineSubtitle(e.name, `${e.user}@${e.host}`) : (hi.engineLabel ?? "This computer")} />
             {e.color && <Box sx={{ width: 10, height: 10, borderRadius: "50%", bgcolor: e.color, ml: 2, flexShrink: 0 }} />}
           </MenuItem>
         ))}
@@ -222,7 +225,7 @@ function Sidebar({ route }: { route: string[] }) {
       <Box sx={{ flex: 1 }} />
       <List dense disablePadding sx={{ pb: 1 }}>
         {item("access", "AI access", <SmartToyOutlinedIcon fontSize="small" />, () => navigate("access"), active === "access")}
-        {inExtension && item("window", "Open in separate window", <OpenInNewIcon fontSize="small" />, () => void openSeparateWindow())}
+        {host.canOpenSeparateWindow && item("window", "Open in separate window", <OpenInNewIcon fontSize="small" />, () => void openSeparateWindow())}
         {item(
           "collapse",
           collapsed ? "Expand sidebar" : "Collapse sidebar",

@@ -53,9 +53,17 @@ import { RunDialog } from "./RunDialog";
 import { CopyToEngineDialog } from "./CopyToEngineDialog";
 import MoveUpOutlinedIcon from "@mui/icons-material/MoveUpOutlined";
 import type { ImageRow } from "./types";
+import { hostInfo } from "../../hooks/useHostInfo";
 
 type Filter = "all" | "used" | "unused";
 type SortKey = "name" | "created" | "size";
+
+function systemImageWarning(): string {
+  const { engineLabel } = hostInfo();
+  return engineLabel
+    ? `This image belongs to ${engineLabel} or to one of its extensions. Deleting it can break ${engineLabel}, its Kubernetes cluster or that extension.`
+    : "This image belongs to the engine's Kubernetes cluster or to an extension. Deleting it can break that cluster or extension.";
+}
 
 export function useImageActions(reload: () => void) {
   const { toast, confirm } = useFeedback();
@@ -68,7 +76,7 @@ export function useImageActions(reload: () => void) {
         rows.length === 1
           ? `"${label(rows[0])}" will be removed. If the image has other tags, only this tag is removed.`
           : "The selected images (or tags) will be removed.",
-      warning: rows.some((r) => r.isSystem) ? "This image belongs to Rancher Desktop or to one of its extensions. Deleting it can break Rancher Desktop, its Kubernetes cluster or that extension." : undefined,
+      warning: rows.some((r) => r.isSystem) ? systemImageWarning() : undefined,
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -102,7 +110,7 @@ function PruneDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
       const r = await api.post<{ deleted: string[]; spaceReclaimed: number; failed?: string[]; kept?: string[] }>(`/images/prune?mode=${mode}`);
       // "unused" goes image by image (keeping Rancher's, Kubernetes' and extensions' images); "dangling" is the engine's prune.
       const what = mode === "unused" ? "image" : "image layer";
-      const kept = r.kept?.length ? ` (${r.kept.length} of Rancher Desktop, Kubernetes or extensions kept)` : "";
+      const kept = r.kept?.length ? ` (${r.kept.length} of ${hostInfo().engineLabel ? `${hostInfo().engineLabel}, ` : ""}Kubernetes or extensions kept)` : "";
       toast("success", `${r.deleted.length} ${what}${r.deleted.length === 1 ? "" : "s"} removed, ${mode === "unused" ? "at most " : ""}${formatBytes(r.spaceReclaimed)} reclaimed${kept}`);
       if (r.failed?.length) toast("warning", `Not deleted: ${r.failed.slice(0, 3).join("; ")}${r.failed.length > 3 ? ` and ${r.failed.length - 3} more` : ""}`);
       onDone();

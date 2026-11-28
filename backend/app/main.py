@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from app.config import WS_TOKEN, public_port
 from app.security import DEV_ORIGINS
 from app.routers import commands, compose, glance, hostperf, containers, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, projects, standalone, swarm, system, volumes
+from app.services import hostenv
 from app.services.docker_client import close_docker, get_docker
 from app.services.engines import engines
 from app.services.hub import hub
@@ -30,6 +31,7 @@ log = logging.getLogger("pierside")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await discover_public_port()
+    await hostenv.detect_local_engine()  # names the local engine before anything lists it
     await engines.startup()
     await forwards.startup()
     await remove_all_helpers()  # stale helpers from a previous run
@@ -47,12 +49,12 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Pierside backend", lifespan=lifespan)
-# CORS for the Vite dev server, and for the extension frame (x-rd-extension://…) when it calls the TCP port
+# CORS for the Vite dev server, and for the extension frame (hostenv.ORIGIN_PREFIXES) when it calls the TCP port
 # directly (downloads, uploads) and must read the response. Every request still needs the token (security.py).
 app.add_middleware(
     CORSMiddleware,
     allow_origins=sorted(DEV_ORIGINS),
-    allow_origin_regex=r"x-rd-extension://.*",
+    allow_origin_regex=hostenv.origin_regex(),
     allow_methods=["*"],
     allow_headers=["*"],
 )

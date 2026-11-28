@@ -45,12 +45,13 @@ import { href, navigate } from "../../hooks/useRoute";
 import { EmptyState, PageHeader, SearchField } from "../../components/common";
 import { RANCHER_WARNING, useFeedback } from "../../components/Feedback";
 import { copyText, formatBytes, relativeTime } from "../../utils/format";
+import { isExtensionName, isExtensionProject } from "../../utils/extension";
 import type { Volume } from "./types";
 
 type Filter = "all" | "used" | "unused";
 
 // Rancher's own extension plumbing (like Docker Desktop, extension resources are hidden).
-const isExtensionVolume = (v: Volume) => (v.project ?? "").startsWith("rd-extension-");
+const isExtensionVolume = (v: Volume) => isExtensionProject(v.project);
 type SortKey = "name" | "created" | "size";
 
 export function useVolumeActions(reload: () => void) {
@@ -61,7 +62,7 @@ export function useVolumeActions(reload: () => void) {
       title: names.length === 1 ? "Delete volume?" : `Delete ${names.length} volumes?`,
       message: names.length === 1 ? `"${names[0]}" and all data stored in it will be permanently deleted.` : "The selected volumes and all their data will be permanently deleted.",
       // Compose prefixes a volume's name with its project, so the name identifies extension volumes.
-      warning: names.some((n) => n.startsWith("rd-extension-")) ? RANCHER_WARNING.extension : undefined,
+      warning: names.some(isExtensionName) ? RANCHER_WARNING.extension : undefined,
       confirmLabel: "Delete forever",
       destructive: true,
     });

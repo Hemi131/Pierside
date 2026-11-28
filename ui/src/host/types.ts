@@ -1,0 +1,82 @@
+/**
+ * What the program around the UI provides. The UI runs inside Rancher Desktop (ddClient), in a plain
+ * browser (the separate window served by the backend, or the Vite dev server), and later in Pierside's
+ * own desktop app. Views never talk to ddClient directly: they use `host` (host/index.ts).
+ *
+ * An optional member means "this host can't do that": callers test for the member and show their
+ * "not available here" state, never ask which host it is.
+ */
+
+export type HostKind = "rancher" | "docker-desktop" | "browser" | "app";
+export type Severity = "success" | "warning" | "error";
+
+export interface CliLine {
+  s: "stdout" | "stderr";
+  m: string;
+}
+
+export interface CliRun {
+  /** Stops the process; onClose still follows. */
+  close(): void;
+}
+
+export interface CliHandlers {
+  cwd?: string;
+  /** Whole lines, without their line break. */
+  onLine(line: CliLine): void;
+  /** The process couldn't run (onClose(-1) follows). Without a handler it arrives as a stderr line. */
+  onError?(message: string): void;
+  /** Exit code; -1 when the process couldn't be started or reported none. Called once. */
+  onClose(code: number): void;
+}
+
+export interface Host {
+  kind: HostKind;
+  /** The user's computer: "win32" | "darwin" | "linux", or null when the host can't tell. */
+  platform: string | null;
+
+  /** A JSON request to the backend, with the session token. Rejects with ApiError. */
+  request<T>(method: string, url: string, body?: unknown): Promise<T>;
+  /** The session token for ws:// URLs and binary transfers on the backend's TCP port; "" if unknown. */
+  token(refresh?: boolean): Promise<string>;
+  /** Error report to POST /diag (needs no token); never throws. */
+  diag(body: unknown): void;
+  openExternal(url: string): void;
+
+  /** A system notification shown by the host itself, whether or not the page reports itself focused. */
+  /** Rejects, with the reason for the user, when the system didn't show it (Linux without a notification service, Docker Desktop). */
+  notify?(severity: Severity, title: string, body: string): Promise<void>;
+  /** The host's own file dialog; null when cancelled. */
+  pickPaths?(opts: { folder?: boolean; filters?: { name: string; extensions: string[] }[] }): Promise<string[] | null>;
+  /** One of Pierside's host binaries (metadata.json `host.binaries`). Throws {stderr, message} if it can't start. */
+  runHostBinary?(name: string, args: string[]): Promise<{ stdout: string; stderr: string }>;
+  /** The user's own docker CLI, streaming its output (args without the leading "docker"). */
+  dockerCli?(args: string[], handlers: CliHandlers): CliRun;
+
+  /** Pierside's app updates itself: `check` = the version it would install (null: none for this build). */
+  appUpdate?: {
+    check(): Promise<{ version: string } | null>;
+    /** Downloads, installs and restarts the app; resolves only if that failed to happen. */
+    install(onProgress: (downloaded: number, total: number | null) => void): Promise<void>;
+  };
+
+  /** The licence files bundled with Pierside's app itself (its crates, WebView2, the AppImage's libraries). */
+  appLicenses?(): Promise<{ name: string; text: string }[]>;
+
+  /** Colours of the host's own window frame (title bar): fixed light / dark, or null = the system's. */
+  setWindowTheme?(mode: "light" | "dark" | null): void;
+
+  /** Find the backend again and open a new session (Pierside's app); absent: the user has to. */
+  reconnect?(): void;
+
+  /** Pierside's app: back to its start screen to choose the docker context it runs the backend on. */
+  chooseContext?(): void;
+  /** The docker context the app chose, when it isn't the CLI's current (null: the CLI's own).
+   *  Commands meant for the same engine (the AI access bridge) name it with `--context`. */
+  dockerContext?(): Promise<string | null>;
+
+  /** Can open the backend's separate window (a host that already is a separate window can't). */
+  canOpenSeparateWindow: boolean;
+  /** Ctrl+V never reaches the page as a paste event, so editors read the clipboard themselves. */
+  pasteViaClipboardApi: boolean;
+}

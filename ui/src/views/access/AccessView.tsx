@@ -43,7 +43,8 @@ import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import KeyOutlinedIcon from "@mui/icons-material/KeyOutlined";
 import TerminalIcon from "@mui/icons-material/Terminal";
 import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
-import { api, dd } from "../../api/ddclient";
+import { api } from "../../api/ddclient";
+import { host } from "../../host";
 import { addToAssistant, Assistant, ASSISTANT_LABEL, canSetUp, installedAssistants, removeFromAssistants } from "../../api/assistants";
 import { useResource } from "../../hooks/useResource";
 import { EmptyState, PageHeader } from "../../components/common";
@@ -53,6 +54,7 @@ import { usePersistentState } from "../../hooks/usePersistentState";
 import { MONO } from "../../theme";
 import { copyText, relativeTime } from "../../utils/format";
 import type { EngineList } from "../engines/engineApi";
+import { hostInfo } from "../../hooks/useHostInfo";
 
 type Action =
   | "logs"
@@ -314,6 +316,12 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
   // For one project only: the folder the assistant's command is run in (remembered between dialogs).
   const [folder, setFolder] = usePersistentState("access.projectFolder", "");
   useEffect(() => setAdded(null), [shown?.profile.id, tab, everywhere, folder]);
+  // Pierside's app on a docker context of its own: the assistant's docker command must name it, or it
+  // would reach the engine of the CLI's current context instead.
+  const [context, setContext] = useState<string | null>(null);
+  useEffect(() => {
+    void host.dockerContext?.().then(setContext);
+  }, []);
   if (!shown) return null;
   const here = everywhere || !canSetUp ? "" : folder;
   // A token can't be shown again: don't let it slip away with an accidental click.
@@ -331,14 +339,17 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
   };
   const trusted = shown.profile.trustAlways || (!!shown.profile.trustedUntil && shown.profile.trustedUntil * 1000 > Date.now());
   const pickFolder = async () => {
-    const res = (await dd!.desktopUI.dialog.showOpenDialog({ properties: ["openDirectory"] })) as { canceled: boolean; filePaths: string[] };
-    if (!res.canceled && res.filePaths[0]) setFolder(res.filePaths[0]);
+    const paths = await host.pickPaths?.({ folder: true });
+    if (paths?.[0]) setFolder(paths[0]);
   };
   const name = `pierside-${slug(shown.profile.name)}`;
   const backend = container || "<pierside backend container>";
-  const args = shown.token
-    ? ["exec", "-i", "-e", `PIERSIDE_MCP_TOKEN=${shown.token}`, backend, "python", "-m", "app.mcp_stdio"]
-    : ["exec", "-i", backend, "python", "-m", "app.mcp_stdio", "--profile", shown.profile.id];
+  const args = [
+    ...(context ? ["--context", context] : []),
+    ...(shown.token
+      ? ["exec", "-i", "-e", `PIERSIDE_MCP_TOKEN=${shown.token}`, backend, "python", "-m", "app.mcp_stdio"]
+      : ["exec", "-i", backend, "python", "-m", "app.mcp_stdio", "--profile", shown.profile.id]),
+  ];
   const claude = `claude mcp add ${everywhere ? "--scope user " : ""}${name} -- docker ${args.join(" ")}`;
   const devin = `devin mcp add ${everywhere ? "-s user " : ""}${name} -- docker ${args.join(" ")}`;
   const cli = tab === 0 ? { app: "Claude Code", command: claude } : { app: "Devin CLI", command: devin };
@@ -452,7 +463,7 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
           </>
         )}
         <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>
-          Rancher Desktop and Pierside must be running for the assistant to connect.
+          {hostInfo().host === "app" ? "Pierside" : `${hostInfo().hostName} and Pierside`} must be running for the assistant to connect.
         </Typography>
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2 }}>
@@ -588,7 +599,7 @@ function EditDialog({
   const noScope = !f.god && !f.allContainers && !lines(f.projects).length && !lines(f.containers).length && !f.pickedProjects.length && !f.pickedContainers.length;
   const noEngine = !f.allEngines && f.engines.length === 0;
   const valid = !!f.name.trim() && (f.god || !badPath) && !noEngine;
-  const engineList = engines?.engines ?? [{ id: "local", name: "Local (Rancher Desktop)" }];
+  const engineList = engines?.engines ?? [{ id: "local", name: hostInfo().localEngineName }];
   // A sub-option of "Change files": under it in the list of permissions, under "Allow everything" when that hides the list.
   const noShellWrites = (sx: object) => (
     <FormControlLabel
@@ -864,7 +875,7 @@ function EditDialog({
               </>
             )}
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-              Containers of Pierside, other Rancher Desktop extensions and Kubernetes are never shared.
+              Containers of Pierside, other {hostInfo().extensionHost} extensions and Kubernetes are never shared.
             </Typography>
           </Box>
           )}

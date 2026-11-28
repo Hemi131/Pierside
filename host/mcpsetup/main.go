@@ -52,6 +52,9 @@ var (
 	// python -m app.mcp_stdio [--profile <id>]`. Plain words only: no quotes, spaces or shell
 	// characters, so nothing can be smuggled through a .cmd wrapper's command line.
 	validArg = regexp.MustCompile(`^[A-Za-z0-9_.=:/-]{1,200}$`)
+	// The app's docker context, when the user chose one there (docker's own rule, without the `+`
+	// that validArg doesn't take).
+	validContext = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 )
 
 func main() {
@@ -116,10 +119,17 @@ func run(args []string) result {
 	return result{Message: "unknown command " + args[0]}
 }
 
-// pierside checks the exact shape of the command to register: `docker exec -i [-e
-// PIERSIDE_MCP_TOKEN=…] <container> python -m app.mcp_stdio [--profile <id>]`. Anything else, even
-// made of plain words, could make an assistant start some other docker command on every launch.
+// pierside checks the exact shape of the command to register: `docker [--context <name>] exec -i
+// [-e PIERSIDE_MCP_TOKEN=…] <container> python -m app.mcp_stdio [--profile <id>]`. Anything else,
+// even made of plain words, could make an assistant start some other docker command on every launch.
+// The context is there when the app uses one other than the CLI's current (its own choice).
 func pierside(cmd []string) bool {
+	if len(cmd) >= 3 && cmd[0] == "docker" && cmd[1] == "--context" {
+		if !validContext.MatchString(cmd[2]) {
+			return false
+		}
+		cmd = append([]string{"docker"}, cmd[3:]...)
+	}
 	if len(cmd) < 3 || cmd[0] != "docker" || cmd[1] != "exec" || cmd[2] != "-i" {
 		return false
 	}

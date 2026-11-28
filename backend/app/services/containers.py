@@ -4,6 +4,7 @@ import asyncio
 import re
 from typing import Any
 
+from app.services import hostenv
 from app.services.docker_client import query_json
 
 PROJECT_LABEL = "com.docker.compose.project"
@@ -103,9 +104,9 @@ def _normalise(c: dict, extra: dict) -> dict:
         "swarmServiceId": labels.get("com.docker.swarm.service.id"),
         "swarmTaskId": labels.get("com.docker.swarm.task.id"),
         # Hidden by default in the UI, like Docker Desktop's "show system/extension containers".
-        "isSystem": "io.kubernetes.pod.name" in labels or name.startswith("k8s_"),
-        "isExtension": (labels.get(PROJECT_LABEL) or "").startswith("rd-extension-")
-        or "com.docker.desktop.extension.api.version" in labels
+        "isSystem": hostenv.is_kubernetes(labels) or name.startswith("k8s_"),
+        "isExtension": hostenv.is_extension_project(labels.get(PROJECT_LABEL))
+        or hostenv.EXTENSION_LABEL in labels
         or "com.pierside.helper" in labels,
         "mounts": [
             {"type": m.get("Type"), "name": m.get("Name"), "source": m.get("Source"), "destination": m.get("Destination"), "rw": m.get("RW")}

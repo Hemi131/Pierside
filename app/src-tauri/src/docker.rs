@@ -1,0 +1,271 @@
+//! The user's own docker CLI: found once, run without a console window. Going through the CLI (not
+//! the Docker API) means the app uses whatever engine the CLI uses: DOCKER_HOST, then the current
+//! docker context (Rancher Desktop, Docker Desktop, a remote context, ...).
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+/// CREATE_NO_WINDOW: docker.exe is a console program; without this every call flashes a window.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub struct Output {
+    /// None: killed at the timeout.
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Output {
+    pub fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+    /// What went wrong, in the CLI's own words.
+    pub fn problem(&self) -> String {
+        let text = if self.stderr.trim().is_empty() { self.stdout.trim() } else { self.stderr.trim() };
+        match self.code {
+            None => format!("timed out{}", if text.is_empty() { String::new() } else { format!(": {text}") }),
+            Some(c) if text.is_empty() => format!("exit code {c}"),
+            Some(_) => text.to_string(),
+        }
+    }
+}
+
+/// `docker.exe` on PATH, else where Rancher Desktop and Docker Desktop install it.
+pub fn find() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "docker.exe" } else { "docker" };
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join(exe);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let mut known: Vec<PathBuf> = Vec::new();
+    // Linux: Rancher Desktop's own CLI folder, then the usual places (a desktop launch may have a short PATH).
+    if let Some(home) = std::env::var_os("HOME") {
+        known.push(Path::new(&home).join(".rd/bin").join(exe));
+    }
+    known.push(PathBuf::from("/usr/local/bin").join(exe));
+    known.push(PathBuf::from("/usr/bin").join(exe));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        known.push(Path::new(&local).join(r"Programs\Rancher Desktop\resources\resources\win32\bin").join(exe));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        known.push(Path::new(&pf).join(r"Docker\Docker\resources\bin").join(exe));
+        known.push(Path::new(&pf).join(r"Rancher Desktop\resources\resources\win32\bin").join(exe));
+    }
+    known.into_iter().find(|p| p.is_file())
+}
+
+/// The docker context chosen in the app (settings.rs); None = the CLI's own (DOCKER_CONTEXT, then
+/// `docker context use`). Never written to the CLI's config: the user's terminal stays as it was.
+static CONTEXT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_context(name: Option<String>) {
+    *CONTEXT.lock().unwrap() = name;
+}
+
+pub fn context() -> Option<String> {
+    CONTEXT.lock().unwrap().clone()
+}
+
+/// DOCKER_HOST, when set: it wins over every context, as it does for the CLI.
+pub fn docker_host() -> Option<String> {
+    std::env::var("DOCKER_HOST").ok().filter(|h| !h.trim().is_empty())
+}
+
+/// A docker command on the app's engine: every call the app makes (the start, the UI's console and
+/// Compose runs) goes through here, so they all reach the same engine as the backend.
+pub fn command(docker: &Path, args: &[&str]) -> Command {
+    let mut c = cli_default_command(docker, args);
+    if let (Some(name), None) = (context(), docker_host()) {
+        c.env("DOCKER_CONTEXT", name);
+    }
+    c
+}
+
+/// The CLI as the user's terminal has it (listing contexts and which one is the CLI's current).
+pub fn cli_default_command(docker: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(docker);
+    c.args(args);
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
+    // Its own process group, so kill_tree can end what it started (compose runs as a child).
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    c
+}
+
+/// Run to completion (or `timeout`), collecting the output.
+pub fn run(docker: &Path, args: &[&str], timeout: Duration) -> Output {
+    let started = Instant::now();
+    let out = run_untimed(command(docker, args), docker, timeout);
+    // PIERSIDE_TIMING=1 (development): how long each call of the start took.
+    if std::env::var_os("PIERSIDE_TIMING").is_some() {
+        eprintln!("{:>6} ms  docker {}", started.elapsed().as_millis(), args.join(" "));
+    }
+    out
+}
+
+/// `run` without the app's chosen context: the CLI as the user's terminal has it.
+pub fn run_cli_default(docker: &Path, args: &[&str], timeout: Duration) -> Output {
+    run_untimed(cli_default_command(docker, args), docker, timeout)
+}
+
+fn run_untimed(mut cmd: Command, docker: &Path, timeout: Duration) -> Output {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Output { code: Some(-1), stdout: String::new(), stderr: format!("can't run {}: {e}", docker.display()) },
+    };
+    let out = reader(child.stdout.take());
+    let err = reader(child.stderr.take());
+    let code = wait(&mut child, timeout);
+    Output { code, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() }
+}
+
+/// Like `run`, with each stdout line handed to `on_line` as it comes (on this thread).
+pub fn run_lines(docker: &Path, args: &[&str], timeout: Duration, on_line: &mut dyn FnMut(&str)) -> Output {
+    let mut cmd = command(docker, args);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Output { code: Some(-1), stdout: String::new(), stderr: format!("can't run {}: {e}", docker.display()) },
+    };
+    let (tx, rx) = mpsc::channel::<String>();
+    let stdout = child.stdout.take();
+    let out = thread::spawn(move || {
+        let mut all = String::new();
+        if let Some(p) = stdout {
+            for line in BufReader::new(p).lines() {
+                let Ok(line) = line else { break };
+                all.push_str(&line);
+                all.push('\n');
+                let _ = tx.send(line);
+            }
+        }
+        all
+    });
+    let err = reader(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) if Instant::now() < deadline => on_line(&line),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            // Output closed, or the time is up (wait then ends it).
+            Ok(_) | Err(_) => break,
+        }
+    }
+    let code = wait(&mut child, deadline.saturating_duration_since(Instant::now()));
+    Output { code, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() }
+}
+
+/// The engine isn't there (yet): not started, still starting, or stopped. Waiting for it makes sense;
+/// any other failure (no such context, TLS, an API version clash) won't go away by itself.
+pub fn engine_down(out: &Output) -> bool {
+    if out.code.is_none() {
+        return true; // timed out
+    }
+    let e = out.stderr.to_lowercase();
+    if e.contains("context not found") || e.contains("permission denied") {
+        return false;
+    }
+    [
+        "cannot find the file specified",    // Windows: no such named pipe
+        "if the daemon is running",          // CLI 29: "failed to connect to the docker API at …"
+        "is the docker daemon running",      // older CLIs
+        "cannot connect to the docker daemon",
+        "connection refused",
+        "actively refused",                  // Windows' "connection refused"
+        "no such file or directory",         // a unix socket that isn't there
+        "500 internal server error",         // Docker Desktop while it starts
+        "all pipe instances are busy",
+        "the pipe is being closed",
+    ]
+    .iter()
+    .any(|m| e.contains(m))
+}
+
+fn reader<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
+fn wait(child: &mut Child, timeout: Duration) -> Option<i32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.code().unwrap_or(-1)),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            _ => {
+                kill_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// End a docker process and everything it started (compose runs as a child of docker.exe).
+pub fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        // The process group command() gave it: TERM first, KILL if it is still there after 2 s.
+        let group = format!("-{pid}");
+        let _ = Command::new("kill").args(["-TERM", "--", &group]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            let _ = Command::new("kill").args(["-KILL", "--", &group]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed(stderr: &str) -> Output {
+        Output { code: Some(1), stdout: String::new(), stderr: stderr.into() }
+    }
+
+    #[test]
+    fn tells_a_missing_engine_from_other_failures() {
+        // Recorded (CLI 29.9, Windows): a pipe nobody listens on, an unknown context.
+        assert!(engine_down(&failed("failed to connect to the docker API at npipe:////./pipe/nope; check if the path is correct and if the daemon is running: open //./pipe/nope: The system cannot find the file specified.")));
+        assert!(engine_down(&failed(r#"error during connect: Get "http://127.0.0.1:23755/v1.56/version": dial tcp 127.0.0.1:23755: connectex: No connection could be made because the target machine actively refused it."#)));
+        assert!(!engine_down(&failed(r#"Failed to initialize: unable to resolve docker endpoint: context "nosuch": context not found: open C:\Users\me\.docker\contexts\meta\9e62\meta.json: The system cannot find the path specified."#)));
+        // Older CLIs and Linux.
+        assert!(engine_down(&failed("error during connect: Get \"http://%2F%2F.%2Fpipe%2FdockerDesktopLinuxEngine/v1.47/version\": open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.")));
+        assert!(engine_down(&failed("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")));
+        assert!(engine_down(&failed("request returned 500 Internal Server Error for API route and version http://%2F%2F.%2Fpipe%2FdockerDesktopLinuxEngine/v1.47/version, check if the server supports the requested API version")));
+        assert!(engine_down(&Output { code: None, stdout: String::new(), stderr: String::new() }), "timed out");
+        assert!(!engine_down(&failed("permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Get \"http://%2Fvar%2Frun%2Fdocker.sock/v1.47/version\": dial unix /var/run/docker.sock: connect: permission denied")));
+        assert!(!engine_down(&failed("Error response from daemon: client version 1.52 is too new. Maximum supported API version is 1.41")));
+        assert!(!engine_down(&failed("error during connect: tls: failed to verify certificate: x509: certificate signed by unknown authority")));
+    }
+}

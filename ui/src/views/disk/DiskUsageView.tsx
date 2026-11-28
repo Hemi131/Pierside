@@ -12,6 +12,7 @@ import { href } from "../../hooks/useRoute";
 import { EmptyState, PageHeader } from "../../components/common";
 import { useFeedback } from "../../components/Feedback";
 import { formatBytes } from "../../utils/format";
+import { hostInfo } from "../../hooks/useHostInfo";
 
 interface Item {
   id: string;
@@ -47,7 +48,10 @@ const CATEGORIES: {
     icon: <LayersOutlinedIcon />,
     activeLabel: "in use",
     cleanLabel: "Remove unused images",
-    confirm: "Every image not used by a container will be deleted. That includes Rancher Desktop's own images that aren't in use right now; they are downloaded again when needed.",
+    get confirm() {
+      const { engineLabel } = hostInfo();
+      return `Every image not used by a container will be deleted. That includes ${engineLabel ? `${engineLabel}'s` : "the engine's"} own images that aren't in use right now; they are downloaded again when needed.`;
+    },
     link: (i) => href("images", i.name.includes("<none>") ? i.id : i.name),
   },
   {

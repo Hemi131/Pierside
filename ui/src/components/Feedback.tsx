@@ -1,6 +1,7 @@
 /** Toasts (in-app snackbars — Rancher's ddClient toasts are OS notifications) and confirm dialogs. */
 import { createContext, Fragment, ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Alert, Button, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, Snackbar } from "@mui/material";
+import { hostInfo } from "../hooks/useHostInfo";
 
 type Severity = "success" | "info" | "warning" | "error";
 interface Toast {
@@ -25,10 +26,17 @@ interface FeedbackCtx {
 
 const Ctx = createContext<FeedbackCtx | null>(null);
 
-/** Warnings for deleting something that belongs to Rancher Desktop itself or to one of its extensions. */
+/** Warnings for deleting something that belongs to the program behind the engine (Rancher Desktop) or to one of its extensions. */
 export const RANCHER_WARNING = {
-  system: "This is part of Rancher Desktop's own setup (Kubernetes). Deleting it can break Rancher Desktop or its cluster.",
-  extension: "This belongs to a Rancher Desktop extension (Pierside itself is one). Deleting it can break that extension or erase its saved data, such as Pierside's engines and SSH keys.",
+  get system() {
+    const { engineLabel } = hostInfo();
+    return engineLabel
+      ? `This is part of ${engineLabel}'s own setup (Kubernetes). Deleting it can break ${engineLabel} or its cluster.`
+      : "This is part of the engine's Kubernetes setup. Deleting it can break the cluster.";
+  },
+  get extension() {
+    return `This belongs to a ${hostInfo().extensionHost} extension (Pierside itself is one). Deleting it can break that extension or erase its saved data, such as Pierside's engines and SSH keys.`;
+  },
 };
 
 export function FeedbackProvider({ children }: { children: ReactNode }) {

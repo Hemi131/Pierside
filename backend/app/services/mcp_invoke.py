@@ -30,7 +30,7 @@ from typing import Awaitable, Callable
 import aiodocker
 import aiohttp
 
-from app.services import mcp_tools
+from app.services import hostenv, mcp_tools
 from app.services.engines import EngineError
 from app.services.mcp_access import APPROVAL_WAIT_S, Profile, UnsafePath, approvals, begin, clients, record, session_code, waiting
 
@@ -92,7 +92,7 @@ def call_detail(args: dict) -> str:
 
 async def _approved(profile: Profile, session: str, name: str, args: dict, target: str, row: dict) -> str | None:
     """Approval-mode profiles: ask the user where needed. Returns why not, or None to go ahead."""
-    where = "Pierside (Rancher Desktop) under AI access"
+    where = f"{hostenv.phrase('pierside')} under AI access"
     if not approvals.session_ok(profile, session):
         waiting(row, True)
         answer = await approvals.ask(profile, session, "session", name, target, "")

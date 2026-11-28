@@ -1,0 +1,447 @@
+//! Pierside's desktop app (Windows first). The window opens on a small start screen (../splash)
+//! while backend::ensure finds the engine (the docker CLI's current context) and starts or reuses
+//! the backend container; then it shows the UI that backend serves at http://localhost:<port>/app/,
+//! signed in with a one-time ticket. That page reaches the app through the commands below and the
+//! dialog / notification / opener plugins, as granted by capabilities/remote-ui.json; the
+//! navigation guard keeps every other address out of the window.
+
+mod backend;
+mod bridge;
+mod docker;
+mod engines;
+mod hostbin;
+mod settings;
+mod update;
+
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::ipc::Channel;
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_window_state::WindowExt;
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum Status {
+    Step(backend::Step),
+    Waiting(backend::Waiting),
+    Failed(backend::Problem),
+    Ready,
+    /// The start screen shows the list of contexts (choose_context).
+    Choose,
+}
+
+struct Shell {
+    docker: Option<PathBuf>,
+    image: String,
+    /// The backend's host port, for the navigation guard (0 = none yet).
+    port: Arc<AtomicU16>,
+    starting: AtomicBool,
+    /// Ends a wait for the engine (a new start follows: another context).
+    cancel: AtomicBool,
+    /// The next start runs the backend container's own image (start_installed).
+    use_installed: AtomicBool,
+    history: Mutex<Vec<Status>>,
+    splash: Mutex<Option<Url>>,
+    runs: Arc<bridge::Runs>,
+}
+
+impl Shell {
+    fn report(&self, app: &AppHandle, s: Status) {
+        {
+            let mut h = self.history.lock().unwrap();
+            if matches!(s, Status::Step(_)) && h.iter().any(|x| matches!(x, Status::Failed(_) | Status::Ready)) {
+                h.clear(); // a new attempt after a failure or a reconnect
+            }
+            match (h.last_mut(), &s) {
+                // The same step again: its progress changed.
+                (Some(Status::Step(last)), Status::Step(new)) if last.text == new.text => *last = new.clone(),
+                _ => h.push(s.clone()),
+            }
+        }
+        let _ = app.emit("status", s);
+    }
+}
+
+/// Find or start the backend, then show its UI. Runs once at a time, off the main thread.
+fn launch(app: AppHandle) {
+    let shell = app.state::<Shell>();
+    if shell.starting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let shell = app.state::<Shell>();
+        shell.history.lock().unwrap().clear();
+        shell.cancel.store(false, Ordering::SeqCst);
+        let report = |e: backend::Event| {
+            shell.report(
+                &app,
+                match e {
+                    backend::Event::Step(s) => Status::Step(s),
+                    backend::Event::Waiting(w) => Status::Waiting(w),
+                },
+            )
+        };
+        let cancelled = || shell.cancel.load(Ordering::SeqCst);
+        let result = match &shell.docker {
+            None => Err(backend::Problem {
+                title: "The docker CLI wasn't found".into(),
+                detail: "Pierside looked for docker.exe on the PATH and where Rancher Desktop and Docker Desktop install it.".into(),
+                hint: Some("Install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, then try again.".into()),
+                installed: None,
+            }),
+            Some(dk) => backend::ensure(dk, &shell.image, shell.use_installed.swap(false, Ordering::SeqCst), &report, &cancelled),
+        };
+        let opened = result.and_then(|b| {
+            shell.port.store(b.port, Ordering::SeqCst);
+            backend::ticket(&b)
+                .map_err(|e| backend::Problem { title: "Pierside's backend didn't open a session".into(), detail: e, hint: None, installed: None })
+                .map(|url| (b, url))
+        });
+        match opened {
+            Ok((_b, url)) => {
+                shell.report(&app, Status::Ready);
+                if let (Some(w), Ok(url)) = (app.get_webview_window("main"), url.parse::<Url>()) {
+                    let _ = w.navigate(url);
+                }
+            }
+            // Cancelled: whoever cancelled starts again.
+            Err(_) if cancelled() => {}
+            Err(p) => shell.report(&app, Status::Failed(p)),
+        }
+        shell.starting.store(false, Ordering::SeqCst);
+    });
+}
+
+// ---- commands of the start screen ----
+
+#[tauri::command]
+fn start(app: AppHandle) {
+    launch(app);
+}
+
+#[tauri::command]
+fn status(shell: State<'_, Shell>) -> Vec<Status> {
+    shell.history.lock().unwrap().clone()
+}
+
+/// "Start Rancher Desktop" / "Start Docker Desktop" while waiting for the engine: only an id that
+/// engines::starters offers, never a path from the page. The wait goes on and notices the engine.
+#[tauri::command]
+async fn start_engine(app: AppHandle, id: String) -> Result<(), String> {
+    let docker = app.state::<Shell>().docker.clone();
+    tauri::async_runtime::spawn_blocking(move || engines::start(docker.as_deref(), &id)).await.map_err(|e| e.to_string())?
+}
+
+/// "Continue with the installed version": the new backend image couldn't be downloaded, so start
+/// the container that is there with its own image. The next start tries the new one again.
+#[tauri::command]
+fn start_installed(app: AppHandle, shell: State<'_, Shell>) {
+    shell.use_installed.store(true, Ordering::SeqCst);
+    launch(app);
+}
+
+/// The docker contexts to choose from (the start screen's list).
+#[tauri::command]
+async fn contexts(app: AppHandle) -> Result<settings::Contexts, String> {
+    let docker = app.state::<Shell>().docker.clone().ok_or("The docker CLI wasn't found")?;
+    tauri::async_runtime::spawn_blocking(move || settings::contexts(&docker)).await.map_err(|e| e.to_string())
+}
+
+/// Use this context from now on (None: the CLI's own), and start again on it. Only the app's
+/// choice: the CLI's current context (`docker context use`) stays as it is.
+#[tauri::command]
+fn use_context(app: AppHandle, name: Option<String>) -> Result<(), String> {
+    if let Some(n) = &name {
+        if !settings::valid_name(n) {
+            return Err(format!("\"{n}\" isn't a docker context name"));
+        }
+    }
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let mut s = settings::load(&dir);
+    s.context = name.clone();
+    settings::save(&dir, &s)?;
+    docker::set_context(name);
+    restart(app);
+    Ok(())
+}
+
+/// End a wait for the engine, if one is going on, and start again once that attempt has stopped.
+fn restart(app: AppHandle) {
+    app.state::<Shell>().cancel.store(true, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        while app.state::<Shell>().starting.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        launch(app);
+    });
+}
+
+// ---- commands of the UI (ui/src/host/tauri.ts) ----
+
+/// About → engine → Change: back to the start screen, with the list of contexts open. Choosing one
+/// (or Cancel) starts again from there.
+#[tauri::command]
+fn choose_context(app: AppHandle, shell: State<'_, Shell>) {
+    {
+        let mut h = shell.history.lock().unwrap();
+        h.clear();
+        h.push(Status::Choose);
+    }
+    if let (Some(w), Some(url)) = (app.get_webview_window("main"), shell.splash.lock().unwrap().clone()) {
+        let _ = w.navigate(url);
+    }
+}
+
+/// The context the app chose, when it is the one in use (DOCKER_HOST wins over it). The AI access
+/// setup names it in the bridge command, so the assistant reaches the same engine.
+#[tauri::command]
+fn app_context() -> Option<String> {
+    docker::context().filter(|_| docker::docker_host().is_none())
+}
+
+/// The session ended (the backend restarted, so its token changed): back to the start screen,
+/// which finds the backend again and opens a new session.
+#[tauri::command]
+fn reconnect(app: AppHandle, shell: State<'_, Shell>) {
+    if let (Some(w), Some(url)) = (app.get_webview_window("main"), shell.splash.lock().unwrap().clone()) {
+        let _ = w.navigate(url);
+    }
+    launch(app);
+}
+
+#[tauri::command]
+fn docker_cli(shell: State<'_, Shell>, args: Vec<String>, cwd: Option<String>, on_event: Channel<bridge::CliEvent>) -> u32 {
+    bridge::start(shell.runs.clone(), shell.docker.clone(), args, cwd, on_event)
+}
+
+#[tauri::command]
+fn docker_cli_kill(shell: State<'_, Shell>, id: u32) {
+    shell.runs.kill(id);
+}
+
+/// The Claude Code / Devin CLI setup helper (hostbin.rs); off the main thread, it may take a while.
+#[tauri::command]
+async fn run_host_binary(name: String, args: Vec<String>) -> Result<hostbin::Ran, String> {
+    tauri::async_runtime::spawn_blocking(move || hostbin::run(&name, &args)).await.map_err(|e| e.to_string())?
+}
+
+/// Whether the system can show a desktop notification. Linux: a notification service on the session
+/// bus (every desktop has one; WSLg doesn't). Elsewhere there always is one.
+#[tauri::command]
+async fn notifications_available() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        tauri::async_runtime::spawn_blocking(|| notify_rust::get_server_information().map(|_| ()).map_err(|e| e.to_string()))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct LicenseFile {
+    name: String,
+    text: String,
+}
+
+/// The licence texts bundled with the app (bundle.resources: licenses/), for About → Open-source
+/// licenses. Only the files in that folder, by name.
+#[tauri::command]
+async fn app_licenses(app: AppHandle) -> Result<Vec<LicenseFile>, String> {
+    let dir = app.path().resource_dir().map_err(|e| e.to_string())?.join("licenses");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
+        out.push(LicenseFile { name, text: String::from_utf8_lossy(&bytes).into_owned() });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+#[tauri::command]
+async fn update_check(app: AppHandle) -> Result<Option<update::Available>, String> {
+    update::check(app).await
+}
+
+#[tauri::command]
+async fn update_install(app: AppHandle) -> Result<(), String> {
+    update::install(app).await
+}
+
+/// PIERSIDE_PROBE=1 (development): once the UI has loaded, call what the page is granted and post the
+/// answers to the backend's /diag (read it with the token, dev/README.md). Checks the IPC on a new
+/// platform or webview without clicking through the UI.
+const PROBE: &str = r#"
+(async () => {
+  const t = window.__TAURI__;
+  const out = { kind: 'probe', tauri: !!t };
+  if (t) {
+    const call = (cmd, args) => t.core.invoke(cmd, args).then((v) => JSON.stringify(v), (e) => 'ERR ' + e);
+    out.updateCheck = await call('update_check');
+    out.notification = await call('plugin:notification|is_permission_granted');
+    out.notificationsAvailable = await call('notifications_available');
+    out.notAllowed = await call('plugin:dialog|message', { message: 'x' });
+    out.docker = await new Promise((resolve) => {
+      const ch = new t.core.Channel();
+      const lines = [];
+      ch.onmessage = (e) => { if (e.type === 'line') lines.push(e.m); else if (e.type === 'close') resolve({ code: e.code, lines }); };
+      t.core.invoke('docker_cli', { args: ['version', '--format', '{{.Client.Version}}'], cwd: null, onEvent: ch }).catch((e) => resolve('ERR ' + e));
+    });
+    out.setupHelper = await call('run_host_binary', { name: 'pierside-mcp-setup', args: ['find'] });
+  }
+  await fetch('/diag', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(out) });
+})();
+"#;
+
+/// Only the start screen and the backend's own address stay in the window.
+fn allowed_in_window(url: &Url, port: u16) -> bool {
+    match url.scheme() {
+        "tauri" | "about" | "data" => true,
+        "http" | "https" => {
+            let host = url.host_str().unwrap_or("");
+            host == "tauri.localhost" || ((host == "localhost" || host == "127.0.0.1") && port != 0 && url.port() == Some(port))
+        }
+        _ => false,
+    }
+}
+
+/// What the window keeps between starts: size, place, maximized (not visibility or decorations).
+fn window_flags() -> tauri_plugin_window_state::StateFlags {
+    use tauri_plugin_window_state::StateFlags;
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
+}
+
+pub fn run() {
+    let context = tauri::generate_context!();
+    // The app's version picks the backend image (0.0.0, a build that isn't a release: :edge).
+    let version = context.package_info().version.to_string();
+    let shell = Shell {
+        docker: docker::find(),
+        image: backend::image(&version),
+        port: Arc::new(AtomicU16::new(0)),
+        starting: AtomicBool::new(false),
+        cancel: AtomicBool::new(false),
+        use_installed: AtomicBool::new(false),
+        history: Mutex::new(Vec::new()),
+        splash: Mutex::new(None),
+        runs: Arc::new(bridge::Runs::default()),
+    };
+    let app = tauri::Builder::default()
+        // First, so a second start ends before it does anything else.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_window_state::Builder::new().with_state_flags(window_flags()).skip_initial_state("main").build())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(shell)
+        .invoke_handler(tauri::generate_handler![
+            start,
+            status,
+            start_engine,
+            start_installed,
+            contexts,
+            use_context,
+            choose_context,
+            app_context,
+            reconnect,
+            docker_cli,
+            docker_cli_kill,
+            run_host_binary,
+            notifications_available,
+            app_licenses,
+            update_check,
+            update_install
+        ])
+        .setup(|app| {
+            let port = app.state::<Shell>().port.clone();
+            let nav_app = app.handle().clone();
+            let new_app = app.handle().clone();
+            let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("Pierside")
+                .inner_size(1440.0, 900.0)
+                .min_inner_size(900.0, 600.0)
+                .on_navigation(move |url| {
+                    if allowed_in_window(url, port.load(Ordering::SeqCst)) {
+                        return true;
+                    }
+                    let _ = nav_app.opener().open_url(url.as_str(), None::<&str>);
+                    false
+                })
+                .on_page_load(|w, payload| {
+                    // The start screen's own address, for going back to it (reconnect, choose_context).
+                    // Taken from its load: right after build() the hidden window is still at about:blank.
+                    let url = payload.url();
+                    if url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") {
+                        let shell = w.app_handle().state::<Shell>();
+                        let mut splash = shell.splash.lock().unwrap();
+                        if splash.is_none() {
+                            *splash = Some(url.clone());
+                        }
+                    }
+                    let probing = std::env::var_os("PIERSIDE_PROBE").is_some();
+                    let ui = payload.url().path().starts_with("/app") && payload.url().host_str() != Some("tauri.localhost");
+                    if probing && ui && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                        let _ = w.eval(PROBE);
+                    }
+                })
+                .on_new_window(move |url, _features| {
+                    let _ = new_app.opener().open_url(url.as_str(), None::<&str>);
+                    NewWindowResponse::Deny
+                })
+                .visible(false)
+                .build()?;
+            // Hidden until the saved size and place are applied, so it doesn't open at the default and jump.
+            let _ = w.restore_state(window_flags());
+            let _ = w.show();
+            if let Ok(dir) = app.path().app_config_dir() {
+                docker::set_context(settings::load(&dir).context);
+            }
+            launch(app.handle().clone());
+            Ok(())
+        })
+        .build(context)
+        .expect("error while building Pierside");
+    app.run(|app, event| {
+        if let RunEvent::Exit = event {
+            // The backend container keeps running; docker commands started from the UI don't.
+            app.state::<Shell>().runs.kill_all();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_guard() {
+        let ok = |u: &str, p| allowed_in_window(&u.parse().unwrap(), p);
+        assert!(ok("http://tauri.localhost/index.html", 0));
+        assert!(ok("http://localhost:32772/app/#/containers", 32772));
+        assert!(ok("http://127.0.0.1:32772/app/", 32772));
+        assert!(!ok("http://localhost:32773/app/", 32772), "another local port");
+        assert!(!ok("http://localhost:32772/app/", 0), "no backend yet");
+        assert!(!ok("https://github.com/Hemi131/Pierside", 32772));
+        assert!(!ok("file:///C:/Windows/win.ini", 32772));
+        assert!(!ok("http://localhost.evil.example:32772/", 32772));
+    }
+}

@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app.config import WS_TOKEN, public_port
+from app.services import hostenv
 from app.services.engines import DATA_DIR
 from app.services.store import write_json
 
@@ -84,5 +85,5 @@ async def redeem_ticket(body: Redeem):
     _prune()
     exp = _tickets.pop(body.ticket, None)
     if exp is None:
-        raise HTTPException(403, "This link has expired or was already used. Open the window again from Pierside in Rancher Desktop.")
+        raise HTTPException(403, f"This link has expired or was already used. Open the window again from {hostenv.phrase('openFrom')}.")
     return {"token": WS_TOKEN, "port": public_port()}

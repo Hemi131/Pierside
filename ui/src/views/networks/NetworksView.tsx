@@ -42,13 +42,15 @@ import { EmptyState, PageHeader, SearchField } from "../../components/common";
 import { RANCHER_WARNING, useFeedback } from "../../components/Feedback";
 import { MONO } from "../../theme";
 import { relativeTime } from "../../utils/format";
+import { isExtensionName, isExtensionProject } from "../../utils/extension";
 import type { Network } from "./types";
+import { hostInfo } from "../../hooks/useHostInfo";
 
 type Filter = "all" | "used" | "unused";
 type SortKey = "name" | "driver" | "created";
 
 // Rancher's own extension plumbing, hidden like elsewhere.
-const isExtensionNetwork = (n: Network) => (n.project ?? "").startsWith("rd-extension-") || n.name.startsWith("rd-extension-");
+const isExtensionNetwork = (n: Network) => isExtensionProject(n.project) || isExtensionName(n.name);
 /** Why Docker won't delete this network, or null if it can be deleted. */
 export function whyNotDeletable(n: Network): string | null {
   if (n.builtin) return "Built-in network: Docker creates it and it can't be deleted";
@@ -205,7 +207,7 @@ export function NetworksView() {
     const ok = await confirm({
       title: "Prune unused networks?",
       message: `${unused.length} network${unused.length === 1 ? "" : "s"} without containers will be removed. Built-in networks are kept.`,
-      warning: (data ?? []).some((n) => deletable(n) && isExtensionNetwork(n)) ? "This also removes unused networks of Rancher Desktop extensions that aren't running." : undefined,
+      warning: (data ?? []).some((n) => deletable(n) && isExtensionNetwork(n)) ? `This also removes unused networks of ${hostInfo().extensionHost} extensions that aren't running.` : undefined,
       confirmLabel: "Prune",
       destructive: true,
     });

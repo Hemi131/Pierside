@@ -59,6 +59,8 @@ A short spike isn't reported. The same alert comes again after half an hour at t
 
 Click the version number in the bottom bar and switch on **Desktop notifications for container problems**. Pierside then also shows a notification of your operating system for each alert, at most one every 30 seconds: alerts in between come together in the next one. Switching it on shows a sample, so you can see that it works on your computer.
 
+- **In the desktop app** it is a notification of your operating system, shown for every alert, also while you are looking at Pierside. On Linux the desktop needs a notification service (GNOME, KDE and most others have one).
+- **In Docker Desktop** there are none: Docker Desktop doesn't let extensions show system notifications, and the sample says so. Alerts still appear in Pierside's window.
 - **In Rancher Desktop** the notification is shown by Rancher Desktop itself. Its title is always "Warning" or "Error"; the text starts with "Pierside" and says what happened and on which engine. Clicking it does nothing. It appears for every alert, also while you are looking at Pierside.
 - **In the separate window** it is your browser's notification, which asks for permission once. Clicking it goes to the container's logs or the service. It appears only when the Pierside window isn't the one in front.
 
@@ -66,4 +68,4 @@ With Pierside open in Rancher Desktop and in the separate window at the same tim
 
 Alerts cover the engine that is active, and every engine you watch in the background (**Engines at a glance**, see [Remote engines](remote-engines.md#watching-an-engine-in-the-background)); an alert about another engine than the active one starts with its name. A watched engine that can't be reached is reported too, and again when it is back.
 
-Notifications need Pierside to be open: in Rancher Desktop with the Pierside tab shown, or in the separate window. Watched engines are watched while Rancher Desktop runs, even with Pierside closed; what happened in the meantime is listed under **Recent alerts** on the Engines at a glance page (until Rancher Desktop is restarted). The active engine is watched only while Pierside is open, unless you watch it in the background too.
+Notifications need Pierside to be open: the desktop app's window, the Pierside tab shown in Rancher Desktop or Docker Desktop, or the separate window. Watched engines are watched while Pierside's backend runs, even with Pierside closed (the app's backend keeps running after you close its window; an extension's runs while Rancher Desktop or Docker Desktop does); what happened in the meantime is listed under **Recent alerts** on the Engines at a glance page (until the backend restarts). The active engine is watched only while Pierside is open, unless you watch it in the background too.

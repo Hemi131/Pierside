@@ -23,7 +23,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
-from app.services import mcp_scripts, mcp_tools  # noqa: F401 (mcp_scripts registers run_script)
+from app.services import hostenv, mcp_scripts, mcp_tools  # noqa: F401 (mcp_scripts registers run_script)
 from app.services.engines import LOCAL_ID, LOCAL_URL, engines
 from app.services.mcp_access import ACTIONS, MAX_LOG_LINES, Profile, StaleQuestion, activity, approvals, clients, profiles, session_code
 from app.services.mcp_invoke import invoke
@@ -36,7 +36,7 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 
 def _instructions(p: Profile, session: str) -> str:
-    scope = "all containers except those of Pierside, other Rancher Desktop extensions and Kubernetes" if p.all_containers() else "only the containers the user chose"
+    scope = f"all containers except those of Pierside, other {hostenv.extension_host()} extensions and Kubernetes" if p.all_containers() else "only the containers the user chose"
     several = ""
     if len(mcp_tools.known_engines()) > 1:
         several = " Several engines exist: call list_engines, and pass `engine` to other tools."
@@ -47,7 +47,7 @@ def _instructions(p: Profile, session: str) -> str:
     approval = ""
     if p.auth == "approval" and not approvals.session_ok(p, session):
         approval = (
-            f" The user has to allow this session in Pierside (Rancher Desktop, AI access) before the tools work; the request there shows the code "
+            f" The user has to allow this session in {hostenv.phrase('piersideAccess')} before the tools work; the request there shows the code "
             f"{session_code(session)}. When you first use a tool, tell the user this code so they can compare it."
         )
     return (

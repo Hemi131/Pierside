@@ -1,8 +1,23 @@
 # Changelog
 
-Each release of Pierside, newest first. Install a specific one with `rdctl extension install ghcr.io/hemi131/pierside:<version>`.
+Each release of Pierside, newest first. The desktop app, the Rancher Desktop extension and the Docker Desktop extension share the version number; to install a specific one, see [Choose how to run Pierside](docs/install.md).
 
 ## Unreleased
+
+## 2.0.0 - 2026-11-28
+
+Pierside is now a desktop app for Windows and Linux, for all your Docker engines, on your machine and on your servers over SSH. The Rancher Desktop extension, where Pierside started, continues, and Pierside now also runs as a Docker Desktop extension. All three share one version and the same features; see [Choose how to run Pierside](docs/install.md).
+
+- **Desktop app for Windows and Linux (new).** Pierside in a window of its own, for the Docker engine you already have: Rancher Desktop, Docker Desktop, or Docker Engine on Linux. It uses your current docker context, starts its backend there as the container `pierside-app` (settings in the volume `pierside-app-data`, kept running after the window closes) and updates itself from **About → Update and restart**. Compose, the Docker console, file pickers, desktop notifications and the one-click Claude Code / Devin CLI setup work as in the extension. Downloads: `Pierside_<version>_x64-setup.exe`, `.AppImage` and `.deb` on each release. See [Desktop app](docs/desktop-app.md).
+- The desktop app's start: it waits for an engine that isn't running yet instead of failing, and offers to start Rancher Desktop or Docker Desktop; shows the backend download's progress; lets you choose another docker context (also later, from **About → Local engine**) without changing your `docker` command's; offers to continue with the installed backend when an update can't be downloaded; removes the backend image it no longer uses after an update; and has **Copy details** for problems. A second start brings the open window to the front, and the window opens where and as large as you left it. See [Desktop app](docs/desktop-app.md#first-start-which-engine-it-uses).
+- **Docker Desktop extension (new).** Pierside also runs inside Docker Desktop: `docker extension install ghcr.io/hemi131/pierside-extension:latest`, after turning off **Allow only extensions distributed through the Docker Marketplace** in Docker Desktop's Settings → Extensions. Everything works as in Rancher Desktop except system notifications, which Docker Desktop doesn't allow for extensions. See [Docker Desktop extension](docs/docker-desktop.md).
+- **Light or dark, your choice.** **About → Appearance** sets Pierside to **Light** or **Dark** regardless of the theme around it, or back to **System**, which follows Rancher Desktop's or Docker Desktop's theme setting, or your computer's in the desktop app and the separate window. In the desktop app the title bar follows too. See [Light or dark](docs/install.md#light-or-dark).
+- **Open-source licenses in About.** The licence texts of everything Pierside ships are now included and shown under **About → Open-source licenses**: the web UI's libraries, the backend's Python packages and the setup helper in the image (also as files in `/licenses/`), and in the desktop app its own components, the WebView2 loader on Windows and the libraries the AppImage brings along on Linux.
+- Kubernetes node containers of Docker Desktop's Kubernetes are now treated like Rancher's Kubernetes containers: hidden unless shown, and never shared with AI access or removed by its prune.
+- Volumes and networks of Docker Desktop extensions, Pierside's own among them, are now recognised as extensions' like Rancher Desktop's: never shared with AI access, kept by **Prune** unless extension volumes are shown, and marked with a warning before you delete them. Before, AI access listed the Pierside extension's data volume on Docker Desktop.
+- Building from source on Windows: a checkout of the source now keeps the shell scripts and the files the image build reads with Unix line endings, so `docker build` no longer fails there. Building as a release (`-Version` / `VERSION=`) now also applies to the Docker Desktop image (`dd-install`, `dd-reinstall`).
+- Building the desktop app's Windows installer with Docker only, for a computer without Rust, Node.js or Visual Studio: `./make.ps1 app-build-docker` (or `make app-build-docker`). See [Building from source](docs/building.md#windows-installer-with-docker-only).
+- The separate window no longer reports "session expired" when Server files asks for permission to use Docker, so that question now works there too.
 
 ## 1.5.1 - 2026-11-26
 

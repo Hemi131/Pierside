@@ -24,19 +24,21 @@ import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import LayersOutlinedIcon from "@mui/icons-material/LayersOutlined";
 import BookmarkRemoveOutlinedIcon from "@mui/icons-material/BookmarkRemoveOutlined";
 import NoteOutlinedIcon from "@mui/icons-material/NoteOutlined";
-import { api, dd } from "../../api/ddclient";
+import { api } from "../../api/ddclient";
+import { host } from "../../host";
 import { canRunLocal, ComposeProject, composeOutput, ComposeProjects, explainComposeError, localPathProblem } from "../../api/compose";
 import { openCompose } from "../../components/compose/ComposeDialog";
 import { useFeedback } from "../../components/Feedback";
 import { MONO } from "../../theme";
 import { relativeTime } from "../../utils/format";
 import { KebabMenu, MenuEntry } from "./Rows";
+import { hostInfo } from "../../hooks/useHostInfo";
 
 export type EngineType = "local" | "ssh";
 
 /** Why compose commands can't run here, or null. */
 export function composeUnavailable(engine: EngineType, p?: ComposeProject): string | null {
-  if (engine === "local" && !canRunLocal()) return "Compose commands run inside Rancher Desktop only (not in the separate window)";
+  if (engine === "local" && !canRunLocal()) return `Compose commands run inside ${hostInfo().hostName} only (not in the separate window)`;
   if (p && p.configFiles.length === 0) return "Pierside doesn't know where this project's compose file is";
   if (p && engine === "local") return localPathProblem(p);
   return null;
@@ -173,11 +175,8 @@ export function OpenComposeButton({ compose, onAdded }: { compose: ComposeProjec
       setAskPath(true);
       return;
     }
-    const res = (await dd!.desktopUI.dialog.showOpenDialog({
-      properties: ["openFile"],
-      filters: [{ name: "Compose files", extensions: ["yml", "yaml"] }],
-    })) as { canceled: boolean; filePaths: string[] };
-    if (!res.canceled && res.filePaths[0]) await add(res.filePaths[0]);
+    const paths = await host.pickPaths?.({ filters: [{ name: "Compose files", extensions: ["yml", "yaml"] }] });
+    if (paths?.[0]) await add(paths[0]);
   };
 
   return (

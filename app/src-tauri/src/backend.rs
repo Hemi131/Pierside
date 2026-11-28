@@ -1,0 +1,759 @@
+//! Pierside's backend for the app: the same image the Rancher extension runs, as the container
+//! `pierside-app` on the current engine, with its own data volume. It keeps running when the app
+//! closes (restart unless-stopped), so the next start only has to find it.
+
+use serde::Serialize;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::docker::{self, Output};
+use crate::engines;
+
+pub const CONTAINER: &str = "pierside-app";
+pub const VOLUME: &str = "pierside-app-data";
+const TOKEN_FILE: &str = "/run/pierside-token";
+const SHORT: Duration = Duration::from_secs(20);
+const PULL: Duration = Duration::from_secs(20 * 60);
+const READY: Duration = Duration::from_secs(60);
+
+/// The backend image: PIERSIDE_IMAGE (development: a local build), else the app's own version
+/// (tauri.conf.json / `tauri build --config`, so CI sets it in one place).
+pub fn image(app_version: &str) -> String {
+    if let Ok(i) = std::env::var("PIERSIDE_IMAGE") {
+        if !i.trim().is_empty() {
+            return i.trim().to_string();
+        }
+    }
+    image_for_version(app_version)
+}
+
+pub fn image_for_version(version: &str) -> String {
+    // 0.0.0 = a build that isn't a release: the newest main.
+    let tag = if version == "0.0.0" { "edge" } else { version };
+    format!("{REPO}:{tag}")
+}
+
+/// One line of progress for the start screen.
+#[derive(Debug, Clone, Serialize)]
+pub struct Step {
+    pub text: String,
+    /// A short line under the step (the download's progress). A step with the same text replaces
+    /// the one before it.
+    pub detail: Option<String>,
+}
+
+/// The engine isn't running (yet): the start screen waits for it instead of failing.
+#[derive(Debug, Clone, Serialize)]
+pub struct Waiting {
+    pub title: String,
+    pub hint: String,
+    /// The CLI's own words, under "Details".
+    pub detail: String,
+    pub context: String,
+    /// The programs the start screen may offer to start (engines.rs).
+    pub starters: Vec<engines::Starter>,
+}
+
+/// What `ensure` reports while it works.
+pub enum Event {
+    Step(Step),
+    Waiting(Waiting),
+}
+
+/// Progress of `docker pull` from its non-TTY output: one `<id>: <status>` line per change of a
+/// layer (no byte counts there). Only ids that were announced with "Pulling fs layer" count as
+/// layers: the containerd image store also reports its config and attestation blobs as
+/// "Download complete" (recorded on Docker Desktop and on Rancher's moby, CLI 29.9).
+#[derive(Default)]
+pub struct PullProgress {
+    /// (id, 0 = coming, 1 = downloaded, 2 = in place)
+    layers: Vec<(String, u8)>,
+}
+
+impl PullProgress {
+    pub fn feed(&mut self, line: &str) {
+        let Some((id, status)) = line.trim().split_once(": ") else { return };
+        if id.len() != 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return;
+        }
+        let state = match status.trim() {
+            "Pulling fs layer" | "Waiting" | "Downloading" | "Verifying Checksum" => 0,
+            "Download complete" | "Extracting" => 1,
+            "Pull complete" | "Already exists" => 2,
+            _ => return,
+        };
+        match self.layers.iter_mut().find(|(i, _)| i == id) {
+            Some((_, s)) => *s = (*s).max(state),
+            // Unannounced "Download complete": a blob that isn't a layer.
+            None if state != 1 => self.layers.push((id.to_string(), state)),
+            None => {}
+        }
+    }
+
+    pub fn summary(&self) -> Option<String> {
+        let total = self.layers.len();
+        let downloaded = self.layers.iter().filter(|(_, s)| *s >= 1).count();
+        let done = self.layers.iter().filter(|(_, s)| *s == 2).count();
+        match total {
+            0 => None,
+            _ if downloaded < total => Some(format!("{downloaded} of {total} layers downloaded")),
+            _ if done < total => Some(format!("Unpacking: {done} of {total} layers")),
+            _ => Some("Finishing".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Problem {
+    pub title: String,
+    pub detail: String,
+    pub hint: Option<String>,
+    /// The new image couldn't be downloaded, but a backend container is there: the start screen
+    /// offers to go on with it. The version it runs (its image's label; "" when it has none).
+    pub installed: Option<String>,
+}
+
+fn problem(title: &str, out: &Output, hint: Option<&str>) -> Problem {
+    Problem { title: title.into(), detail: out.problem(), hint: hint.map(Into::into), installed: None }
+}
+
+/// The repository of Pierside's own backend images; only these are ever removed (`removable`).
+pub const REPO: &str = "ghcr.io/hemi131/pierside";
+
+/// Whether a backend image the app no longer runs may go: every tag is one of Pierside's own (or it
+/// has none left), no container (in any state) uses it, and no installed extension names it.
+pub fn removable(tags: &[String], users: usize, protected: &str) -> bool {
+    users == 0 && tags.iter().all(|t| t.starts_with(&format!("{REPO}:")) && !protected.contains(t.as_str()))
+}
+
+/// After an update: remove the image the backend ran before, when `removable` says so. Off the
+/// start's path (its own thread); any failure leaves the image where it is.
+pub fn remove_old_image(dk: &Path, old_id: &str) {
+    let tags = docker::run(dk, &["image", "inspect", "--format", "{{json .RepoTags}}", old_id], SHORT);
+    if !tags.ok() {
+        return;
+    }
+    let tags: Vec<String> = serde_json::from_str(tags.stdout.trim()).unwrap_or_else(|_| vec!["?".into()]);
+    let users = docker::run(dk, &["ps", "-a", "-q", "--filter", &format!("ancestor={old_id}")], SHORT);
+    if !users.ok() {
+        return;
+    }
+    // Rancher Desktop's extensions (the extension of the same image): never their image.
+    let protected = engines::rdctl_extensions().unwrap_or_default();
+    if !removable(&tags, users.stdout.lines().filter(|l| !l.trim().is_empty()).count(), &protected) {
+        return;
+    }
+    // Never -f: an image something still uses stays.
+    if tags.is_empty() {
+        docker::run(dk, &["image", "rm", old_id], SHORT);
+    }
+    for t in &tags {
+        docker::run(dk, &["image", "rm", t], SHORT);
+    }
+}
+
+/// The version label of an image ("" when it has none).
+fn image_version(dk: &Path, image: &str) -> String {
+    let v = docker::run(dk, &["image", "inspect", "--format", r#"{{index .Config.Labels "org.opencontainers.image.version"}}"#, image], SHORT);
+    if v.ok() { v.stdout.trim().trim_start_matches("<no value>").to_string() } else { String::new() }
+}
+
+#[derive(Debug, Clone)]
+pub struct Backend {
+    pub port: u16,
+    pub token: String,
+}
+
+/// What to do with the existing container (by `docker inspect`), given the image it should run.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Run,
+    Recreate,
+    Start,
+    Unpause,
+    Reuse,
+}
+
+/// `existing` = (image id, state) of the container, or None when there is none.
+pub fn decide(existing: Option<(&str, &str)>, wanted_image_id: &str) -> Action {
+    match existing {
+        None => Action::Run,
+        Some((image, _)) if image != wanted_image_id => Action::Recreate,
+        Some((_, "running" | "restarting")) => Action::Reuse,
+        Some((_, "paused")) => Action::Unpause,
+        Some((_, "created" | "exited")) => Action::Start,
+        Some(_) => Action::Recreate, // dead, removing, ...
+    }
+}
+
+/// `docker port <c> 8080/tcp`: "127.0.0.1:32772" (maybe also an IPv6 line) -> 32772.
+pub fn parse_port(out: &str) -> Option<u16> {
+    out.lines().find_map(|l| l.trim().rsplit(':').next()?.parse().ok())
+}
+
+/// Image, state and published port in one call. `range` over the port's bindings prints nothing for a
+/// container that isn't running or has none (verified: running, exited, created), where `index . 0`
+/// would fail the whole inspect and make it look like there's no container.
+const INSPECT_FORMAT: &str = r#"{{.Image}} {{.State.Status}}{{range index .NetworkSettings.Ports "8080/tcp"}} {{.HostPort}}{{end}}"#;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Existing {
+    pub image: String,
+    pub state: String,
+    /// The host port while it runs with one published (IPv4 and IPv6 bindings name the same port).
+    pub port: Option<u16>,
+}
+
+/// `docker inspect --format INSPECT_FORMAT` -> image id, state, port.
+pub fn parse_inspect(out: &str) -> Option<Existing> {
+    let mut it = out.split_whitespace();
+    let image = it.next()?.to_string();
+    let state = it.next()?.to_string();
+    Some(Existing { image, state, port: it.find_map(|p| p.parse().ok()) })
+}
+
+/// What the engine needs for the backend's mount of its socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineFacts {
+    /// Rootless dockerd: its socket is in the user's runtime folder, not /var/run.
+    pub rootless: bool,
+    /// SELinux labels would keep the container away from the socket.
+    pub selinux: bool,
+    /// The socket's path on the engine's side.
+    pub socket: String,
+}
+
+impl Default for EngineFacts {
+    fn default() -> Self {
+        EngineFacts { rootless: false, selinux: false, socket: "/var/run/docker.sock".into() }
+    }
+}
+
+/// `docker info --format "{{json .SecurityOptions}}"`: ["name=seccomp,profile=builtin", "name=rootless", ...].
+pub fn parse_security_options(json: &str) -> (bool, bool) {
+    let opts: Vec<String> = serde_json::from_str(json.trim()).unwrap_or_default();
+    let has = |n: &str| opts.iter().any(|o| o.split(',').any(|kv| kv == format!("name={n}")));
+    (has("rootless"), has("selinux"))
+}
+
+/// The engine's socket from the context's endpoint, when it is a local unix socket.
+pub fn unix_socket(endpoint: &str) -> Option<String> {
+    let path = endpoint.trim().strip_prefix("unix://")?;
+    path.starts_with('/').then(|| path.to_string())
+}
+
+/// Rancher Desktop, Docker Desktop and a rootful dockerd all have the socket at /var/run/docker.sock
+/// on the engine's side (inside their VM, or on the host); only a rootless engine has its own.
+pub fn engine_facts(security_options: &str, endpoint: &str) -> EngineFacts {
+    let (rootless, selinux) = parse_security_options(security_options);
+    let socket = if rootless { unix_socket(endpoint) } else { None };
+    EngineFacts { rootless, selinux, socket: socket.unwrap_or_else(|| "/var/run/docker.sock".into()) }
+}
+
+fn read_engine_facts(dk: &Path) -> EngineFacts {
+    let info = docker::run(dk, &["info", "--format", "{{json .SecurityOptions}}"], SHORT);
+    if !info.ok() {
+        return EngineFacts::default();
+    }
+    // DOCKER_HOST wins over the context, as it does for the CLI.
+    let endpoint = match std::env::var("DOCKER_HOST").ok().filter(|h| !h.is_empty()) {
+        Some(h) => h,
+        None => docker::run(dk, &["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], SHORT).stdout,
+    };
+    engine_facts(&info.stdout, &endpoint)
+}
+
+/// `port`: None = Docker picks the host port; Some = this one (after Docker's pick clashed).
+pub fn run_args(image: &str, engine: &EngineFacts, port: Option<u16>) -> Vec<String> {
+    let socket = format!("{}:/var/run/docker.sock", engine.socket);
+    let data = format!("{VOLUME}:/data");
+    let publish = match port {
+        Some(p) => format!("127.0.0.1:{p}:8080"),
+        None => "127.0.0.1::8080".to_string(),
+    };
+    let mut args: Vec<&str> = vec![
+        "run", "-d", "--name", CONTAINER,
+        "--label", "com.pierside.backend=true",
+        "--label", "com.pierside.app=true",
+        "--restart", "unless-stopped",
+        // Lets the backend signal orphaned exec processes (as in docker-compose.yaml).
+        "--pid", "host",
+        "-e", "PIERSIDE_HOST=app",
+        "-v", &socket,
+        "-v", &data,
+        // No fixed host port: Docker picks one, the backend finds it (services/selfport.py).
+        "-p", &publish,
+    ];
+    if engine.selinux {
+        // Without this SELinux refuses the container access to the engine's socket.
+        args.extend(["--security-opt", "label=disable"]);
+    }
+    args.push(image);
+    args.into_iter().map(String::from).collect()
+}
+
+/// Docker's own pick of a host port can be taken already: two engines on one machine (rootful and
+/// rootless dockerd, Rancher Desktop next to Docker Desktop) each choose from the same range without
+/// knowing the other's ports.
+pub fn port_taken(out: &Output) -> bool {
+    let e = out.stderr.to_lowercase();
+    e.contains("address already in use") || e.contains("port is already allocated")
+}
+
+/// A port free on this computer right now (the OS picks it).
+fn free_port() -> Option<u16> {
+    std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok().map(|a| a.port())
+}
+
+fn create(dk: &Path, image: &str, engine: &EngineFacts) -> Output {
+    let run = |port: Option<u16>| {
+        let args = run_args(image, engine, port);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        docker::run(dk, &args, Duration::from_secs(60))
+    };
+    let mut out = run(None);
+    for _ in 0..3 {
+        if out.ok() || !port_taken(&out) {
+            break;
+        }
+        // The failed run left a container behind that holds the name.
+        docker::run(dk, &["rm", "-f", CONTAINER], SHORT);
+        out = run(free_port());
+    }
+    out
+}
+
+fn answered(version: &Output) -> bool {
+    version.ok() && !version.stdout.trim().is_empty()
+}
+
+fn unreachable(place: &str, version: &Output) -> Problem {
+    let denied = version.stderr.contains("permission denied") && version.stderr.contains("docker.sock");
+    problem(
+        &format!("The Docker engine of {place} isn't reachable"),
+        version,
+        Some(if denied {
+            "Your user may not use the Docker socket. Add it to the docker group (sudo usermod -aG docker $USER), log out and in again, then try again."
+        } else if docker::docker_host().is_some() {
+            "Check DOCKER_HOST, or unset it to use a docker context, then try again."
+        } else {
+            "Check the docker context's settings, or choose another context, then try again."
+        }),
+    )
+}
+
+fn waiting_hint(context: &str, starters: &[engines::Starter]) -> String {
+    let start = match starters {
+        [] if context == "default" && cfg!(target_os = "linux") => "Start the Docker service (sudo systemctl start docker)".to_string(),
+        [] => "Start the engine".to_string(),
+        [one] => format!("Start {}", one.label),
+        _ => "Start Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop".to_string(),
+    };
+    let other = if docker::docker_host().is_some() { "unset DOCKER_HOST" } else { "choose another docker context" };
+    format!("{start}, or {other}. Pierside goes on by itself as soon as the engine answers.")
+}
+
+const WAIT_EVERY: Duration = Duration::from_secs(3);
+
+/// Find or start the backend and wait until it answers. `report` tells the start screen what
+/// happens; `cancelled` ends a wait for the engine (the result is then an error nobody shows).
+/// `installed_only`: run the backend container's own image, whatever `image` is (offline after an
+/// update, the start screen's "Continue with the installed version").
+pub fn ensure(dk: &Path, image: &str, installed_only: bool, report: &dyn Fn(Event), cancelled: &dyn Fn() -> bool) -> Result<Backend, Problem> {
+    let step = |s: Step| report(Event::Step(s));
+    let say = |text: &str| step(Step { text: text.into(), detail: None });
+
+    // The app's choice as it is (`context show` fails for one that was deleted since), else the CLI's.
+    let context = docker::context().unwrap_or_else(|| {
+        let c = docker::run(dk, &["context", "show"], SHORT);
+        if c.ok() { c.stdout.trim().to_string() } else { "default".into() }
+    });
+    // DOCKER_HOST wins over any context: name what is actually used.
+    let place = match docker::docker_host() {
+        Some(h) => format!("DOCKER_HOST {h}"),
+        None => format!("docker context \"{context}\""),
+    };
+    let connecting = format!("Connecting to the engine ({place})");
+    say(&connecting);
+    // Each docker call is a new process and a round trip to the engine (more over a remote context):
+    // the three checks run side by side. A failed `version` still decides first.
+    let first_round = || {
+        thread::scope(|s| {
+            let image_id = s.spawn(|| docker::run(dk, &["image", "inspect", "--format", "{{.Id}}", image], SHORT));
+            let inspect = s.spawn(|| docker::run(dk, &["inspect", "--type", "container", "--format", INSPECT_FORMAT, CONTAINER], SHORT));
+            let version = docker::run(dk, &["version", "--format", "{{.Server.Version}}"], SHORT);
+            (version, image_id.join().expect("image inspect"), inspect.join().expect("container inspect"))
+        })
+    };
+    let (mut version, mut image_id, mut inspect) = first_round();
+    if !answered(&version) {
+        if !docker::engine_down(&version) {
+            return Err(unreachable(&place, &version));
+        }
+        // Not running yet (started at login before the engine, or the engine was quit): wait.
+        let starters = engines::starters(Some(dk), &context);
+        report(Event::Waiting(Waiting {
+            title: format!("Waiting for the Docker engine ({place})"),
+            hint: waiting_hint(&context, &starters),
+            detail: version.problem(),
+            context: context.clone(),
+            starters,
+        }));
+        loop {
+            let until = Instant::now() + WAIT_EVERY;
+            while Instant::now() < until {
+                if cancelled() {
+                    return Err(problem("Cancelled", &version, None));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            version = docker::run(dk, &["version", "--format", "{{.Server.Version}}"], SHORT);
+            if answered(&version) {
+                break;
+            }
+            if !docker::engine_down(&version) {
+                return Err(unreachable(&place, &version));
+            }
+        }
+        say(&connecting);
+        (version, image_id, inspect) = first_round();
+        if !answered(&version) {
+            return Err(unreachable(&place, &version));
+        }
+    }
+
+    let existing = if inspect.ok() { parse_inspect(&inspect.stdout) } else { None };
+    // "Continue with the installed version": the container's own image, never a download.
+    let installed = if installed_only { existing.as_ref().map(|e| e.image.clone()) } else { None };
+    let run_image = installed.clone().unwrap_or_else(|| image.to_string());
+    if let Some(id) = &installed {
+        image_id = Output { code: Some(0), stdout: id.clone(), stderr: String::new() };
+    }
+    if !image_id.ok() {
+        let text = format!("Downloading {image}");
+        say(&text);
+        let mut progress = PullProgress::default();
+        let mut shown: Option<String> = None;
+        let mut sent = Instant::now();
+        let pull = docker::run_lines(dk, &["pull", image], PULL, &mut |line| {
+            progress.feed(line);
+            let now = progress.summary();
+            // At most 4 updates a second.
+            if now.is_some() && now != shown && sent.elapsed() >= Duration::from_millis(250) {
+                step(Step { text: text.clone(), detail: now.clone() });
+                shown = now;
+                sent = Instant::now();
+            }
+        });
+        if !pull.ok() {
+            let mut p = problem(&format!("Couldn't download {image}"), &pull, Some("Check the internet connection and try again."));
+            // Offline after an app update: the backend that is there still works with this app.
+            if let Some(e) = &existing {
+                p.installed = Some(image_version(dk, &e.image));
+                p.hint = Some("Check the internet connection and try again, or continue with the backend that is installed; the next start tries the new one again.".into());
+            }
+            return Err(p);
+        }
+        image_id = docker::run(dk, &["image", "inspect", "--format", "{{.Id}}", image], SHORT);
+        if !image_id.ok() {
+            return Err(problem("The downloaded image can't be found", &image_id, None));
+        }
+    }
+    let wanted = image_id.stdout.trim().to_string();
+
+    let action = decide(existing.as_ref().map(|e| (e.image.as_str(), e.state.as_str())), &wanted);
+    // Running as it is: its port is already known. After a start or a new container, ask again.
+    let mut port = match action {
+        Action::Reuse => existing.as_ref().and_then(|e| e.port),
+        _ => None,
+    };
+    let fail = |title: &str, out: &Output| Err(problem(title, out, None));
+    match action {
+        Action::Reuse => {}
+        Action::Start => {
+            say("Starting Pierside's backend");
+            let mut o = docker::run(dk, &["start", CONTAINER], SHORT);
+            if !o.ok() && port_taken(&o) {
+                // Its host port is in use now (by another engine, or a run that clashed): a new
+                // container gets another one; the data volume is kept.
+                docker::run(dk, &["rm", "-f", CONTAINER], SHORT);
+                o = create(dk, &run_image, &read_engine_facts(dk));
+            }
+            if !o.ok() {
+                return fail("Pierside's backend didn't start", &o);
+            }
+        }
+        Action::Unpause => {
+            let o = docker::run(dk, &["unpause", CONTAINER], SHORT);
+            if !o.ok() {
+                return fail("Pierside's backend is paused and couldn't be resumed", &o);
+            }
+        }
+        Action::Run | Action::Recreate => {
+            if action == Action::Recreate {
+                say("Updating Pierside's backend (your settings are kept)");
+                let o = docker::run(dk, &["rm", "-f", CONTAINER], SHORT);
+                if !o.ok() {
+                    return fail("The old backend container couldn't be removed", &o);
+                }
+            } else {
+                say("Creating Pierside's backend");
+            }
+            let o = create(dk, &run_image, &read_engine_facts(dk));
+            if !o.ok() {
+                return fail("Pierside's backend couldn't be created", &o);
+            }
+            // Updated from Pierside's own image to another of them: the one it ran before may go.
+            if let (Action::Recreate, Some(e)) = (&action, &existing) {
+                if run_image.starts_with(&format!("{REPO}:")) && e.image != wanted {
+                    let (dk, old) = (dk.to_path_buf(), e.image.clone());
+                    thread::spawn(move || remove_old_image(&dk, &old));
+                }
+            }
+        }
+    }
+
+    // Running but without a host port: after a clash, `docker start` brings the container up with
+    // nothing published (seen on rootless dockerd). Only a new container gets a port again.
+    if port.is_none() {
+        port = parse_port(&docker::run(dk, &["port", CONTAINER, "8080/tcp"], SHORT).stdout);
+    }
+    if port.is_none() {
+        say("Recreating Pierside's backend (it had no port; your settings are kept)");
+        docker::run(dk, &["rm", "-f", CONTAINER], SHORT);
+        let o = create(dk, &run_image, &read_engine_facts(dk));
+        if !o.ok() {
+            return fail("Pierside's backend couldn't be created", &o);
+        }
+    }
+
+    say("Waiting for Pierside's backend");
+    let deadline = Instant::now() + READY;
+    let mut last = Output { code: Some(-1), stdout: String::new(), stderr: "no answer yet".into() };
+    while Instant::now() < deadline {
+        // The port found above for the first try; asked again if it doesn't answer (a restart may move it).
+        match connect(dk, port.take()) {
+            Ok((port, token)) => {
+                if answers(port, &token) {
+                    return Ok(Backend { port, token });
+                }
+                last = Output { code: Some(-1), stdout: String::new(), stderr: format!("http://127.0.0.1:{port} doesn't answer yet") };
+            }
+            Err(o) => last = o,
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    let logs = docker::run(dk, &["logs", "--tail", "30", CONTAINER], SHORT);
+    Err(Problem {
+        title: "Pierside's backend doesn't answer".into(),
+        detail: format!("{}\n\nLast lines of its log:\n{}{}", last.problem(), logs.stdout, logs.stderr),
+        hint: None,
+        installed: None,
+    })
+}
+
+/// Port and token of the running container (both change when it is recreated or restarted).
+fn connect(dk: &Path, known: Option<u16>) -> Result<(u16, String), Output> {
+    let port = match known {
+        Some(p) => p,
+        None => {
+            let p = docker::run(dk, &["port", CONTAINER, "8080/tcp"], SHORT);
+            parse_port(&p.stdout).ok_or(p)?
+        }
+    };
+    let t = docker::run(dk, &["exec", CONTAINER, "cat", TOKEN_FILE], SHORT);
+    let token = t.stdout.trim().to_string();
+    if !t.ok() || token.is_empty() {
+        return Err(t);
+    }
+    Ok((port, token))
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build()
+}
+
+fn answers(port: u16, token: &str) -> bool {
+    agent().get(&format!("http://127.0.0.1:{port}/system/version")).set("X-Pierside-Token", token).call().is_ok()
+}
+
+/// A one-time link that opens the UI with a fresh session (routers/standalone.py).
+pub fn ticket(b: &Backend) -> Result<String, String> {
+    let r = agent()
+        .post(&format!("http://127.0.0.1:{}/standalone/ticket", b.port))
+        .set("X-Pierside-Token", &b.token)
+        .send_string("")
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = r.into_json().map_err(|e| e.to_string())?;
+    v.get("url").and_then(|u| u.as_str()).map(String::from).ok_or_else(|| "no url in the answer".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decides_what_to_do() {
+        assert_eq!(decide(None, "sha:a"), Action::Run);
+        assert_eq!(decide(Some(("sha:old", "running")), "sha:a"), Action::Recreate);
+        assert_eq!(decide(Some(("sha:a", "running")), "sha:a"), Action::Reuse);
+        assert_eq!(decide(Some(("sha:a", "restarting")), "sha:a"), Action::Reuse);
+        assert_eq!(decide(Some(("sha:a", "exited")), "sha:a"), Action::Start);
+        assert_eq!(decide(Some(("sha:a", "created")), "sha:a"), Action::Start);
+        assert_eq!(decide(Some(("sha:a", "paused")), "sha:a"), Action::Unpause);
+        assert_eq!(decide(Some(("sha:a", "dead")), "sha:a"), Action::Recreate);
+    }
+
+    #[test]
+    fn parses_cli_output() {
+        assert_eq!(parse_port("127.0.0.1:32772\n"), Some(32772));
+        assert_eq!(parse_port("127.0.0.1:5000\n[::1]:5000\n"), Some(5000));
+        assert_eq!(parse_port(""), None);
+        assert_eq!(parse_port("Error: No public port '8080/tcp' published"), None);
+        let e = |image: &str, state: &str, port| Existing { image: image.into(), state: state.into(), port };
+        assert_eq!(parse_inspect("sha256:abc exited\n"), Some(e("sha256:abc", "exited", None)));
+        assert_eq!(parse_inspect("sha256:abc running 52362\n"), Some(e("sha256:abc", "running", Some(52362))));
+        assert_eq!(parse_inspect("sha256:abc running 5000 5000\n"), Some(e("sha256:abc", "running", Some(5000))));
+        assert_eq!(parse_inspect("sha256:abc running \n"), Some(e("sha256:abc", "running", None)));
+        assert_eq!(parse_inspect(""), None);
+    }
+
+    #[test]
+    fn pull_progress() {
+        // Recorded: `docker pull redis:7-alpine` without a TTY (Docker Desktop, CLI 29.9.3).
+        let recorded = "7-alpine: Pulling from library/redis
+4a603bc2424c: Pulling fs layer
+ad83137ff0b2: Pulling fs layer
+710f3da1112f: Pulling fs layer
+6c0bde7286d0: Pulling fs layer
+0e50696bc150: Pulling fs layer
+f55179448640: Pulling fs layer
+4f4fb700ef54: Pulling fs layer
+4f4fb700ef54: Already exists
+4a603bc2424c: Download complete
+ad83137ff0b2: Download complete
+710f3da1112f: Download complete
+6c0bde7286d0: Download complete
+0e50696bc150: Download complete
+710f3da1112f: Pull complete
+6c0bde7286d0: Pull complete
+5864e364268f: Download complete
+dfed3a5d50b9: Download complete
+ad83137ff0b2: Pull complete
+f55179448640: Download complete
+f55179448640: Pull complete
+4f4fb700ef54: Pull complete
+0e50696bc150: Pull complete
+4a603bc2424c: Pull complete
+Digest: sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+Status: Downloaded newer image for redis:7-alpine
+docker.io/library/redis:7-alpine";
+        let mut p = PullProgress::default();
+        let mut seen = Vec::new();
+        for line in recorded.lines() {
+            p.feed(line);
+            if let Some(s) = p.summary() {
+                if seen.last() != Some(&s) {
+                    seen.push(s);
+                }
+            }
+        }
+        assert_eq!(seen.first().map(String::as_str), Some("0 of 1 layers downloaded"));
+        assert!(seen.contains(&"6 of 7 layers downloaded".to_string()), "{seen:?}");
+        assert!(seen.contains(&"Unpacking: 4 of 7 layers".to_string()), "{seen:?}");
+        // The two blobs that weren't announced as layers don't count.
+        assert_eq!(seen.last().map(String::as_str), Some("Finishing"));
+        assert!(!seen.iter().any(|s| s.contains("of 8") || s.contains("of 9")), "{seen:?}");
+        // The classic store's lines, and nothing from other output.
+        let mut q = PullProgress::default();
+        for l in ["abcdef012345: Waiting", "abcdef012345: Downloading", "abcdef012345: Verifying Checksum", "latest: Pulling from x", "Status: up to date"] {
+            q.feed(l);
+        }
+        assert_eq!(q.summary().as_deref(), Some("0 of 1 layers downloaded"));
+        q.feed("abcdef012345: Extracting");
+        assert_eq!(q.summary().as_deref(), Some("Unpacking: 0 of 1 layers"));
+        assert_eq!(PullProgress::default().summary(), None);
+    }
+
+    /// A real pull through run_lines (needs an engine and the internet): `cargo test -- --ignored live_pull --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_pull() {
+        let dk = docker::find().expect("docker CLI");
+        let image = "redis:7-alpine";
+        docker::run(&dk, &["image", "rm", image], SHORT);
+        let mut p = PullProgress::default();
+        let mut seen: Vec<String> = Vec::new();
+        let out = docker::run_lines(&dk, &["pull", image], PULL, &mut |line| {
+            p.feed(line);
+            if let Some(s) = p.summary() {
+                if seen.last() != Some(&s) {
+                    println!("{s}");
+                    seen.push(s);
+                }
+            }
+        });
+        assert!(out.ok(), "{}", out.problem());
+        assert!(out.stdout.contains("Status: Downloaded newer image"), "{}", out.stdout);
+        assert!(seen.len() >= 3, "{seen:?}");
+        assert_eq!(seen.last().map(String::as_str), Some("Finishing"));
+    }
+
+    #[test]
+    fn which_old_images_go() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(removable(&t(&["ghcr.io/hemi131/pierside:2.0.0"]), 0, ""));
+        assert!(removable(&t(&[]), 0, ""), "untagged: :edge moved on");
+        assert!(!removable(&t(&["ghcr.io/hemi131/pierside:2.0.0"]), 1, ""), "a container uses it");
+        assert!(!removable(&t(&["ghcr.io/hemi131/pierside:2.0.0", "pierside/extension:dev"]), 0, ""), "also someone else's tag");
+        assert!(!removable(&t(&["ghcr.io/hemi131/pierside-extension:2.0.0"]), 0, ""), "Docker Desktop's extension image");
+        assert!(!removable(&t(&["ghcr.io/hemi131/pierside:2.0.0"]), 0, "ghcr.io/hemi131/pierside:2.0.0 Pierside"), "Rancher's extension");
+    }
+
+    #[test]
+    fn image_names() {
+        assert_eq!(image_for_version("0.0.0"), "ghcr.io/hemi131/pierside:edge");
+        assert_eq!(image_for_version("1.6.0"), "ghcr.io/hemi131/pierside:1.6.0");
+    }
+
+    #[test]
+    fn engine_facts_decide_the_socket_mount() {
+        let plain = engine_facts(r#"["name=seccomp,profile=builtin","name=cgroupns"]"#, "unix:///var/run/docker.sock");
+        assert_eq!(plain, EngineFacts::default());
+        let rootless = engine_facts(r#"["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]"#, "unix:///run/user/1000/docker.sock");
+        assert!(rootless.rootless && rootless.socket == "/run/user/1000/docker.sock");
+        let a = run_args("img", &rootless, None).join(" ");
+        assert!(a.contains("-v /run/user/1000/docker.sock:/var/run/docker.sock"), "{a}");
+        // Rootless behind ssh: the socket isn't known here, keep the usual one.
+        assert_eq!(engine_facts(r#"["name=rootless"]"#, "ssh://me@box").socket, "/var/run/docker.sock");
+        let selinux = engine_facts(r#"["name=selinux","name=seccomp,profile=builtin"]"#, "npipe:////./pipe/docker_engine");
+        assert!(selinux.selinux && !selinux.rootless);
+        let a = run_args("img", &selinux, None).join(" ");
+        assert!(a.contains("--security-opt label=disable") && a.ends_with(" img"), "{a}");
+        assert_eq!(parse_security_options("not json"), (false, false));
+        assert_eq!(unix_socket("npipe:////./pipe/docker_engine"), None);
+    }
+
+    #[test]
+    fn run_matches_the_extensions_compose_file() {
+        let a = run_args("img", &EngineFacts::default(), None).join(" ");
+        assert!(a.contains("--name pierside-app"));
+        assert!(a.contains("-e PIERSIDE_HOST=app"));
+        assert!(a.contains("-v pierside-app-data:/data"));
+        assert!(a.contains("-p 127.0.0.1::8080"));
+        assert!(a.contains("-v /var/run/docker.sock:/var/run/docker.sock"));
+        assert!(!a.contains("label=disable"));
+        assert!(a.ends_with(" img"));
+        let fixed = run_args("img", &EngineFacts::default(), Some(40123)).join(" ");
+        assert!(fixed.contains("-p 127.0.0.1:40123:8080"), "{fixed}");
+    }
+
+    #[test]
+    fn recognises_a_taken_port() {
+        let out = |e: &str| Output { code: Some(125), stdout: String::new(), stderr: e.into() };
+        assert!(port_taken(&out("docker: Error response from daemon: ... RootlessKit PortManager.AddPort(): listen tcp4 127.0.0.1:32768: bind: address already in use")));
+        assert!(port_taken(&out("Bind for 127.0.0.1:32768 failed: port is already allocated")));
+        assert!(!port_taken(&out("Unable to find image 'x' locally")));
+    }
+}

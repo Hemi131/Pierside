@@ -14,7 +14,8 @@ import RefreshIcon from "@mui/icons-material/Refresh";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { api, dd } from "../../api/ddclient";
+import { api } from "../../api/ddclient";
+import { host as uiHost } from "../../host";
 import { wsUrl } from "../../api/ws";
 import { splitArgs } from "../../api/compose";
 import { useFeedback } from "../Feedback";
@@ -25,6 +26,7 @@ import { xtermTheme } from "../logs/xtermTheme";
 import { clipboardKeyHandler } from "../logs/clipboardKeys";
 import { terminalKeyHandler } from "../shell/terminalKeys";
 import { PromptTracker } from "../shell/promptTracker";
+import { hostInfo, localEngineLabel } from "../../hooks/useHostInfo";
 
 /** An xterm filling its box, refitted on resize. */
 function useXterm(interactive: boolean) {
@@ -98,7 +100,7 @@ function needsInput(args: string[]): string | null {
 function ConsoleUnavailable() {
   return (
     <Typography color="text.secondary" sx={{ p: 2 }}>
-      The Docker console runs docker commands through Rancher, so it works inside Rancher Desktop only (not in the separate window). On an SSH engine, the terminal is a shell on the server and works everywhere.
+      The Docker console runs docker commands through {hostInfo().host === "rancher-extension" ? "Rancher" : hostInfo().hostName}, so it works inside {hostInfo().hostName} only (not in the separate window). On an SSH engine, the terminal is a shell on the server and works everywhere.
     </Typography>
   );
 }
@@ -113,7 +115,8 @@ function DockerConsole() {
   const input = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    term?.write("\x1b[2mDocker console: runs docker commands on the local engine through Rancher, like a terminal would.\r\n" + "Type a command without the leading `docker`, e.g. `ps -a` or `compose ls`.\x1b[0m\r\n");
+    const via = hostInfo().host === "rancher-extension" ? "Rancher" : hostInfo().hostName;
+    term?.write(`\x1b[2mDocker console: runs docker commands on the local engine through ${via}, like a terminal would.\r\n` + "Type a command without the leading `docker`, e.g. `ps -a` or `compose ls`.\x1b[0m\r\n");
   }, [term]);
 
   // Closing the panel stops what still runs (`logs -f`, `stats`), as closing a terminal would.
@@ -139,27 +142,21 @@ function DockerConsole() {
       return;
     }
     setRunning(true);
-    const [cmd, ...rest] = args;
-    proc.current = dd!.docker.cli.exec(cmd, rest, {
-      stream: {
-        // Whole lines (Rancher splits and strips the line breaks), written back with a break each.
-        splitOutputLines: true,
-        onOutput: (d: { stdout?: string; stderr?: string }) => {
-          if (d.stdout !== undefined) term.write(d.stdout + "\n");
-          if (d.stderr !== undefined) term.write(d.stderr + "\n");
-        },
-        onError: (e: unknown) => {
-          term.write(`\x1b[31m${String((e as Error)?.message ?? e)}\x1b[0m\r\n`);
-          setRunning(false);
-        },
-        onClose: (code: number) => {
-          if (code) term.write(`\x1b[2m(exit code ${code})\x1b[0m\r\n`);
-          setRunning(false);
-          proc.current = null;
-          requestAnimationFrame(() => input.current?.focus());
-        },
+    let failed = false;
+    proc.current = uiHost.dockerCli!(args, {
+      // Whole lines, written back with a break each.
+      onLine: (l) => term.write(l.m + "\n"),
+      onError: (message) => {
+        failed = true;
+        term.write(`\x1b[31m${message}\x1b[0m\r\n`);
       },
-    } as never) as unknown as { close: () => void };
+      onClose: (code) => {
+        if (code && !failed) term.write(`\x1b[2m(exit code ${code})\x1b[0m\r\n`);
+        setRunning(false);
+        proc.current = null;
+        requestAnimationFrame(() => input.current?.focus());
+      },
+    });
   };
 
   const stop = () => {
@@ -411,7 +408,7 @@ export function TerminalPanel({ onClose }: { onClose: () => void }) {
           {remote ? "Shell" : "Docker console"}
         </Typography>
         <Typography variant="body2" color="text.secondary" noWrap>
-          {remote ? meta?.target : "Local engine (Rancher Desktop)"}
+          {remote ? meta?.target : localEngineLabel(hostInfo())}
         </Typography>
         {isRoot && <Chip size="small" color="error" label="root" />}
         <Box sx={{ flex: 1 }} />
@@ -438,7 +435,7 @@ export function TerminalPanel({ onClose }: { onClose: () => void }) {
         </Tooltip>
       </Stack>
       {/* A different engine is a different session. */}
-      {remote ? <ServerShell key={`${meta?.id}-${restart}`} onRoot={setIsRoot} /> : dd ? <DockerConsole key={meta?.id ?? "local"} /> : <ConsoleUnavailable />}
+      {remote ? <ServerShell key={`${meta?.id}-${restart}`} onRoot={setIsRoot} /> : uiHost.dockerCli ? <DockerConsole key={meta?.id ?? "local"} /> : <ConsoleUnavailable />}
     </Box>
   );
 }

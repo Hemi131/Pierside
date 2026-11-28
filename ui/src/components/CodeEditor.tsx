@@ -41,7 +41,7 @@ import { perl } from "@codemirror/legacy-modes/mode/perl";
 import { powerShell } from "@codemirror/legacy-modes/mode/powershell";
 import { c, cpp, java } from "@codemirror/legacy-modes/mode/clike";
 import { diff } from "@codemirror/legacy-modes/mode/diff";
-import { inExtension } from "../api/ddclient";
+import { host as uiHost } from "../host";
 import { MONO } from "../theme";
 import type { LanguageId } from "./codeLanguages";
 import { bracketColors } from "./bracketColors";
@@ -241,7 +241,7 @@ export function CodeEditor({ path, language, value, readOnly, wrap, check = true
             },
             // Inside Rancher, Ctrl+V goes to the app's Edit menu and never reaches the page as a paste
             // event (as in the terminals), so paste explicitly there.
-            ...(inExtension
+            ...(uiHost.pasteViaClipboardApi
               ? [
                   {
                     key: "Mod-v",

@@ -49,7 +49,7 @@ Being allowed to use Docker on a server is as good as being root there, and this
 
 - At the top are the server's filesystems with how full they are. This is immediate.
 - Below them, **The usual places** lists where space usually goes on a server: Docker's data, container logs, the systemd journal, package caches, temporary files, home folders, limited to what exists on this server. **Measure these** measures them one after another; some come with a hint on how to shrink them. Click one to open it.
-- Click one to open it. Pierside lists the folder and then measures each subfolder, so the rows fill in one after another, largest first, each with a bar and its share. Click a folder to go deeper; the folder button at the right opens the same place in Server files.
+- Opening a folder lists it, and Pierside then measures each subfolder, so the rows fill in one after another, largest first, each with a bar and its share. Click a folder to go deeper; the folder button at the right opens the same place in Server files.
 - Nothing is measured that you didn't open, and sizes you have seen are kept while the page is open, so going back up is instant. **Refresh** measures the current folder again.
 
 Measuring a folder with a great many files takes time on any system. It runs at the lowest CPU and disk priority, so the server's own work comes first, at most two folders at a time, and a single folder is given two minutes; one that takes longer is marked, and opening it measures its parts one by one. The stop button ends what is running. Sizes count each folder's own filesystem only, so a disk mounted inside it is not added.

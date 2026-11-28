@@ -1,11 +1,13 @@
 /**
  * Running the real `docker compose` for a project Pierside remembers.
- *   - local engine: on the user's machine through Rancher's docker CLI (ddClient.docker.cli.exec),
+ *   - local engine: on the user's machine through the host's docker CLI (host.dockerCli),
  *     in the project folder, because that's where the compose files are;
  *   - SSH engine: on the server, through a backend job (routers/compose.py) the UI polls.
  * Every command runs detached (`up -d`): the output is shown while it runs, the logs afterwards.
  */
-import { api, dd } from "./ddclient";
+import { api } from "./ddclient";
+import { host, type CliRun } from "../host";
+import { hostInfo } from "../hooks/useHostInfo";
 
 export interface UpOptions {
   build?: boolean;
@@ -110,29 +112,19 @@ export interface Run {
   cancel: () => void;
 }
 
-/** Local engine: only inside Rancher Desktop (the standalone window can't run host commands). */
-export const canRunLocal = () => !!dd;
+/** Local engine: only where the host runs the user's docker CLI (not in the separate window). */
+export const canRunLocal = () => !!host.dockerCli;
 
 function runLocal(args: string[], cwd: string, onLine: (l: OutputLine) => void): Run {
-  let proc: { close: () => void } | null = null;
+  let proc: CliRun | null = null;
   let cancelled = false;
   const done = new Promise<number>((resolve) => {
-    proc = dd!.docker.cli.exec("compose", args, {
+    proc = host.dockerCli!(["compose", ...args], {
       ...(cwd ? { cwd } : {}),
-      stream: {
-        splitOutputLines: true,
-        onOutput: (d: { stdout?: string; stderr?: string }) => {
-          if (d.stdout !== undefined) onLine({ s: "stdout", m: d.stdout });
-          if (d.stderr !== undefined) onLine({ s: "stderr", m: d.stderr });
-        },
-        onError: (e: unknown) => {
-          onLine({ s: "stderr", m: `Pierside: ${String((e as Error)?.message ?? e)}` });
-          resolve(-1);
-        },
-        // A killed process may report no code (or 0): it did not succeed.
-        onClose: (code: number) => resolve(cancelled ? CANCELLED : (code ?? -1)),
-      },
-    } as never) as unknown as { close: () => void };
+      onLine,
+      // A killed process may report no code (or 0): it did not succeed.
+      onClose: (code) => resolve(cancelled ? CANCELLED : code),
+    });
   });
   return {
     done,
@@ -172,7 +164,7 @@ function runRemote(args: string[], cwd: string, onLine: (l: OutputLine) => void)
 export function runCompose(engine: "local" | "ssh", args: string[], cwd: string, onLine: (l: OutputLine) => void): Run {
   if (engine === "ssh") return runRemote(args, cwd, onLine);
   if (!canRunLocal()) {
-    return { done: Promise.reject(new Error("Running docker compose on the local engine works inside Rancher Desktop only")), cancel: () => undefined };
+    return { done: Promise.reject(new Error(`Running docker compose on the local engine works inside ${hostInfo().hostName} only`)), cancel: () => undefined };
   }
   // No working directory locally: compose resolves paths relative to the compose file, and a folder
   // that no longer exists would make the process fail to start with a misleading "docker not found".
@@ -224,7 +216,7 @@ export function explainComposeError(output: string[], p: ComposeProject | null, 
 
 /** Local runs need paths of this computer: a project started from WSL/Linux records /home/... paths. */
 export function localPathProblem(p: ComposeProject): string | null {
-  const windows = (dd?.host as { platform?: string } | undefined)?.platform === "win32";
+  const windows = host.platform === "win32";
   if (windows && p.configFiles.some((f) => f.startsWith("/"))) {
     return `This project was started from WSL or Linux (${p.configFiles[0]}), so Windows can't open its files. Run docker compose from that environment, or open the compose file through its Windows path (e.g. \\\\wsl$\\Ubuntu\\home\\...).`;
   }

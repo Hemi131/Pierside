@@ -1,4 +1,5 @@
-import { api, dd, extensionToken, sessionToken, standalone } from "./ddclient";
+import { api, sessionToken, standalone } from "./ddclient";
+import { host } from "../host";
 
 interface WsInfo {
   port: number;
@@ -30,8 +31,8 @@ export function getWsInfo(): Promise<WsInfo> {
 export async function wsUrl(path: string, params: Record<string, string> = {}): Promise<string> {
   const ws = await getWsInfo();
   const port = ws.port;
-  // Inside Rancher use the live token (it's re-read when the backend restarts); elsewhere the cached one.
-  const token = dd ? await extensionToken() : ws.token;
+  // The host's live token (inside Rancher it's re-read when the backend restarts); else /ws-info's.
+  const token = (await host.token()) || ws.token;
   const qs = new URLSearchParams({ ...params, token });
   return `ws://localhost:${port}${path}?${qs}`;
 }

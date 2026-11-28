@@ -1,13 +1,14 @@
 """Disk usage (docker system df) per category, with one-click cleanup per category."""
 
 import json
+from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app.services import containers as containers_svc
-from app.services import updates
+from app.services import hostenv, updates
 from app.services.docker_client import query_json
 
 router = APIRouter(prefix="/system", tags=["system"])
@@ -41,6 +42,12 @@ def _daemon_totals(df: dict, key: str, fallback: dict) -> dict:
     return {"count": u.get("TotalCount", fallback["count"]), "active": u.get("ActiveCount", 0), "size": u.get("TotalSize", 0), "reclaimable": u.get("Reclaimable", 0)}
 
 
+@router.get("/host")
+async def host_info():
+    """Where Pierside runs and what the local engine is (services/hostenv.py), for the UI's wording."""
+    return hostenv.info()
+
+
 @router.get("/version")
 async def version():
     """This build's version and, unless switched off, whether a newer release exists."""
@@ -55,6 +62,41 @@ class UpdateCheck(BaseModel):
 async def set_update_check(body: UpdateCheck):
     updates.set_check_enabled(body.check)
     return await updates.version_info()
+
+
+LICENSES_DIR = Path("/licenses")  # filled at image build time (Dockerfile)
+_LICENSE_TITLES = {
+    "LICENSE": "Pierside (Apache-2.0)",
+    "NOTICE": "Pierside NOTICE",
+    "THIRD_PARTY_NOTICES.md": "Overview of third-party components",
+    "ui.txt": "Web UI: bundled libraries",
+    "backend.txt": "Backend: Python packages",
+    "go.txt": "Setup helper: Go standard library and runtime",
+}
+
+
+def _license_files() -> dict[str, Path]:
+    """Only the files the image ships, by name: nothing outside /licenses can be asked for."""
+    if not LICENSES_DIR.is_dir():
+        return {}
+    return {p.name: p for p in sorted(LICENSES_DIR.iterdir()) if p.is_file()}
+
+
+@router.get("/licenses")
+async def licenses():
+    """The licence texts shipped in this image (About → Open-source licenses)."""
+    files = _license_files()
+    order = list(_LICENSE_TITLES)
+    names = sorted(files, key=lambda n: (order.index(n) if n in order else len(order), n))
+    return [{"name": n, "title": _LICENSE_TITLES.get(n, n), "size": files[n].stat().st_size} for n in names]
+
+
+@router.get("/licenses/{name}")
+async def license_text(name: str):
+    path = _license_files().get(name)
+    if path is None:
+        raise HTTPException(404, "No such licence file")
+    return {"name": name, "text": path.read_text(encoding="utf-8", errors="replace")}
 
 
 @router.get("/df")

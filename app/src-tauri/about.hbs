@@ -1,0 +1,23 @@
+Third-party software compiled into the Pierside desktop app
+
+Pierside itself is licensed under the Apache License 2.0 (LICENSE, next to this file).
+Every crate below is used unmodified. Its source is on crates.io (link per crate); for the
+crates under the Mozilla Public License 2.0 that link is where their source code is available.
+
+Overview:
+{{#each overview}}
+  {{{name}}} ({{count}} crates)
+{{/each}}
+
+{{#each licenses}}
+------------------------------------------------------------------------------
+{{{name}}} ({{id}})
+
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}  https://crates.io/crates/{{crate.name}}/{{crate.version}}{{#if crate.repository}}  {{crate.repository}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

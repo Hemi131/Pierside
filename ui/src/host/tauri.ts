@@ -1,0 +1,146 @@
+/**
+ * Inside Pierside's desktop app (app/src-tauri). The page is the backend's own /app/ (opened with a
+ * one-time ticket, like the separate window), so requests, the token and diagnostics are the
+ * browser host's; the app adds what the page can't do itself, through Tauri's IPC, as granted by
+ * app/src-tauri/capabilities/remote-ui.json:
+ *   - links in the default browser (opener), file dialogs, desktop notifications;
+ *   - the user's docker CLI (commands docker_cli / docker_cli_kill in bridge.rs);
+ *   - a new session after the backend restarted (reconnect);
+ *   - choosing the docker context (choose_context, app_context);
+ *   - the window frame's light / dark (core window set_theme).
+ *
+ * The only file that may use window.__TAURI__ (dev/tests/test_host_imports.mjs checks).
+ */
+import { browserHost } from "./browser";
+import type { CliHandlers, CliRun, Host, Severity } from "./types";
+
+interface TauriChannel<T> {
+  onmessage: (message: T) => void;
+}
+interface TauriGlobal {
+  core: {
+    invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+    Channel: new <T>() => TauriChannel<T>;
+  };
+  event: {
+    listen<T>(event: string, handler: (e: { payload: T }) => void): Promise<() => void>;
+  };
+}
+
+type CliEvent = { type: "line"; s: "stdout" | "stderr"; m: string } | { type: "error"; message: string } | { type: "close"; code: number };
+
+const tauri = (): TauriGlobal | undefined => (typeof window !== "undefined" ? (window as unknown as { __TAURI__?: TauriGlobal }).__TAURI__ : undefined);
+
+export function detectTauri(): boolean {
+  return !!tauri()?.core?.invoke;
+}
+
+function platform(): string | null {
+  const p = (typeof navigator !== "undefined" && navigator.platform) || "";
+  if (p.startsWith("Win")) return "win32";
+  if (p.startsWith("Mac")) return "darwin";
+  return p ? "linux" : null;
+}
+
+export function tauriHost(): Host {
+  const { invoke, Channel } = tauri()!.core;
+  const { listen } = tauri()!.event;
+  // Once per page: the app leaves this page for its start screen, and many requests fail at once.
+  let reconnecting = false;
+  const reconnect = () => {
+    if (reconnecting) return;
+    reconnecting = true;
+    void invoke("reconnect").catch(() => (reconnecting = false));
+  };
+  const base = browserHost(reconnect);
+
+  function dockerCli(args: string[], h: CliHandlers): CliRun {
+    const ch = new Channel<CliEvent>();
+    let closed = false;
+    let killed = false;
+    let id: number | null = null;
+    ch.onmessage = (e) => {
+      if (closed) return;
+      if (e.type === "line") h.onLine({ s: e.s, m: e.m });
+      else if (e.type === "error") {
+        if (h.onError) h.onError(e.message);
+        else h.onLine({ s: "stderr", m: `Pierside: ${e.message}` });
+      } else {
+        closed = true;
+        h.onClose(e.code ?? -1);
+      }
+    };
+    invoke<number>("docker_cli", { args, cwd: h.cwd ?? null, onEvent: ch }).then(
+      (runId) => {
+        id = runId;
+        if (killed) void invoke("docker_cli_kill", { id });
+      },
+      (e) => {
+        if (closed) return;
+        closed = true;
+        const message = String((e as Error)?.message ?? e);
+        if (h.onError) h.onError(message);
+        else h.onLine({ s: "stderr", m: `Pierside: ${message}` });
+        h.onClose(-1);
+      },
+    );
+    return {
+      close: () => {
+        killed = true;
+        if (id !== null) void invoke("docker_cli_kill", { id });
+      },
+    };
+  }
+
+  return {
+    ...base,
+    kind: "app",
+    platform: platform(),
+    openExternal: (url) => void invoke("plugin:opener|open_url", { url }).catch(() => undefined),
+    // Fails when the system has nowhere to show it (Linux without a notification service, e.g. WSLg):
+    // the plugin itself reports success either way, so the app asks first.
+    async notify(_severity: Severity, title, body) {
+      try {
+        await invoke<void>("notifications_available");
+      } catch {
+        throw new Error("The system didn't show the notification. On Linux, the desktop needs a notification service (GNOME, KDE and others have one; WSLg doesn't).");
+      }
+      await invoke<void>("plugin:notification|notify", { options: { title, body } });
+    },
+    async pickPaths({ folder, filters }) {
+      const r = await invoke<string | string[] | null>("plugin:dialog|open", { options: { directory: !!folder, multiple: false, filters: filters ?? [] } });
+      if (r === null || r === undefined) return null;
+      return Array.isArray(r) ? r : [r];
+    },
+    dockerCli,
+    // The Claude Code / Devin CLI setup helper (app/src-tauri/src/hostbin.rs). Rejects like Rancher's
+    // host.cli.exec, with {stderr, message}, which api/assistants.ts shows.
+    async runHostBinary(name, args) {
+      try {
+        return await invoke<{ stdout: string; stderr: string }>("run_host_binary", { name, args });
+      } catch (e) {
+        const message = String((e as Error)?.message ?? e);
+        throw { stderr: message, message };
+      }
+    },
+    appUpdate: {
+      check: () => invoke<{ version: string } | null>("update_check"),
+      async install(onProgress) {
+        const stop = await listen<{ downloaded: number; total: number | null }>("update-progress", (e) => onProgress(e.payload.downloaded, e.payload.total));
+        try {
+          await invoke("update_install");
+        } finally {
+          stop();
+        }
+      },
+    },
+    appLicenses: () => invoke<{ name: string; text: string }[]>("app_licenses"),
+    // The title bar (and, on Windows, the webview's prefers-color-scheme) of the one window "main".
+    setWindowTheme: (mode) => void invoke("plugin:window|set_theme", { label: "main", value: mode }).catch(() => undefined),
+    reconnect,
+    chooseContext: () => void invoke("choose_context").catch(() => undefined),
+    dockerContext: () => invoke<string | null>("app_context").catch(() => null),
+    canOpenSeparateWindow: false,
+    pasteViaClipboardApi: false,
+  };
+}

@@ -1,13 +1,15 @@
 /** Footer version label, the "Update available" notice, and the About dialog with the update commands. */
 import { useEffect, useState } from "react";
-import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, Link, Stack, Switch, Tooltip, Typography } from "@mui/material";
+import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, LinearProgress, Link, Stack, Switch, ToggleButton, ToggleButtonGroup, Tooltip, Typography } from "@mui/material";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import { api, openExternal } from "../api/ddclient";
+import { host } from "../host";
 import { copyText } from "../utils/format";
-import { MONO } from "../theme";
+import { MONO, setThemeChoice, ThemeChoice, useThemeChoice } from "../theme";
 import { useFeedback } from "./Feedback";
+import { LicensesDialog } from "./LicensesDialog";
 import { usePersistentState } from "../hooks/usePersistentState";
-import { allowDesktopAlerts, DESKTOP_ALERTS_PREF, desktopAlertsSupported, showDesktopAlert } from "./EngineAlerts";
+import { allowDesktopAlerts, DESKTOP_ALERTS_PREF, desktopAlertsSupported, tryDesktopAlert } from "./EngineAlerts";
 
 interface VersionInfo {
   version: string;
@@ -23,11 +25,73 @@ interface VersionInfo {
 
 const RECHECK_MS = 6 * 3600 * 1000; // the backend itself asks GitHub at most once a day
 
+/**
+ * Pierside's app: no commands to run, a new version of the app brings its backend along. Asked only
+ * once the backend's own check (which the user can switch off) found a newer release; the app then
+ * looks for its own package of that release (latest.json), which can come a few minutes later.
+ */
+function AppUpdate({ latest }: { latest: string | null }) {
+  const update = host.appUpdate;
+  const [state, setState] = useState<"checking" | "ready" | "none" | "installing" | "failed">(update ? "checking" : "none");
+  const [progress, setProgress] = useState<number | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!update) return;
+    update.check().then(
+      (u) => setState(u && u.version === latest ? "ready" : "none"),
+      () => setState("none"),
+    );
+  }, [update, latest]);
+
+  const install = async () => {
+    setState("installing");
+    try {
+      await update!.install((done, total) => setProgress(total ? Math.round((done / total) * 100) : null));
+    } catch (e) {
+      setError(String((e as Error)?.message ?? e));
+      setState("failed");
+    }
+  };
+
+  if (state === "checking") return <LinearProgress sx={{ mt: 2 }} />;
+  if (state === "ready" || state === "installing") {
+    return (
+      <Box sx={{ mt: 1.5 }}>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+          Pierside downloads the new version, installs it and starts again. Your engines, keys and settings are kept, and the backend is updated on the next start.
+        </Typography>
+        {state === "installing" ? (
+          <LinearProgress variant={progress === null ? "indeterminate" : "determinate"} value={progress ?? 0} />
+        ) : (
+          <Button variant="contained" onClick={() => void install()}>
+            Update and restart
+          </Button>
+        )}
+      </Box>
+    );
+  }
+  return (
+    <>
+      {state === "failed" && (
+        <Alert severity="error" sx={{ mt: 1.5 }}>
+          The update failed: {error}
+        </Alert>
+      )}
+      <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>
+        Install the new version of the app from the release page. Your engines, keys and settings are kept.
+      </Typography>
+    </>
+  );
+}
+
 export function VersionFooter() {
   const { toast } = useFeedback();
   const [info, setInfo] = useState<VersionInfo | null>(null);
   const [open, setOpen] = useState(false);
+  const [licensesOpen, setLicensesOpen] = useState(false);
   const [desktopAlerts, setDesktopAlerts] = usePersistentState(DESKTOP_ALERTS_PREF, false);
+  const themeChoice = useThemeChoice();
   const switchDesktopAlerts = async (on: boolean) => {
     if (!on) return setDesktopAlerts(false);
     if (!(await allowDesktopAlerts())) {
@@ -35,7 +99,8 @@ export function VersionFooter() {
       return;
     }
     setDesktopAlerts(true);
-    if (!showDesktopAlert("Pierside", "This is how a container problem will be announced.")) toast("warning", "Pierside may show notifications, but this window didn't display one.");
+    const why = await tryDesktopAlert("Pierside", "This is how a container problem will be announced.");
+    if (why) toast("warning", why);
   };
 
   useEffect(() => {
@@ -48,6 +113,12 @@ export function VersionFooter() {
     const timer = window.setInterval(load, RECHECK_MS);
     return () => window.clearInterval(timer);
   }, []);
+
+  // Pierside's app: the docker context it runs the backend on (null: the CLI's current).
+  const [context, setContext] = useState<string | null>(null);
+  useEffect(() => {
+    if (open) void host.dockerContext?.().then(setContext);
+  }, [open]);
 
   const setCheck = (check: boolean) =>
     api
@@ -80,19 +151,24 @@ export function VersionFooter() {
                   What's new
                 </Link>
               </Typography>
-              <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>
-                To update, run this in a terminal on this computer. Your engines, keys and settings are kept.
-              </Typography>
-              <Stack direction="row" alignItems="flex-start" spacing={1} sx={{ mt: 1, p: 1.5, borderRadius: 1, bgcolor: "action.hover" }}>
-                <Box component="pre" sx={{ m: 0, flex: 1, minWidth: 0, fontFamily: MONO, fontSize: 12.5, whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
-                  {commands}
-                </Box>
-                <Tooltip title="Copy">
-                  <IconButton size="small" onClick={() => void copyText(commands).then(() => toast("success", "Commands copied"))} aria-label="Copy update commands">
-                    <ContentCopyIcon fontSize="small" />
-                  </IconButton>
-                </Tooltip>
-              </Stack>
+              {!commands && <AppUpdate latest={info.latest} />}
+              {commands && (
+                <>
+                  <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>
+                    To update, run this in a terminal on this computer. Your engines, keys and settings are kept.
+                  </Typography>
+                  <Stack direction="row" alignItems="flex-start" spacing={1} sx={{ mt: 1, p: 1.5, borderRadius: 1, bgcolor: "action.hover" }}>
+                    <Box component="pre" sx={{ m: 0, flex: 1, minWidth: 0, fontFamily: MONO, fontSize: 12.5, whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+                      {commands}
+                    </Box>
+                    <Tooltip title="Copy">
+                      <IconButton size="small" onClick={() => void copyText(commands).then(() => toast("success", "Commands copied"))} aria-label="Copy update commands">
+                        <ContentCopyIcon fontSize="small" />
+                      </IconButton>
+                    </Tooltip>
+                  </Stack>
+                </>
+              )}
             </>
           ) : info?.release ? (
             <Typography color="text.secondary">
@@ -120,6 +196,40 @@ export function VersionFooter() {
               }
             />
           )}
+          {host.chooseContext && (
+            <Stack direction="row" alignItems="center" spacing={2} sx={{ mt: 2 }}>
+              <Box sx={{ flex: 1, minWidth: 0 }}>
+                <Typography>Local engine</Typography>
+                <Typography variant="body2" color="text.secondary">
+                  {context ? `Docker context "${context}", chosen in Pierside.` : "The docker command's current context."} Another engine's backend keeps its own settings.
+                </Typography>
+              </Box>
+              <Button size="small" variant="outlined" onClick={() => host.chooseContext?.()}>
+                Change…
+              </Button>
+            </Stack>
+          )}
+          <Stack direction="row" alignItems="center" spacing={2} sx={{ mt: 2 }}>
+            <Box sx={{ flex: 1, minWidth: 0 }}>
+              <Typography>Appearance</Typography>
+              <Typography variant="body2" color="text.secondary">
+                {host.kind === "rancher" || host.kind === "docker-desktop"
+                  ? `System follows ${host.kind === "rancher" ? "Rancher Desktop's" : "Docker Desktop's"} own theme setting.`
+                  : "System follows your computer's light or dark mode."}
+              </Typography>
+            </Box>
+            <ToggleButtonGroup
+              size="small"
+              exclusive
+              value={themeChoice}
+              onChange={(_, v: ThemeChoice | null) => v && setThemeChoice(v)}
+              aria-label="Appearance"
+            >
+              <ToggleButton value="system" sx={{ px: 1.5, py: 0.25, textTransform: "none" }}>System</ToggleButton>
+              <ToggleButton value="light" sx={{ px: 1.5, py: 0.25, textTransform: "none" }}>Light</ToggleButton>
+              <ToggleButton value="dark" sx={{ px: 1.5, py: 0.25, textTransform: "none" }}>Dark</ToggleButton>
+            </ToggleButtonGroup>
+          </Stack>
           {desktopAlertsSupported() && (
             <FormControlLabel
               sx={{ mt: 2, alignItems: "flex-start" }}
@@ -143,7 +253,11 @@ export function VersionFooter() {
             <Link component="button" onClick={() => openExternal("https://github.com/Hemi131/Pierside")} sx={{ verticalAlign: "baseline" }}>
               github.com/Hemi131/Pierside
             </Link>
-            {" · Apache-2.0 · not affiliated with Docker, Inc. or SUSE"}
+            {" · Apache-2.0 · "}
+            <Link component="button" onClick={() => setLicensesOpen(true)} sx={{ verticalAlign: "baseline" }}>
+              Open-source licenses
+            </Link>
+            {" · not affiliated with Docker, Inc. or SUSE"}
           </Typography>
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2 }}>
@@ -152,6 +266,7 @@ export function VersionFooter() {
           </Button>
         </DialogActions>
       </Dialog>
+      <LicensesDialog open={licensesOpen} onClose={() => setLicensesOpen(false)} />
     </>
   );
 }

@@ -1,0 +1,10 @@
+# Line endings: these files are read on Linux (the image build, make, sh), where a CR breaks them.
+# Shell scripts run on macOS/Linux (host/mcpsetup) and in the image build: never with CRLF.
+*.sh text eol=lf
+# Read by make on macOS / Linux, where a CR at the end of a recipe line breaks it.
+Makefile text eol=lf
+# Read by backend/licenses.sh (a CR would become part of the last licence name).
+backend/licenses-allowed.txt text eol=lf
+# docker-desktop/Dockerfile has a heredoc, whose end marker must be the whole line.
+Dockerfile text eol=lf
+*.dockerignore text eol=lf
