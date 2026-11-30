@@ -1,17 +1,50 @@
-//! The app's own settings (app config folder, settings.json): for now, the docker context it uses.
-//! Choosing one here never changes the CLI's current context (`docker context use`).
+//! The app's own settings (app config folder, settings.json): for now, the engine it uses (a docker
+//! context, or the docker inside a WSL distro). Choosing one here never changes the CLI's current
+//! context (`docker context use`).
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::docker;
+use crate::docker::{self, Choice};
+use crate::wsl;
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     /// None: whatever the docker CLI uses.
     #[serde(default)]
     pub context: Option<String>,
+    /// The docker inside this WSL distro; wins over `context` (choosing one clears the other).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<String>,
+    /// A start at sign-in (autostart.rs) opens the window minimized.
+    #[serde(default = "yes", rename = "startMinimized")]
+    pub start_minimized: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { context: None, wsl: None, start_minimized: true }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Settings {
+    pub fn choice(&self) -> Choice {
+        match &self.wsl {
+            Some(d) if wsl::valid_distro(d) => Choice::Wsl(d.clone()),
+            _ => Choice::Context(self.context.clone()),
+        }
+    }
+    pub fn set(&mut self, c: &Choice) {
+        (self.context, self.wsl) = match c {
+            Choice::Context(name) => (name.clone(), None),
+            Choice::Wsl(d) => (None, Some(d.clone())),
+        };
+    }
 }
 
 pub fn file(config_dir: &Path) -> PathBuf {
@@ -55,22 +88,42 @@ pub fn parse_contexts(out: &str) -> Vec<Context> {
 #[serde(rename_all = "camelCase")]
 pub struct Contexts {
     pub items: Vec<Context>,
-    /// The app's choice; None = the CLI's current.
+    /// The app's choice; None = the CLI's current (or a WSL distro is chosen).
     pub chosen: Option<String>,
     /// Set: it wins over every context, so choosing one does nothing.
     pub docker_host: Option<String>,
-    /// `docker context ls` failed: its words.
+    /// `docker context ls` failed (or there is no docker CLI on this computer): its words.
     pub error: Option<String>,
+    /// WSL distros with docker installed (Windows).
+    pub wsl: Vec<wsl::Item>,
+    /// The chosen distro, when the app uses one.
+    pub chosen_wsl: Option<String>,
+    /// Reading the WSL distros failed: its words (None also when there is no WSL).
+    pub wsl_error: Option<String>,
 }
 
-pub fn contexts(dk: &Path) -> Contexts {
-    let out = docker::run_cli_default(dk, &["context", "ls", "--format", "{{json .}}"], Duration::from_secs(20));
-    Contexts {
-        items: parse_contexts(&out.stdout),
-        chosen: docker::context(),
-        docker_host: docker::docker_host(),
-        error: (!out.ok()).then(|| out.problem()),
-    }
+pub fn contexts(dk: Option<&Path>) -> Contexts {
+    let (wsl, wsl_error) = std::thread::scope(|s| {
+        let w = s.spawn(|| if wsl::exe().is_some() { wsl::items() } else { Ok(Vec::new()) });
+        // The distros are asked while the contexts are read.
+        let found = w.join().unwrap_or_else(|_| Err("reading the WSL distros failed".into()));
+        match found {
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(e)),
+        }
+    });
+    let (items, error) = match dk {
+        Some(dk) => {
+            let out = docker::run_cli_default(dk, &["context", "ls", "--format", "{{json .}}"], Duration::from_secs(20));
+            (parse_contexts(&out.stdout), (!out.ok()).then(|| out.problem()))
+        }
+        None => (Vec::new(), Some("The docker CLI wasn't found on this computer".into())),
+    };
+    let chosen_wsl = match docker::choice() {
+        Choice::Wsl(d) => Some(d),
+        Choice::Context(_) => None,
+    };
+    Contexts { items, chosen: docker::context(), docker_host: docker::docker_host(), error, wsl, chosen_wsl, wsl_error }
 }
 
 /// Docker's own rule for context names; also what host/mcpsetup accepts after `--context`.
@@ -110,8 +163,25 @@ not json"#;
     fn settings_round_trip() {
         let dir = std::env::temp_dir().join(format!("pierside-settings-test-{}", std::process::id()));
         assert_eq!(load(&dir).context, None, "missing file");
-        save(&dir, &Settings { context: Some("desktop-linux".into()) }).unwrap();
+        assert!(load(&dir).start_minimized, "missing file");
+        save(&dir, &Settings { context: Some("desktop-linux".into()), wsl: None, start_minimized: false }).unwrap();
+        assert!(!load(&dir).start_minimized);
         assert_eq!(load(&dir).context.as_deref(), Some("desktop-linux"));
+        assert_eq!(load(&dir).choice(), Choice::Context(Some("desktop-linux".into())));
+        // A WSL distro replaces the context, and the other way round.
+        let mut s = load(&dir);
+        s.set(&Choice::Wsl("Ubuntu".into()));
+        save(&dir, &s).unwrap();
+        let l = load(&dir);
+        assert_eq!((l.context.as_deref(), l.choice()), (None, Choice::Wsl("Ubuntu".into())));
+        let mut s = l;
+        s.set(&Choice::Context(None));
+        assert_eq!((s.choice(), s.wsl), (Choice::Context(None), None));
+        // settings.json from before WSL; a name that isn't one falls back to the context.
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"context":"x"}"#).unwrap().choice(), Choice::Context(Some("x".into())));
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"wsl":"a b"}"#).unwrap().choice(), Choice::Context(None));
+        // settings.json from before the sign-in start: minimized.
+        assert!(serde_json::from_str::<Settings>(r#"{"context":"x"}"#).unwrap().start_minimized);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

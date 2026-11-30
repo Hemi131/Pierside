@@ -18,7 +18,7 @@ Containers, Compose, Swarm, files, logs and shell, with an MCP server for AI ass
 
 | | How | Details |
 |---|---|---|
-| **Desktop app** (recommended) | From the [newest release](https://github.com/Hemi131/Pierside/releases/latest): Windows `Pierside_<version>_x64-setup.exe`, Linux `Pierside_<version>_amd64.AppImage` or `.deb`. Works with Rancher Desktop, Docker Desktop or Docker Engine, and updates itself. | [Desktop app](docs/desktop-app.md) |
+| **Desktop app** (recommended) | From the [newest release](https://github.com/Hemi131/Pierside/releases/latest): Windows `Pierside_<version>_x64-setup.exe`, Linux `Pierside_<version>_amd64.AppImage` or `.deb`. Works with Rancher Desktop, Docker Desktop or Docker Engine (on Linux, or in WSL on Windows), and updates itself. | [Desktop app](docs/desktop-app.md) |
 | **Rancher Desktop extension** | `rdctl extension install ghcr.io/hemi131/pierside:latest` | [Rancher Desktop](docs/rancher-desktop.md) |
 | **Docker Desktop extension** | `docker extension install ghcr.io/hemi131/pierside-extension:latest` | [Docker Desktop](docs/docker-desktop.md) |
 

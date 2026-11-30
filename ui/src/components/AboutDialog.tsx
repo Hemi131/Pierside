@@ -1,9 +1,10 @@
 /** Footer version label, the "Update available" notice, and the About dialog with the update commands. */
 import { useEffect, useState } from "react";
-import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, LinearProgress, Link, Stack, Switch, ToggleButton, ToggleButtonGroup, Tooltip, Typography } from "@mui/material";
+import { Alert, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, LinearProgress, Link, Stack, Switch, ToggleButton, ToggleButtonGroup, Tooltip, Typography } from "@mui/material";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import { api, openExternal } from "../api/ddclient";
 import { host } from "../host";
+import type { AutostartState } from "../host/types";
 import { copyText } from "../utils/format";
 import { MONO, setThemeChoice, ThemeChoice, useThemeChoice } from "../theme";
 import { useFeedback } from "./Feedback";
@@ -85,6 +86,53 @@ function AppUpdate({ latest }: { latest: string | null }) {
   );
 }
 
+/** Pierside's app: start at sign-in, and whether that start opens minimized. Read each time About opens,
+ *  since the system's own startup settings (Task Manager) can switch it off meanwhile. */
+function SignInStart() {
+  const autostart = host.autostart!;
+  const { toast } = useFeedback();
+  const [state, setState] = useState<AutostartState | null>(null);
+  const read = () =>
+    autostart.get().then(setState, (e) => {
+      setState(null);
+      toast("error", `Couldn't read whether Pierside starts at sign-in: ${String((e as Error)?.message ?? e)}`);
+    });
+  useEffect(() => {
+    void read();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const change = (next: AutostartState) => {
+    setState(next);
+    autostart.set(next).catch((e) => {
+      toast("error", `Couldn't change the start at sign-in: ${String((e as Error)?.message ?? e)}`);
+      void read();
+    });
+  };
+  if (!state) return null;
+  return (
+    <Box sx={{ mt: 2 }}>
+      <FormControlLabel
+        sx={{ alignItems: "flex-start" }}
+        control={<Switch size="small" checked={state.enabled} onChange={(e) => change({ ...state, enabled: e.target.checked })} sx={{ mt: 0.25 }} />}
+        label={
+          <>
+            <Typography>Start Pierside when you sign in</Typography>
+            <Typography variant="body2" color="text.secondary">
+              If your engine isn't running yet, the start screen waits for it.
+            </Typography>
+          </>
+        }
+      />
+      <FormControlLabel
+        sx={{ ml: 4.5, display: "flex" }}
+        disabled={!state.enabled}
+        control={<Checkbox size="small" checked={state.minimized} onChange={(e) => change({ ...state, minimized: e.target.checked })} />}
+        label={<Typography variant="body2">Start minimized</Typography>}
+      />
+    </Box>
+  );
+}
+
 export function VersionFooter() {
   const { toast } = useFeedback();
   const [info, setInfo] = useState<VersionInfo | null>(null);
@@ -114,11 +162,17 @@ export function VersionFooter() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Pierside's app: the docker context it runs the backend on (null: the CLI's current).
-  const [context, setContext] = useState<string | null>(null);
+  // Pierside's app: how its docker commands start (`docker [--context x]` or `wsl.exe -d <distro> --exec docker`).
+  const [prefix, setPrefix] = useState<string[]>(["docker"]);
   useEffect(() => {
-    if (open) void host.dockerContext?.().then(setContext);
+    if (open) void host.dockerPrefix?.().then(setPrefix);
   }, [open]);
+  const engineText =
+    prefix[0] === "wsl.exe"
+      ? `Docker Engine in the WSL distro "${prefix[2]}", chosen in Pierside.`
+      : prefix[1] === "--context"
+        ? `Docker context "${prefix[2]}", chosen in Pierside.`
+        : "The docker command's current context.";
 
   const setCheck = (check: boolean) =>
     api
@@ -201,7 +255,7 @@ export function VersionFooter() {
               <Box sx={{ flex: 1, minWidth: 0 }}>
                 <Typography>Local engine</Typography>
                 <Typography variant="body2" color="text.secondary">
-                  {context ? `Docker context "${context}", chosen in Pierside.` : "The docker command's current context."} Another engine's backend keeps its own settings.
+                  {engineText} Another engine's backend keeps its own settings.
                 </Typography>
               </Box>
               <Button size="small" variant="outlined" onClick={() => host.chooseContext?.()}>
@@ -230,6 +284,7 @@ export function VersionFooter() {
               <ToggleButton value="dark" sx={{ px: 1.5, py: 0.25, textTransform: "none" }}>Dark</ToggleButton>
             </ToggleButtonGroup>
           </Stack>
+          {host.autostart && <SignInStart />}
           {desktopAlertsSupported() && (
             <FormControlLabel
               sx={{ mt: 2, alignItems: "flex-start" }}

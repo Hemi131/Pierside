@@ -316,11 +316,11 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
   // For one project only: the folder the assistant's command is run in (remembered between dialogs).
   const [folder, setFolder] = usePersistentState("access.projectFolder", "");
   useEffect(() => setAdded(null), [shown?.profile.id, tab, everywhere, folder]);
-  // Pierside's app on a docker context of its own: the assistant's docker command must name it, or it
-  // would reach the engine of the CLI's current context instead.
-  const [context, setContext] = useState<string | null>(null);
+  // Pierside's app on a docker context of its own (or Docker Engine in a WSL distro): the assistant's
+  // command must start the same way, or it would reach the engine of the CLI's current context instead.
+  const [prefix, setPrefix] = useState<string[]>(["docker"]);
   useEffect(() => {
-    void host.dockerContext?.().then(setContext);
+    void host.dockerPrefix?.().then(setPrefix);
   }, []);
   if (!shown) return null;
   const here = everywhere || !canSetUp ? "" : folder;
@@ -344,14 +344,15 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
   };
   const name = `pierside-${slug(shown.profile.name)}`;
   const backend = container || "<pierside backend container>";
-  const args = [
-    ...(context ? ["--context", context] : []),
+  const full = [
+    ...prefix,
     ...(shown.token
       ? ["exec", "-i", "-e", `PIERSIDE_MCP_TOKEN=${shown.token}`, backend, "python", "-m", "app.mcp_stdio"]
       : ["exec", "-i", backend, "python", "-m", "app.mcp_stdio", "--profile", shown.profile.id]),
   ];
-  const claude = `claude mcp add ${everywhere ? "--scope user " : ""}${name} -- docker ${args.join(" ")}`;
-  const devin = `devin mcp add ${everywhere ? "-s user " : ""}${name} -- docker ${args.join(" ")}`;
+  const [command, ...args] = full;
+  const claude = `claude mcp add ${everywhere ? "--scope user " : ""}${name} -- ${full.join(" ")}`;
+  const devin = `devin mcp add ${everywhere ? "-s user " : ""}${name} -- ${full.join(" ")}`;
   const cli = tab === 0 ? { app: "Claude Code", command: claude } : { app: "Devin CLI", command: devin };
   const assistant: Assistant = tab === 0 ? "claude" : "devin";
   // Whether Pierside can add it itself (inside Rancher Desktop, with the assistant installed).
@@ -359,7 +360,7 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
   const addNow = async () => {
     setAdding(true);
     try {
-      await addToAssistant(assistant, name, args, here || undefined);
+      await addToAssistant(assistant, name, full, here || undefined);
       setUsed(true);
       setAdded({ assistant, ok: true, text: `Added to ${ASSISTANT_LABEL[assistant]} as ${name}, ${here ? `for ${here}` : "for all your projects"}.` });
     } catch (e) {
@@ -368,7 +369,7 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
       setAdding(false);
     }
   };
-  const json = JSON.stringify({ mcpServers: { [name]: { command: "docker", args } } }, null, 2);
+  const json = JSON.stringify({ mcpServers: { [name]: { command, args } } }, null, 2);
   return (
     <Dialog open onClose={() => void close()} maxWidth="md" fullWidth>
       <DialogTitle>Connect "{shown.profile.name}"</DialogTitle>

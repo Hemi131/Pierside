@@ -6,7 +6,7 @@
  *   - links in the default browser (opener), file dialogs, desktop notifications;
  *   - the user's docker CLI (commands docker_cli / docker_cli_kill in bridge.rs);
  *   - a new session after the backend restarted (reconnect);
- *   - choosing the docker context (choose_context, app_context);
+ *   - choosing the engine: a docker context or Docker Engine in a WSL distro (choose_context, app_engine);
  *   - the window frame's light / dark (core window set_theme).
  *
  * The only file that may use window.__TAURI__ (dev/tests/test_host_imports.mjs checks).
@@ -53,6 +53,11 @@ export function tauriHost(): Host {
     void invoke("reconnect").catch(() => (reconnecting = false));
   };
   const base = browserHost(reconnect);
+  // How the app's docker commands start; asked once per page (a new engine choice goes through the
+  // start screen, which loads the page again).
+  const prefix = invoke<string[]>("app_engine").catch(() => ["docker"]);
+  let inWsl = false;
+  void prefix.then((p) => (inWsl = p[0] === "wsl.exe"));
 
   function dockerCli(args: string[], h: CliHandlers): CliRun {
     const ch = new Channel<CliEvent>();
@@ -135,11 +140,16 @@ export function tauriHost(): Host {
       },
     },
     appLicenses: () => invoke<{ name: string; text: string }[]>("app_licenses"),
+    autostart: {
+      get: () => invoke<{ enabled: boolean; minimized: boolean }>("autostart_get"),
+      set: (s) => invoke<void>("autostart_set", { enabled: s.enabled, minimized: s.minimized }),
+    },
     // The title bar (and, on Windows, the webview's prefers-color-scheme) of the one window "main".
     setWindowTheme: (mode) => void invoke("plugin:window|set_theme", { label: "main", value: mode }).catch(() => undefined),
     reconnect,
     chooseContext: () => void invoke("choose_context").catch(() => undefined),
-    dockerContext: () => invoke<string | null>("app_context").catch(() => null),
+    dockerPrefix: () => prefix,
+    dockerInWsl: () => inWsl,
     canOpenSeparateWindow: false,
     pasteViaClipboardApi: false,
   };

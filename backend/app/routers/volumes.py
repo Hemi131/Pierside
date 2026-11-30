@@ -52,6 +52,8 @@ def _normalise(v: dict, users: list[dict]) -> dict:
         "scope": v.get("Scope"),
         "labels": labels,
         "project": labels.get(PROJECT_LABEL),
+        # An extension's or the desktop app's own data: hidden and kept by prune unless asked for.
+        "isExtension": hostenv.is_extension_project(labels.get(PROJECT_LABEL)) or hostenv.is_extension_name(v["Name"]),
         "anonymous": len(v["Name"]) == 64 and all(ch in "0123456789abcdef" for ch in v["Name"]),
         "inUse": bool(users),
         "containers": users,
@@ -95,13 +97,13 @@ async def create_volume(body: CreateVolume):
 
 async def prune_unused(all: bool = True, extension: bool = False) -> dict:
     """Delete unused volumes. all=true includes unused *named* volumes (API >= 1.42 only prunes
-    anonymous ones by default). Volumes of Rancher Desktop extensions are kept unless `extension` is
+    anonymous ones by default). Volumes of extensions and the desktop app's own are kept unless `extension` is
     set: they hold an extension's saved data (Pierside's own engines and SSH keys among them) and are
     unused whenever that extension isn't installed at the moment."""
     await helper.remove_idle_volume_helpers()  # our browser helpers would keep volumes "in use"
     data, usage = await asyncio.gather(query_json("volumes"), _usage())
     volumes = [_normalise(v, usage.get(v["Name"], [])) for v in data.get("Volumes") or []]
-    protected = [] if extension else [v for v in volumes if hostenv.is_extension_project(v["project"])]
+    protected = [] if extension else [v for v in volumes if v["isExtension"]]
     if not protected:
         filters = json.dumps({"all": ["true"]}) if all else None
         res = await query_json("volumes/prune", method="POST", params={"filters": filters} if filters else None)

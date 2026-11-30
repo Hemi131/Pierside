@@ -41,7 +41,7 @@ pub fn run(name: &str, args: &[String]) -> Result<Ran, String> {
     }
     let bin = path()?;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = docker::run(&bin, &refs, LIMIT);
+    let out = docker::run_cli_default(&bin, &refs, LIMIT);
     if out.ok() {
         Ok(Ran { stdout: out.stdout, stderr: out.stderr })
     } else {

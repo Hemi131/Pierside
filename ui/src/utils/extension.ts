@@ -4,9 +4,12 @@
 const RANCHER_PREFIX = "rd-extension-";
 const DD_SUFFIX = "-desktop-extension";
 const DD_NAME = /^[a-z0-9][a-z0-9_.-]*-desktop-extension[-_]/;
+// The desktop app's data volume (hostenv.APP_VOLUME), created without labels.
+export const APP_VOLUME = "pierside-app-data";
 
 export const isExtensionProject = (project?: string | null) =>
   !!project && (project.startsWith(RANCHER_PREFIX) || project.endsWith(DD_SUFFIX));
 
-/** A container, volume or network name that only an extension's project gives. */
-export const isExtensionName = (name?: string | null) => !!name && (name.startsWith(RANCHER_PREFIX) || DD_NAME.test(name));
+/** A container, volume or network name that only an extension's project gives, or the desktop app's data volume. */
+export const isExtensionName = (name?: string | null) =>
+  !!name && (name.startsWith(RANCHER_PREFIX) || name === APP_VOLUME || DD_NAME.test(name));

@@ -35,7 +35,11 @@ Include these when you [report a problem](https://github.com/Hemi131/Pierside/is
 
 ### The start screen says the engine isn't running
 
-The app uses the engine your `docker` command uses (`DOCKER_HOST`, or the current docker context). Start that engine, check that `docker info` works in a terminal, then click **Try again**. If it reaches the wrong engine, see `docker context show` and `docker context use <name>`.
+The app uses the engine your `docker` command uses (`DOCKER_HOST`, or the current docker context), unless you chose another one in Pierside. Start that engine, check that `docker info` works in a terminal, then click **Try again**. If it reaches the wrong engine, click **Choose another context** and pick the right one; this doesn't change your `docker` command's context.
+
+### Windows: Docker Engine in WSL
+
+Choose the distro under **Docker Engine in WSL** (**Choose another context** on the start screen, or **About → Local engine → Change…**). If downloads fail with `docker-credential-…`, or the backend doesn't answer, see [Desktop app: Troubleshooting](desktop-app.md#troubleshooting). What the distro needs is in [Docker Engine in WSL](desktop-app.md#docker-engine-in-wsl).
 
 ### Windows says it "protected your PC"
 

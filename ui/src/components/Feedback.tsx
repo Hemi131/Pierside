@@ -34,6 +34,7 @@ export const RANCHER_WARNING = {
       ? `This is part of ${engineLabel}'s own setup (Kubernetes). Deleting it can break ${engineLabel} or its cluster.`
       : "This is part of the engine's Kubernetes setup. Deleting it can break the cluster.";
   },
+  app: "This is the Pierside desktop app's own data: its engines, SSH keys, AI access and settings. Deleting it erases them.",
   get extension() {
     return `This belongs to a ${hostInfo().extensionHost} extension (Pierside itself is one). Deleting it can break that extension or erase its saved data, such as Pierside's engines and SSH keys.`;
   },

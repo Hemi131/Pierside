@@ -64,6 +64,7 @@
       .contexts { list-style: none; padding: 0; margin: 0 0 14px; max-height: 300px; overflow: auto; }
       .contexts li { padding: 0; color: var(--text); }
       .contexts li::before { content: none; }
+      .contexts li.group { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; padding: 10px 8px 4px; }
       .contexts label { display: flex; gap: 10px; align-items: flex-start; padding: 7px 8px; border-radius: 4px; cursor: pointer; }
       .contexts label:hover { background: var(--bg); }
       .contexts input { margin-top: 3px; }
@@ -100,8 +101,8 @@
       <section class="choose" id="choose">
         <h2>Which engine should Pierside use?</h2>
         <p>
-          Pierside runs its backend on the engine of the docker context you choose. The choice is Pierside's own: your docker command keeps its current context. Each engine's
-          backend keeps its own settings.
+          Pierside runs its backend on the engine you choose: a docker context's, or Docker Engine installed in a WSL distro. The choice is Pierside's own: your docker
+          command keeps its current context. Each engine's backend keeps its own settings.
         </p>
         <p class="note error" id="c-error"></p>
         <ul class="contexts" id="c-list"></ul>
@@ -181,13 +182,22 @@
       // The section to show again on Cancel (a wait still going on, or a problem); none: start again.
       let back = null;
 
-      function option(value, title, about, checked, bad) {
+      function heading(text) {
+        const li = document.createElement("li");
+        li.className = "group";
+        li.textContent = text;
+        cList.appendChild(li);
+      }
+
+      // kind: "context" (value = its name, "" = the CLI's current) or "wsl" (value = the distro).
+      function option(value, title, about, checked, bad, kind = "context") {
         const li = document.createElement("li");
         const label = document.createElement("label");
         const input = document.createElement("input");
         input.type = "radio";
         input.name = "context";
         input.value = value;
+        input.dataset.kind = kind;
         input.checked = checked;
         const text = document.createElement("span");
         const name = document.createElement("span");
@@ -213,7 +223,7 @@
         waiting.classList.remove("shown");
         problem.classList.remove("shown");
         cList.textContent = "";
-        cError.textContent = "Reading the docker contexts…";
+        cError.textContent = "Reading the docker contexts and WSL distros…";
         cError.className = "note";
         choose.classList.add("shown");
         let c;
@@ -225,23 +235,47 @@
           return;
         }
         cError.className = "note error";
-        cError.textContent = c.error
-          ? "docker context ls failed: " + c.error
-          : c.dockerHost
-            ? "DOCKER_HOST is set (" + c.dockerHost + "). It wins over every context, so a choice here takes effect only once DOCKER_HOST is unset."
-            : "";
-        const current = c.items.find((x) => x.current);
-        option("", "The docker command's current context" + (current ? " (" + current.name + ")" : ""), "Follows docker context use", !c.chosen, "");
-        for (const x of c.items) {
-          option(x.name, x.name, [x.description, x.endpoint].filter(Boolean).join(" · "), c.chosen === x.name, x.error);
+        const wslChosen = c.chosenWsl || null;
+        const noCli = c.error && !c.items.length && (c.wsl.length || c.wslError);
+        cError.textContent = noCli
+          ? ""
+          : c.error
+            ? "docker context ls failed: " + c.error
+            : c.dockerHost && !wslChosen
+              ? "DOCKER_HOST is set (" + c.dockerHost + "). It wins over every context, so a choice here takes effect only once DOCKER_HOST is unset."
+              : "";
+        if (!noCli) {
+          if (c.wsl.length) heading("Docker contexts");
+          const current = c.items.find((x) => x.current);
+          option("", "The docker command's current context" + (current ? " (" + current.name + ")" : ""), "Follows docker context use", !c.chosen && !wslChosen, "");
+          for (const x of c.items) {
+            option(x.name, x.name, [x.description, x.endpoint].filter(Boolean).join(" · "), !wslChosen && c.chosen === x.name, x.error);
+          }
         }
+        if (c.wsl.length || c.wslError) heading("Docker Engine in WSL");
+        for (const w of c.wsl) {
+          const about = !w.running
+            ? "Not running, so not checked for Docker Engine. Choosing it starts the distro and checks."
+            : w.version
+              ? "Docker Engine " + w.version
+              : "Docker Engine is installed; it didn't answer (it can be started on the next screen)";
+          option(w.distro, w.distro, about, wslChosen !== null && wslChosen.toLowerCase() === w.distro.toLowerCase(), "", "wsl");
+        }
+        if (c.wslError) option("", "", "", false, "Reading the WSL distros failed: " + c.wslError, "none");
+        cList.querySelectorAll('input[data-kind="none"]').forEach((x) => (x.disabled = true));
       }
 
       document.getElementById("c-use").onclick = async () => {
         const picked = cList.querySelector("input:checked");
-        if (!picked) return;
+        if (!picked || picked.dataset.kind === "none") return;
         try {
-          await invoke("use_context", { name: picked.value || null });
+          if (picked.dataset.kind === "wsl") {
+            cError.className = "note";
+            cError.textContent = "Checking the distro…";
+            await invoke("use_wsl", { distro: picked.value });
+          } else {
+            await invoke("use_context", { name: picked.value || null });
+          }
         } catch (e) {
           cError.className = "note error";
           cError.textContent = String(e);

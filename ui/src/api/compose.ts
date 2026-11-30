@@ -216,7 +216,8 @@ export function explainComposeError(output: string[], p: ComposeProject | null, 
 
 /** Local runs need paths of this computer: a project started from WSL/Linux records /home/... paths. */
 export function localPathProblem(p: ComposeProject): string | null {
-  const windows = host.platform === "win32";
+  // The app on Docker Engine in WSL runs the distro's own docker: Linux paths are where it looks.
+  const windows = host.platform === "win32" && !host.dockerInWsl?.();
   if (windows && p.configFiles.some((f) => f.startsWith("/"))) {
     return `This project was started from WSL or Linux (${p.configFiles[0]}), so Windows can't open its files. Run docker compose from that environment, or open the compose file through its Windows path (e.g. \\\\wsl$\\Ubuntu\\home\\...).`;
   }

@@ -67,31 +67,143 @@ pub fn find() -> Option<PathBuf> {
     known.into_iter().find(|p| p.is_file())
 }
 
-/// The docker context chosen in the app (settings.rs); None = the CLI's own (DOCKER_CONTEXT, then
-/// `docker context use`). Never written to the CLI's config: the user's terminal stays as it was.
-static CONTEXT: Mutex<Option<String>> = Mutex::new(None);
-
-pub fn set_context(name: Option<String>) {
-    *CONTEXT.lock().unwrap() = name;
+/// The docker CLI the app runs: the one on this computer, or the one inside a WSL distro (Docker
+/// Engine installed in WSL2 without a desktop program), reached through `wsl.exe -d <distro> --exec`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cli {
+    Native(PathBuf),
+    Wsl { wsl: PathBuf, distro: String },
 }
 
+impl Cli {
+    /// For messages: what is run.
+    pub fn display(&self) -> String {
+        match self {
+            Cli::Native(p) => p.display().to_string(),
+            Cli::Wsl { distro, .. } => format!("docker in the WSL distro {distro}"),
+        }
+    }
+    pub fn wsl_distro(&self) -> Option<&str> {
+        match self {
+            Cli::Wsl { distro, .. } => Some(distro),
+            Cli::Native(_) => None,
+        }
+    }
+}
+
+/// What the app was told to use (settings.rs): a docker context (None = the CLI's own: DOCKER_CONTEXT,
+/// then `docker context use`), or the docker inside a WSL distro. Never written to the CLI's config:
+/// the user's terminal stays as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    Context(Option<String>),
+    Wsl(String),
+}
+
+static CHOICE: Mutex<Choice> = Mutex::new(Choice::Context(None));
+
+pub fn set_choice(c: Choice) {
+    *CHOICE.lock().unwrap() = c;
+}
+
+pub fn choice() -> Choice {
+    CHOICE.lock().unwrap().clone()
+}
+
+/// The docker context the app chose (None: the CLI's own, or a WSL distro is used).
 pub fn context() -> Option<String> {
-    CONTEXT.lock().unwrap().clone()
+    match choice() {
+        Choice::Context(c) => c,
+        Choice::Wsl(_) => None,
+    }
 }
 
-/// DOCKER_HOST, when set: it wins over every context, as it does for the CLI.
+/// The CLI to run for the app's choice: None when it isn't there (no docker.exe found, or no wsl.exe).
+pub fn cli(native: Option<&Path>) -> Option<Cli> {
+    match choice() {
+        Choice::Context(_) => native.map(|p| Cli::Native(p.to_path_buf())),
+        Choice::Wsl(distro) => crate::wsl::exe().map(|wsl| Cli::Wsl { wsl, distro }),
+    }
+}
+
+/// DOCKER_HOST, when set: it wins over every context, as it does for the CLI. Not for a WSL distro:
+/// Windows' environment isn't passed into it.
 pub fn docker_host() -> Option<String> {
+    if matches!(choice(), Choice::Wsl(_)) {
+        return None;
+    }
     std::env::var("DOCKER_HOST").ok().filter(|h| !h.trim().is_empty())
 }
 
 /// A docker command on the app's engine: every call the app makes (the start, the UI's console and
 /// Compose runs) goes through here, so they all reach the same engine as the backend.
-pub fn command(docker: &Path, args: &[&str]) -> Command {
-    let mut c = cli_default_command(docker, args);
-    if let (Some(name), None) = (context(), docker_host()) {
-        c.env("DOCKER_CONTEXT", name);
+pub fn command(docker: &Cli, args: &[&str]) -> Command {
+    build(docker, args, None, false)
+}
+
+/// `command` for the UI's runs (Compose, the console), in `cwd`: a folder on this computer, or (WSL)
+/// one the distro knows, Windows or Linux path (`wsl --cd` takes both). In WSL the run first prints
+/// `WSL_PGID` + its process group on stderr: killing wsl.exe leaves the docker inside running
+/// (verified), so `kill_wsl` ends that group instead.
+pub fn command_in(docker: &Cli, args: &[&str], cwd: Option<&str>) -> Command {
+    build(docker, args, cwd, true)
+}
+
+/// The first stderr line of a tracked WSL run: this, then the process group to kill.
+pub const WSL_PGID: &str = "\u{1}pierside-pgid:";
+
+fn build(docker: &Cli, args: &[&str], cwd: Option<&str>, tracked: bool) -> Command {
+    match docker {
+        Cli::Native(p) => {
+            let mut c = cli_default_command(p, args);
+            if let (Some(name), None) = (context(), docker_host()) {
+                c.env("DOCKER_CONTEXT", name);
+            }
+            if let Some(dir) = cwd.filter(|d| Path::new(d).is_dir()) {
+                c.current_dir(dir);
+            }
+            c
+        }
+        Cli::Wsl { wsl, distro } => {
+            let mut c = Command::new(wsl);
+            c.args(wsl_args(distro, cwd, args, tracked));
+            // UTF-8 for wsl.exe's own messages (a distro that doesn't start, ...).
+            c.env("WSL_UTF8", "1");
+            #[cfg(windows)]
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        }
     }
-    c
+}
+
+/// `wsl.exe` arguments that run `docker <args>` in the distro: `--exec`, so no shell reads them (a
+/// tracked run goes through a fixed `sh -c` that takes them as "$@"). Under `--exec` the program is
+/// its own session and process group leader (verified), so after `exec` its pid names the group that
+/// docker and its plugins (compose) are in.
+pub fn wsl_args(distro: &str, cwd: Option<&str>, args: &[&str], tracked: bool) -> Vec<String> {
+    let mut v: Vec<String> = vec!["-d".into(), distro.into()];
+    if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
+        v.extend(["--cd".into(), dir.into()]);
+    }
+    v.push("--exec".into());
+    if tracked {
+        v.extend(["sh".into(), "-c".into(), r#"printf '\001pierside-pgid:%s\n' "$$" >&2; exec docker "$@""#.into(), "sh".into()]);
+    } else {
+        v.push("docker".into());
+    }
+    v.extend(args.iter().map(|a| a.to_string()));
+    v
+}
+
+/// End a tracked WSL run's process group inside the distro: TERM, then KILL after 2 s (off this
+/// thread). KILL matters: `docker run` passes TERM on to its container, where a PID 1 without a
+/// handler ignores it. Without `--`: dash's kill refuses `-- -<pgid>` (exit 2; verified on Ubuntu).
+pub fn kill_wsl(docker: &Cli, pgid: u32) {
+    let Cli::Wsl { wsl, distro } = docker else { return };
+    let mut c = Command::new(wsl);
+    c.args(["-d", distro, "--exec", "sh", "-c", r#"kill -TERM "-$1" 2>/dev/null; sleep 2; kill -KILL "-$1" 2>/dev/null; true"#, "sh"]);
+    c.arg(pgid.to_string());
+    thread::spawn(move || run_program(c, Duration::from_secs(20)));
 }
 
 /// The CLI as the user's terminal has it (listing contexts and which one is the CLI's current).
@@ -107,9 +219,9 @@ pub fn cli_default_command(docker: &Path, args: &[&str]) -> Command {
 }
 
 /// Run to completion (or `timeout`), collecting the output.
-pub fn run(docker: &Path, args: &[&str], timeout: Duration) -> Output {
+pub fn run(docker: &Cli, args: &[&str], timeout: Duration) -> Output {
     let started = Instant::now();
-    let out = run_untimed(command(docker, args), docker, timeout);
+    let out = run_untimed(command(docker, args), &docker.display(), timeout);
     // PIERSIDE_TIMING=1 (development): how long each call of the start took.
     if std::env::var_os("PIERSIDE_TIMING").is_some() {
         eprintln!("{:>6} ms  docker {}", started.elapsed().as_millis(), args.join(" "));
@@ -119,14 +231,22 @@ pub fn run(docker: &Path, args: &[&str], timeout: Duration) -> Output {
 
 /// `run` without the app's chosen context: the CLI as the user's terminal has it.
 pub fn run_cli_default(docker: &Path, args: &[&str], timeout: Duration) -> Output {
-    run_untimed(cli_default_command(docker, args), docker, timeout)
+    run_untimed(cli_default_command(docker, args), &docker.display().to_string(), timeout)
 }
 
-fn run_untimed(mut cmd: Command, docker: &Path, timeout: Duration) -> Output {
+/// Any program, without a console window (wsl.exe for the list of distros).
+pub fn run_program(mut cmd: Command, timeout: Duration) -> Output {
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let what = cmd.get_program().to_string_lossy().into_owned();
+    run_untimed(cmd, &what, timeout)
+}
+
+fn run_untimed(mut cmd: Command, what: &str, timeout: Duration) -> Output {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Output { code: Some(-1), stdout: String::new(), stderr: format!("can't run {}: {e}", docker.display()) },
+        Err(e) => return Output { code: Some(-1), stdout: String::new(), stderr: format!("can't run {what}: {e}") },
     };
     let out = reader(child.stdout.take());
     let err = reader(child.stderr.take());
@@ -135,7 +255,7 @@ fn run_untimed(mut cmd: Command, docker: &Path, timeout: Duration) -> Output {
 }
 
 /// Like `run`, with each stdout line handed to `on_line` as it comes (on this thread).
-pub fn run_lines(docker: &Path, args: &[&str], timeout: Duration, on_line: &mut dyn FnMut(&str)) -> Output {
+pub fn run_lines(docker: &Cli, args: &[&str], timeout: Duration, on_line: &mut dyn FnMut(&str)) -> Output {
     let mut cmd = command(docker, args);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
@@ -251,6 +371,19 @@ mod tests {
 
     fn failed(stderr: &str) -> Output {
         Output { code: Some(1), stdout: String::new(), stderr: stderr.into() }
+    }
+
+    #[test]
+    fn wsl_command() {
+        assert_eq!(wsl_args("Ubuntu", None, &["version"], false).join(" "), "-d Ubuntu --exec docker version");
+        assert_eq!(wsl_args("Ubuntu", Some(""), &["ps"], false).join(" "), "-d Ubuntu --exec docker ps");
+        // Arguments stay one each: --exec, no shell in between.
+        assert_eq!(wsl_args("U", None, &["run", "a b; rm -rf /"], false).last().map(String::as_str), Some("a b; rm -rf /"));
+        // A tracked run: a fixed script, the arguments after it as "$@".
+        let t = wsl_args("Ubuntu", Some("/home/me/app"), &["compose", "up", "-d"], true);
+        assert_eq!(&t[..6], ["-d", "Ubuntu", "--cd", "/home/me/app", "--exec", "sh"]);
+        assert!(t[7].contains("pierside-pgid") && t[7].ends_with(r#"exec docker "$@""#), "{}", t[7]);
+        assert_eq!(&t[8..], ["sh", "compose", "up", "-d"]);
     }
 
     #[test]

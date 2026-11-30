@@ -5,8 +5,9 @@
     own desktop app, later). It decides how the user updates Pierside, which page origins may call the
     TCP port, and how messages name the place where Pierside is ("Pierside (Rancher Desktop)").
   * What the local engine is: read from its `GET /info` at startup (`detect_local_engine`). `rancher`,
-    `docker-desktop` or `other`. It decides the local engine's name, where Windows drives are inside the
-    engine, and whose extensions the protected containers belong to.
+    `docker-desktop`, `wsl` (someone's own Docker Engine in a WSL2 distro) or `other`. It decides the
+    local engine's name, where Windows drives are inside the engine, and whose extensions the protected
+    containers belong to.
 
 The two are separate on purpose: the app may run on Rancher Desktop's engine, and an extension may run
 in Docker Desktop. Until detection answers, the engine is the one the host implies (Rancher for the
@@ -126,7 +127,7 @@ def origin_regex() -> str:
 
 # ---- what the local engine is ------------------------------------------------------------------------
 
-ENGINES = ("rancher", "docker-desktop", "other")
+ENGINES = ("rancher", "docker-desktop", "wsl", "other")
 _engine: str = "rancher" if HOST == "rancher-extension" else "other"
 _detected = False
 
@@ -140,6 +141,10 @@ def classify_engine(info: dict) -> str | None:
     # Windows: "Rancher Desktop WSL Distribution" (verified); macOS/Linux: Lima VM "lima-rancher-desktop".
     if "rancher desktop" in os_name or "rancher-desktop" in name:
         return "rancher"
+    # Docker Engine installed in a WSL2 distro (Rancher's and Docker Desktop's run on WSL2 too, so they
+    # are told apart above): "6.6.87.2-microsoft-standard-WSL2" (verified).
+    if "microsoft-standard-wsl2" in str(info.get("KernelVersion") or "").lower():
+        return "wsl"
     return None
 
 
@@ -172,7 +177,7 @@ async def detect_local_engine(url: str = "unix:///var/run/docker.sock", timeout:
         await docker.close()
 
 
-_LOCAL_NAMES = {"rancher": "Local (Rancher Desktop)", "docker-desktop": "Local (Docker Desktop)", "other": "Local engine"}
+_LOCAL_NAMES = {"rancher": "Local (Rancher Desktop)", "docker-desktop": "Local (Docker Desktop)", "wsl": "Local (Docker in WSL)", "other": "Local engine"}
 
 
 def local_engine_name() -> str:
@@ -198,13 +203,14 @@ _WIN_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 def engine_path(p: str) -> str:
     r"""A Windows path as the local engine sees it; anything else unchanged.
 
-    Rancher (WSL) exposes Windows drives at /mnt/<drive>: 'C:\x\y' -> '/mnt/c/x/y'. Docker Desktop's
-    API takes Windows paths itself, so they are left alone there (not verified yet: the Docker Desktop
-    work checks it), and so is any other engine's.
+    Rancher (WSL) and Docker Engine in a WSL distro expose Windows drives at /mnt/<drive> (WSL's
+    default automount root): 'C:\x\y' -> '/mnt/c/x/y'. Docker Desktop's API takes Windows paths itself,
+    so they are left alone there (not verified yet: the Docker Desktop work checks it), and so is any
+    other engine's.
     """
     p = p.strip()
     m = _WIN_PATH.match(p)
-    if not m or _engine != "rancher":
+    if not m or _engine not in ("rancher", "wsl"):
         return p
     return f"/mnt/{m.group(1).lower()}/" + m.group(2).replace("\\", "/")
 
@@ -233,6 +239,9 @@ EXTENSION_PROJECT_SUFFIX = "-desktop-extension"
 _DD_EXTENSION_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*" + re.escape(EXTENSION_PROJECT_SUFFIX) + r"[-_]")
 # Label on every extension image / container (Docker Desktop's format, which Rancher follows).
 EXTENSION_LABEL = "com.docker.desktop.extension.api.version"
+# The desktop app's data volume (app/src-tauri/src/backend.rs VOLUME). `docker run -v` creates it
+# without labels, so it is known by its name alone.
+APP_VOLUME = "pierside-app-data"
 # Images hidden in the Images list unless "Show system images" (Rancher/k8s plumbing).
 SYSTEM_IMAGE_REPOS = ("rancher/", "ghcr.io/rancher-sandbox/rancher-desktop/")
 # Images of Kubernetes (k3s) and of Rancher Desktop itself (its extension proxy), kept like extension
@@ -256,6 +265,7 @@ def is_extension_project(project: str | None) -> bool:
 
 
 def is_extension_name(name: str | None) -> bool:
-    """A container, volume or network name (or a pattern starting like one) only an extension's project gives."""
+    """A container, volume or network name (or a pattern starting like one) only an extension's project
+    gives, or the desktop app's data volume."""
     name = name or ""
-    return name.startswith(EXTENSION_PROJECT_PREFIX) or _DD_EXTENSION_NAME.match(name) is not None
+    return name.startswith((EXTENSION_PROJECT_PREFIX, APP_VOLUME)) or _DD_EXTENSION_NAME.match(name) is not None

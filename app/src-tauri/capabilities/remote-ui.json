@@ -11,7 +11,7 @@
     "core:window:allow-set-theme",
     "allow-reconnect",
     "allow-choose-context",
-    "allow-app-context",
+    "allow-app-engine",
     "allow-docker-cli",
     "allow-docker-cli-kill",
     "allow-run-host-binary",
@@ -19,6 +19,8 @@
     "allow-app-licenses",
     "allow-update-check",
     "allow-update-install",
+    "allow-autostart-get",
+    "allow-autostart-set",
     "dialog:allow-open",
     "notification:default",
     "opener:default"

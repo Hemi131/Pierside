@@ -30,6 +30,11 @@ export interface CliHandlers {
   onClose(code: number): void;
 }
 
+export interface AutostartState {
+  enabled: boolean;
+  minimized: boolean;
+}
+
 export interface Host {
   kind: HostKind;
   /** The user's computer: "win32" | "darwin" | "linux", or null when the host can't tell. */
@@ -63,6 +68,13 @@ export interface Host {
   /** The licence files bundled with Pierside's app itself (its crates, WebView2, the AppImage's libraries). */
   appLicenses?(): Promise<{ name: string; text: string }[]>;
 
+  /** Pierside's app starts when the user signs in (`enabled`), then with its window minimized (`minimized`).
+   *  `enabled` is also off when the system's own startup settings switched it off. */
+  autostart?: {
+    get(): Promise<AutostartState>;
+    set(s: AutostartState): Promise<void>;
+  };
+
   /** Colours of the host's own window frame (title bar): fixed light / dark, or null = the system's. */
   setWindowTheme?(mode: "light" | "dark" | null): void;
 
@@ -71,9 +83,13 @@ export interface Host {
 
   /** Pierside's app: back to its start screen to choose the docker context it runs the backend on. */
   chooseContext?(): void;
-  /** The docker context the app chose, when it isn't the CLI's current (null: the CLI's own).
-   *  Commands meant for the same engine (the AI access bridge) name it with `--context`. */
-  dockerContext?(): Promise<string | null>;
+  /** How a command meant for the app's engine starts (the AI access bridge): `["docker"]`,
+   *  `["docker", "--context", <chosen>]`, or `["wsl.exe", "-d", <distro>, "--exec", "docker"]` for
+   *  Docker Engine in a WSL distro. */
+  dockerPrefix?(): Promise<string[]>;
+  /** The app's docker CLI runs inside a WSL distro: Linux paths (Compose projects started there) are
+   *  its own, and Windows paths are translated for it (app/src-tauri/src/wsl.rs). */
+  dockerInWsl?(): boolean;
 
   /** Can open the backend's separate window (a host that already is a separate window can't). */
   canOpenSeparateWindow: boolean;

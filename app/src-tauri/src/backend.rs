@@ -3,11 +3,10 @@
 //! closes (restart unless-stopped), so the next start only has to find it.
 
 use serde::Serialize;
-use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::docker::{self, Output};
+use crate::docker::{self, Cli, Output};
 use crate::engines;
 
 pub const CONTAINER: &str = "pierside-app";
@@ -129,7 +128,7 @@ pub fn removable(tags: &[String], users: usize, protected: &str) -> bool {
 
 /// After an update: remove the image the backend ran before, when `removable` says so. Off the
 /// start's path (its own thread); any failure leaves the image where it is.
-pub fn remove_old_image(dk: &Path, old_id: &str) {
+pub fn remove_old_image(dk: &Cli, old_id: &str) {
     let tags = docker::run(dk, &["image", "inspect", "--format", "{{json .RepoTags}}", old_id], SHORT);
     if !tags.ok() {
         return;
@@ -154,7 +153,7 @@ pub fn remove_old_image(dk: &Path, old_id: &str) {
 }
 
 /// The version label of an image ("" when it has none).
-fn image_version(dk: &Path, image: &str) -> String {
+fn image_version(dk: &Cli, image: &str) -> String {
     let v = docker::run(dk, &["image", "inspect", "--format", r#"{{index .Config.Labels "org.opencontainers.image.version"}}"#, image], SHORT);
     if v.ok() { v.stdout.trim().trim_start_matches("<no value>").to_string() } else { String::new() }
 }
@@ -251,13 +250,13 @@ pub fn engine_facts(security_options: &str, endpoint: &str) -> EngineFacts {
     EngineFacts { rootless, selinux, socket: socket.unwrap_or_else(|| "/var/run/docker.sock".into()) }
 }
 
-fn read_engine_facts(dk: &Path) -> EngineFacts {
+fn read_engine_facts(dk: &Cli) -> EngineFacts {
     let info = docker::run(dk, &["info", "--format", "{{json .SecurityOptions}}"], SHORT);
     if !info.ok() {
         return EngineFacts::default();
     }
-    // DOCKER_HOST wins over the context, as it does for the CLI.
-    let endpoint = match std::env::var("DOCKER_HOST").ok().filter(|h| !h.is_empty()) {
+    // DOCKER_HOST wins over the context, as it does for the CLI (not passed into a WSL distro).
+    let endpoint = match docker::docker_host() {
         Some(h) => h,
         None => docker::run(dk, &["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], SHORT).stdout,
     };
@@ -306,7 +305,7 @@ fn free_port() -> Option<u16> {
     std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok().map(|a| a.port())
 }
 
-fn create(dk: &Path, image: &str, engine: &EngineFacts) -> Output {
+fn create(dk: &Cli, image: &str, engine: &EngineFacts) -> Output {
     let run = |port: Option<u16>| {
         let args = run_args(image, engine, port);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -328,13 +327,20 @@ fn answered(version: &Output) -> bool {
     version.ok() && !version.stdout.trim().is_empty()
 }
 
-fn unreachable(place: &str, version: &Output) -> Problem {
+fn unreachable(dk: &Cli, place: &str, version: &Output) -> Problem {
     let denied = version.stderr.contains("permission denied") && version.stderr.contains("docker.sock");
+    let missing = dk.wsl_distro().is_some() && version.code == Some(127);
     problem(
         &format!("The Docker engine of {place} isn't reachable"),
         version,
-        Some(if denied {
+        Some(if denied && dk.wsl_distro().is_some() {
+            "The distro's default user may not use the Docker socket. Add it to the docker group in the distro (sudo usermod -aG docker $USER), run wsl --terminate <distro> in Windows, then try again."
+        } else if denied {
             "Your user may not use the Docker socket. Add it to the docker group (sudo usermod -aG docker $USER), log out and in again, then try again."
+        } else if missing {
+            "The docker command isn't installed in this WSL distro. Install Docker Engine there, or choose another engine."
+        } else if dk.wsl_distro().is_some() {
+            "Check that the WSL distro starts (wsl -d <distro> in a terminal) and that Docker Engine is installed there, or choose another engine."
         } else if docker::docker_host().is_some() {
             "Check DOCKER_HOST, or unset it to use a docker context, then try again."
         } else {
@@ -343,15 +349,28 @@ fn unreachable(place: &str, version: &Output) -> Problem {
     )
 }
 
-fn waiting_hint(context: &str, starters: &[engines::Starter]) -> String {
+fn waiting_hint(dk: &Cli, context: &str, starters: &[engines::Starter]) -> String {
     let start = match starters {
+        _ if dk.wsl_distro().is_some() => "Start Docker in the WSL distro (sudo systemctl start docker, or sudo service docker start)".to_string(),
         [] if context == "default" && cfg!(target_os = "linux") => "Start the Docker service (sudo systemctl start docker)".to_string(),
         [] => "Start the engine".to_string(),
         [one] => format!("Start {}", one.label),
         _ => "Start Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop".to_string(),
     };
-    let other = if docker::docker_host().is_some() { "unset DOCKER_HOST" } else { "choose another docker context" };
+    let other = if docker::docker_host().is_some() { "unset DOCKER_HOST" } else { "choose another engine" };
     format!("{start}, or {other}. Pierside goes on by itself as soon as the engine answers.")
+}
+
+/// A WSL distro's docker also finds the Windows programs on its PATH (WSL appends Windows' PATH by
+/// default): with Rancher Desktop installed, the CLI picks Rancher's Linux credential helper from
+/// /mnt/c/…, which can't run there, and every pull fails (verified).
+pub fn pull_hint(dk: &Cli, pull: &Output) -> &'static str {
+    let e = pull.stderr.to_lowercase();
+    if dk.wsl_distro().is_some() && e.contains("docker-credential-") {
+        "The distro's docker command found a credential helper of a Windows program (on the PATH WSL takes over from Windows) that can't run there. Add appendWindowsPath=false under [interop] in the distro's /etc/wsl.conf, run wsl --terminate <distro> in Windows, then try again."
+    } else {
+        "Check the internet connection and try again."
+    }
 }
 
 const WAIT_EVERY: Duration = Duration::from_secs(3);
@@ -360,19 +379,24 @@ const WAIT_EVERY: Duration = Duration::from_secs(3);
 /// happens; `cancelled` ends a wait for the engine (the result is then an error nobody shows).
 /// `installed_only`: run the backend container's own image, whatever `image` is (offline after an
 /// update, the start screen's "Continue with the installed version").
-pub fn ensure(dk: &Path, image: &str, installed_only: bool, report: &dyn Fn(Event), cancelled: &dyn Fn() -> bool) -> Result<Backend, Problem> {
+pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event), cancelled: &dyn Fn() -> bool) -> Result<Backend, Problem> {
     let step = |s: Step| report(Event::Step(s));
     let say = |text: &str| step(Step { text: text.into(), detail: None });
 
     // The app's choice as it is (`context show` fails for one that was deleted since), else the CLI's.
-    let context = docker::context().unwrap_or_else(|| {
+    // In a WSL distro: the distro's own CLI and engine, whatever context it calls that.
+    let context = docker::context().filter(|_| dk.wsl_distro().is_none()).unwrap_or_else(|| {
+        if dk.wsl_distro().is_some() {
+            return "default".into();
+        }
         let c = docker::run(dk, &["context", "show"], SHORT);
         if c.ok() { c.stdout.trim().to_string() } else { "default".into() }
     });
     // DOCKER_HOST wins over any context: name what is actually used.
-    let place = match docker::docker_host() {
-        Some(h) => format!("DOCKER_HOST {h}"),
-        None => format!("docker context \"{context}\""),
+    let place = match (dk.wsl_distro(), docker::docker_host()) {
+        (Some(d), _) => format!("WSL distro \"{d}\""),
+        (None, Some(h)) => format!("DOCKER_HOST {h}"),
+        (None, None) => format!("docker context \"{context}\""),
     };
     let connecting = format!("Connecting to the engine ({place})");
     say(&connecting);
@@ -389,13 +413,13 @@ pub fn ensure(dk: &Path, image: &str, installed_only: bool, report: &dyn Fn(Even
     let (mut version, mut image_id, mut inspect) = first_round();
     if !answered(&version) {
         if !docker::engine_down(&version) {
-            return Err(unreachable(&place, &version));
+            return Err(unreachable(dk, &place, &version));
         }
         // Not running yet (started at login before the engine, or the engine was quit): wait.
         let starters = engines::starters(Some(dk), &context);
         report(Event::Waiting(Waiting {
             title: format!("Waiting for the Docker engine ({place})"),
-            hint: waiting_hint(&context, &starters),
+            hint: waiting_hint(dk, &context, &starters),
             detail: version.problem(),
             context: context.clone(),
             starters,
@@ -413,13 +437,13 @@ pub fn ensure(dk: &Path, image: &str, installed_only: bool, report: &dyn Fn(Even
                 break;
             }
             if !docker::engine_down(&version) {
-                return Err(unreachable(&place, &version));
+                return Err(unreachable(dk, &place, &version));
             }
         }
         say(&connecting);
         (version, image_id, inspect) = first_round();
         if !answered(&version) {
-            return Err(unreachable(&place, &version));
+            return Err(unreachable(dk, &place, &version));
         }
     }
 
@@ -447,7 +471,7 @@ pub fn ensure(dk: &Path, image: &str, installed_only: bool, report: &dyn Fn(Even
             }
         });
         if !pull.ok() {
-            let mut p = problem(&format!("Couldn't download {image}"), &pull, Some("Check the internet connection and try again."));
+            let mut p = problem(&format!("Couldn't download {image}"), &pull, Some(pull_hint(dk, &pull)));
             // Offline after an app update: the backend that is there still works with this app.
             if let Some(e) = &existing {
                 p.installed = Some(image_version(dk, &e.image));
@@ -507,7 +531,7 @@ pub fn ensure(dk: &Path, image: &str, installed_only: bool, report: &dyn Fn(Even
             // Updated from Pierside's own image to another of them: the one it ran before may go.
             if let (Action::Recreate, Some(e)) = (&action, &existing) {
                 if run_image.starts_with(&format!("{REPO}:")) && e.image != wanted {
-                    let (dk, old) = (dk.to_path_buf(), e.image.clone());
+                    let (dk, old) = (dk.clone(), e.image.clone());
                     thread::spawn(move || remove_old_image(&dk, &old));
                 }
             }
@@ -531,6 +555,7 @@ pub fn ensure(dk: &Path, image: &str, installed_only: bool, report: &dyn Fn(Even
     say("Waiting for Pierside's backend");
     let deadline = Instant::now() + READY;
     let mut last = Output { code: Some(-1), stdout: String::new(), stderr: "no answer yet".into() };
+    let mut restarted = false;
     while Instant::now() < deadline {
         // The port found above for the first try; asked again if it doesn't answer (a restart may move it).
         match connect(dk, port.take()) {
@@ -540,6 +565,17 @@ pub fn ensure(dk: &Path, image: &str, installed_only: bool, report: &dyn Fn(Even
                 }
                 last = Output { code: Some(-1), stdout: String::new(), stderr: format!("http://127.0.0.1:{port} doesn't answer yet") };
             }
+            Err(o) if !restarted && exec_broken(&o) => {
+                // Seen with Docker Engine in WSL: after the distro booted, dockerd's own start of the
+                // backend (restart policy) can't be exec'd into ("write init-p: broken pipe") until it
+                // is restarted; other containers, and the same image running `sleep`, are fine. Root
+                // cause not found. One restart, also for the AI access bridge (a docker exec too).
+                restarted = true;
+                say("Restarting Pierside's backend (it couldn't be reached after the engine started)");
+                docker::run(dk, &["restart", CONTAINER], Duration::from_secs(60));
+                say("Waiting for Pierside's backend");
+                last = o;
+            }
             Err(o) => last = o,
         }
         thread::sleep(Duration::from_millis(500));
@@ -548,13 +584,21 @@ pub fn ensure(dk: &Path, image: &str, installed_only: bool, report: &dyn Fn(Even
     Err(Problem {
         title: "Pierside's backend doesn't answer".into(),
         detail: format!("{}\n\nLast lines of its log:\n{}{}", last.problem(), logs.stdout, logs.stderr),
-        hint: None,
+        hint: dk.wsl_distro().map(|_| {
+            "Pierside reaches its backend in the WSL distro through Windows' localhost. Check that localhostForwarding isn't switched off in .wslconfig (or use networkingMode=mirrored), then try again.".to_string()
+        }),
         installed: None,
     })
 }
 
+/// `docker exec` into the backend fails in the runtime itself (not a missing token file). The CLI
+/// prints that error on stdout (verified, docker-ce 29.10).
+pub fn exec_broken(out: &Output) -> bool {
+    !out.ok() && (out.stdout.contains("OCI runtime exec failed") || out.stderr.contains("OCI runtime exec failed"))
+}
+
 /// Port and token of the running container (both change when it is recreated or restarted).
-fn connect(dk: &Path, known: Option<u16>) -> Result<(u16, String), Output> {
+fn connect(dk: &Cli, known: Option<u16>) -> Result<(u16, String), Output> {
     let port = match known {
         Some(p) => p,
         None => {
@@ -680,7 +724,7 @@ docker.io/library/redis:7-alpine";
     #[test]
     #[ignore]
     fn live_pull() {
-        let dk = docker::find().expect("docker CLI");
+        let dk = Cli::Native(docker::find().expect("docker CLI"));
         let image = "redis:7-alpine";
         docker::run(&dk, &["image", "rm", image], SHORT);
         let mut p = PullProgress::default();
@@ -747,6 +791,17 @@ docker.io/library/redis:7-alpine";
         assert!(a.ends_with(" img"));
         let fixed = run_args("img", &EngineFacts::default(), Some(40123)).join(" ");
         assert!(fixed.contains("-p 127.0.0.1:40123:8080"), "{fixed}");
+    }
+
+    #[test]
+    fn recognises_a_broken_exec() {
+        let out = |e: &str| Output { code: Some(128), stdout: String::new(), stderr: e.into() };
+        // Recorded: docker-ce 29.10 in a WSL2 distro, after the distro booted; on stdout.
+        let msg = "OCI runtime exec failed: exec failed: unable to start container process: error copying bootstrap data to pipe: write init-p: broken pipe\r\n";
+        assert!(exec_broken(&Output { code: Some(128), stdout: msg.into(), stderr: String::new() }));
+        assert!(exec_broken(&out(msg)));
+        assert!(!exec_broken(&out("cat: can't open '/run/pierside-token': No such file or directory")));
+        assert!(!exec_broken(&out("Error response from daemon: container abc is not running")));
     }
 
     #[test]

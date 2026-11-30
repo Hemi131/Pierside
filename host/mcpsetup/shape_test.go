@@ -9,6 +9,8 @@ func TestPiersideShape(t *testing.T) {
 		{"docker", "exec", "-i", "-e", "PIERSIDE_MCP_TOKEN=pmcp_x", "rd-extension-x", "python", "-m", "app.mcp_stdio"},
 		{"docker", "--context", "desktop-linux", "exec", "-i", "pierside-app", "python", "-m", "app.mcp_stdio", "--profile", "ab12"},
 		{"docker", "--context", "default", "exec", "-i", "-e", "PIERSIDE_MCP_TOKEN=pmcp_x", "pierside-app", "python", "-m", "app.mcp_stdio"},
+		{"wsl.exe", "-d", "Ubuntu-24.04", "--exec", "docker", "exec", "-i", "pierside-app", "python", "-m", "app.mcp_stdio", "--profile", "ab12"},
+		{"wsl.exe", "-d", "Ubuntu", "--exec", "docker", "exec", "-i", "-e", "PIERSIDE_MCP_TOKEN=pmcp_x", "pierside-app", "python", "-m", "app.mcp_stdio"},
 	}
 	bad := [][]string{
 		{"docker", "run", "-i", "alpine"},
@@ -25,6 +27,16 @@ func TestPiersideShape(t *testing.T) {
 		{"docker", "--context", "x", "--context", "y", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
 		{"docker", "exec", "--context", "x", "-i", "c", "python", "-m", "app.mcp_stdio"},
 		{"docker", "--host", "tcp://evil:2375", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		// wsl.exe: only `-d <distro> --exec docker`, then the usual shape.
+		{"wsl.exe", "-d", "Ubuntu", "--exec", "sh", "-c", "x"},
+		{"wsl.exe", "-d", "Ubuntu", "--exec", "docker", "run", "-i", "alpine"},
+		{"wsl.exe", "-d", "-u", "--exec", "docker", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		{"wsl.exe", "-u", "root", "--exec", "docker", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		{"wsl.exe", "-d", "U", "-u", "root", "--exec", "docker", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		{"wsl.exe", "-d", "U", "--exec", "docker", "--context", "x", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		{"wsl.exe", "-d", "U", "--exec", "wsl.exe", "-d", "U", "--exec", "docker", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
+		{"wsl.exe", "-d", "U", "--exec"},
+		{"wsl", "-d", "U", "--exec", "docker", "exec", "-i", "c", "python", "-m", "app.mcp_stdio"},
 	}
 	for _, c := range ok {
 		if !pierside(c) {

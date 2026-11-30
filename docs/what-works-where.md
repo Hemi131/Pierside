@@ -22,6 +22,7 @@ The differences come from one rule: only the desktop app, Rancher Desktop or Doc
 | Alerts in Pierside's window | Yes | Yes | Yes | Yes | |
 | Desktop notifications | Yes | Yes | No | Yes | Docker Desktop doesn't allow them for extensions. In Rancher Desktop the notification is Rancher's own (fixed title, no click action); in the separate window it is the browser's, which asks for permission once. |
 | Updates itself | Yes | No | No | No | The extensions show the commands to run. |
+| Starts when you sign in | Yes | No | No | No | An extension starts with Rancher Desktop or Docker Desktop, which have their own setting for starting at sign-in. |
 
 Other things to know about the separate window:
 
@@ -33,7 +34,7 @@ The desktop app and an extension are separate installations: each has its own ba
 
 ## Local engine or SSH engine
 
-The local engine is the Docker on your computer: Rancher Desktop's, Docker Desktop's, or Docker Engine on Linux. An SSH engine is Docker on another machine, which Pierside reaches through an SSH connection (see [Remote engines over SSH](remote-engines.md)). Lists, logs, shells, stats, files in containers and volumes, images, networks and Swarm work the same on both. These differ:
+The local engine is the Docker on your computer: Rancher Desktop's, Docker Desktop's, or Docker Engine on Linux or in WSL (the desktop app on Windows). An SSH engine is Docker on another machine, which Pierside reaches through an SSH connection (see [Remote engines over SSH](remote-engines.md)). Lists, logs, shells, stats, files in containers and volumes, images, networks and Swarm work the same on both. These differ:
 
 | Feature | Local engine | SSH engine | Why |
 |---|---|---|---|

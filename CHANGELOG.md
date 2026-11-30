@@ -4,6 +4,13 @@ Each release of Pierside, newest first. The desktop app, the Rancher Desktop ext
 
 ## Unreleased
 
+## 2.0.1 - 2026-11-30
+
+- **Desktop app: start at sign-in.** **About → Start Pierside when you sign in** starts the app when you sign in to Windows or your Linux desktop, by default minimized to the taskbar (**Start minimized**). If your engine isn't running yet, the start screen waits for it. See [Desktop app](docs/desktop-app.md#first-start-which-engine-it-uses).
+- **Desktop app: Docker Engine in WSL (Windows).** The app can now use Docker Engine installed directly in a WSL2 distro, without Docker Desktop and without a `docker` command on Windows. Choose the distro under **Docker Engine in WSL** on the start screen (**Choose another context**, or **About → Local engine → Change…**). Compose, the Docker console and the AI access command use the distro's own `docker`; Compose files picked on Windows are handed over as the distro sees them; while the app is open it keeps the distro running; and when the distro's engine isn't running, the start screen offers to start it. See [Docker Engine in WSL](docs/desktop-app.md#docker-engine-in-wsl).
+- **Volumes:** the desktop app's data volume `pierside-app-data` is now hidden with the extension volumes (Filters → Show extension volumes), kept by **Prune** unless they're shown, warned about before deleting, and never shared with AI assistants.
+- **Desktop app:** Rancher Desktop started from Pierside's start screen no longer shows a series of "A JavaScript error occurred in the main process" (EPIPE) dialogs when it is quit or stopped later. It used to log into Pierside's output pipe; it is now started without one.
+
 ## 2.0.0 - 2026-11-28
 
 Pierside is now a desktop app for Windows and Linux, for all your Docker engines, on your machine and on your servers over SSH. The Rancher Desktop extension, where Pierside started, continues, and Pierside now also runs as a Docker Desktop extension. All three share one version and the same features; see [Choose how to run Pierside](docs/install.md).

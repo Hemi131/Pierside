@@ -10,7 +10,7 @@ import { api } from "../api/ddclient";
 export interface HostInfo {
   host: "rancher-extension" | "docker-desktop-extension" | "app";
   hostName: string;
-  engine: "rancher" | "docker-desktop" | "other";
+  engine: "rancher" | "docker-desktop" | "wsl" | "other";
   /** The desktop program behind the local engine; null for a plain dockerd. */
   engineLabel: string | null;
   localEngineName: string;

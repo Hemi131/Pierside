@@ -5,7 +5,7 @@
 // configuration; Pierside never edits those files itself.
 //
 //	pierside-mcp-setup find                                  which assistants are installed
-//	pierside-mcp-setup add <claude|devin> <name> [--dir <folder>] -- docker …
+//	pierside-mcp-setup add <claude|devin> <name> [--dir <folder>] -- docker … | wsl.exe -d <distro> --exec docker …
 //	                                                         register (replacing an entry of that name)
 //	pierside-mcp-setup remove <claude|devin> <name> [--dir <folder>]
 //	                                                         unregister (for the user, or for that folder)
@@ -91,7 +91,7 @@ func run(args []string) result {
 				return result{Message: "the folder doesn't exist: " + dir}
 			}
 		}
-		if len(rest) < 3 || rest[0] != "--" || rest[1] != "docker" {
+		if len(rest) < 3 || rest[0] != "--" || (rest[1] != "docker" && rest[1] != "wsl.exe") {
 			return usage
 		}
 		for _, a := range rest[1:] {
@@ -119,11 +119,21 @@ func run(args []string) result {
 	return result{Message: "unknown command " + args[0]}
 }
 
-// pierside checks the exact shape of the command to register: `docker [--context <name>] exec -i
+// pierside checks the exact shape of the command to register: `[wsl.exe -d <distro> --exec] docker [--context <name>] exec -i
 // [-e PIERSIDE_MCP_TOKEN=…] <container> python -m app.mcp_stdio [--profile <id>]`. Anything else,
 // even made of plain words, could make an assistant start some other docker command on every launch.
 // The context is there when the app uses one other than the CLI's current (its own choice).
 func pierside(cmd []string) bool {
+	// Docker Engine in a WSL distro (Pierside's app on Windows): `wsl.exe -d <distro> --exec docker …`.
+	if len(cmd) >= 5 && cmd[0] == "wsl.exe" && cmd[1] == "-d" && cmd[3] == "--exec" {
+		if !validContext.MatchString(cmd[2]) || cmd[4] != "docker" {
+			return false
+		}
+		cmd = cmd[4:]
+		if len(cmd) >= 2 && cmd[1] == "--context" {
+			return false // the distro's own docker uses its own engine
+		}
+	}
 	if len(cmd) >= 3 && cmd[0] == "docker" && cmd[1] == "--context" {
 		if !validContext.MatchString(cmd[2]) {
 			return false

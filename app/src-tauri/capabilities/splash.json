@@ -3,5 +3,5 @@
   "identifier": "splash",
   "description": "The start screen bundled with the app.",
   "windows": ["main"],
-  "permissions": ["core:default", "allow-start", "allow-status", "allow-start-engine", "allow-start-installed", "allow-contexts", "allow-use-context"]
+  "permissions": ["core:default", "allow-start", "allow-status", "allow-start-engine", "allow-start-installed", "allow-contexts", "allow-use-context", "allow-use-wsl"]
 }

@@ -1,23 +1,24 @@
 //! Starting the engine for the user when it isn't running: Rancher Desktop (`rdctl start`) or Docker
 //! Desktop (`docker desktop start`, else its program), offered only when installed and when the
-//! current context is one that program serves.
+//! current context is one that program serves; and the Docker Engine inside a WSL distro.
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::docker;
+use crate::docker::{self, Cli};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Starter {
-    /// "rancher" | "docker-desktop": what the start screen sends back (never a path).
+    /// "rancher" | "docker-desktop" | "wsl": what the start screen sends back (never a path).
     pub id: &'static str,
-    pub label: &'static str,
+    pub label: String,
 }
 
-const RANCHER: Starter = Starter { id: "rancher", label: "Rancher Desktop" };
-const DOCKER_DESKTOP: Starter = Starter { id: "docker-desktop", label: "Docker Desktop" };
+fn starter(id: &'static str, label: &str) -> Starter {
+    Starter { id, label: label.to_string() }
+}
 
 /// Which programs could be behind this engine: (Rancher Desktop, Docker Desktop). `docker_host` is
 /// DOCKER_HOST when it is set (it wins over the context, so the context's name says nothing then).
@@ -65,7 +66,7 @@ fn rdctl() -> Option<PathBuf> {
 /// `rdctl extension ls`: the images of Rancher Desktop's installed extensions, as it prints them
 /// (None: no rdctl, or Rancher isn't running).
 pub fn rdctl_extensions() -> Option<String> {
-    let out = docker::run(&rdctl()?, &["extension", "ls"], Duration::from_secs(15));
+    let out = docker::run_cli_default(&rdctl()?, &["extension", "ls"], Duration::from_secs(15));
     out.ok().then_some(out.stdout)
 }
 
@@ -80,45 +81,94 @@ fn docker_desktop_program() -> Option<PathBuf> {
 }
 
 fn has_desktop_plugin(dk: &Path) -> bool {
-    docker::run(dk, &["desktop", "version"], Duration::from_secs(10)).ok()
+    docker::run(&Cli::Native(dk.to_path_buf()), &["desktop", "version"], Duration::from_secs(10)).ok()
 }
 
-/// What the start screen may offer for this context.
-pub fn starters(dk: Option<&Path>, context: &str) -> Vec<Starter> {
+/// What the start screen may offer for this context (or WSL distro).
+pub fn starters(dk: Option<&Cli>, context: &str) -> Vec<Starter> {
+    let native = match dk {
+        Some(Cli::Wsl { distro, .. }) => return vec![starter("wsl", &format!("Docker in {distro}"))],
+        Some(Cli::Native(p)) => Some(p.as_path()),
+        None => None,
+    };
     let host = std::env::var("DOCKER_HOST").ok().filter(|h| !h.is_empty());
     let (rancher, desktop) = serves(context, host.as_deref());
     let mut out = Vec::new();
     if rancher && rdctl().is_some() {
-        out.push(RANCHER);
+        out.push(starter("rancher", "Rancher Desktop"));
     }
-    if desktop && (docker_desktop_program().is_some() || dk.is_some_and(has_desktop_plugin)) {
-        out.push(DOCKER_DESKTOP);
+    if desktop && (docker_desktop_program().is_some() || native.is_some_and(has_desktop_plugin)) {
+        out.push(starter("docker-desktop", "Docker Desktop"));
     }
     out
 }
 
 /// Ask the program to start; returns once it has been asked (the engine comes up later, which the
 /// start screen's wait notices).
-pub fn start(dk: Option<&Path>, id: &str) -> Result<(), String> {
-    let ran = match id {
+pub fn start(dk: Option<&Cli>, id: &str) -> Result<(), String> {
+    match id {
+        "wsl" => {
+            let Some(Cli::Wsl { wsl, distro }) = dk else { return Err("no WSL distro is chosen".into()) };
+            // As root (wsl -u root asks for no password); systemd's service, else the init script.
+            let mut cmd = Command::new(wsl);
+            cmd.args(["-d", distro, "-u", "root", "--exec", "sh", "-c", "systemctl start docker 2>/dev/null || service docker start"]);
+            launcher(cmd, "starting Docker in WSL")
+        }
         "rancher" => {
             let rd = rdctl().ok_or("Rancher Desktop's rdctl wasn't found")?;
             // Launches the app and returns; the engine follows a minute or so later.
-            docker::run(&rd, &["start"], Duration::from_secs(60))
+            let mut cmd = Command::new(&rd);
+            cmd.arg("start");
+            launcher(cmd, "rdctl start")
         }
         "docker-desktop" => {
-            if let Some(dk) = dk.filter(|d| has_desktop_plugin(d)) {
-                docker::run(dk, &["desktop", "start", "--detach"], Duration::from_secs(60))
+            if let Some(dk) = dk.filter(|d| matches!(d, Cli::Native(p) if has_desktop_plugin(p))) {
+                launcher(docker::command(dk, &["desktop", "start", "--detach"]), "docker desktop start")
             } else {
-                return launch_docker_desktop();
+                launch_docker_desktop()
             }
         }
-        _ => return Err(format!("unknown engine {id}")),
-    };
-    if ran.ok() {
-        Ok(())
-    } else {
-        Err(ran.problem())
+        _ => Err(format!("unknown engine {id}")),
+    }
+}
+
+/// Run a command that launches the engine's program, without pipes: rdctl hands its own stdout /
+/// stderr on to Rancher Desktop, which would then log into a pipe of ours for as long as it runs
+/// (reading it to the end never finished, and once the reading end was gone every console write
+/// of Rancher's main process failed with EPIPE, one error dialog each). So nothing is captured,
+/// the exit code decides, and a launcher still running after a minute is left alone (never its
+/// process tree: that would be the engine's program).
+fn launcher(mut cmd: Command, what: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("can't run {what}: {e}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(match status.code() {
+                    Some(code) => format!("{what} failed (exit code {code})"),
+                    None => format!("{what} failed"),
+                })
+            }
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            Err(e) => return Err(format!("{what}: {e}")),
+        }
     }
 }
 

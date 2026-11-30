@@ -5,6 +5,7 @@
 //! dialog / notification / opener plugins, as granted by capabilities/remote-ui.json; the
 //! navigation guard keeps every other address out of the window.
 
+mod autostart;
 mod backend;
 mod bridge;
 mod docker;
@@ -12,6 +13,7 @@ mod engines;
 mod hostbin;
 mod settings;
 mod update;
+mod wsl;
 
 use serde::Serialize;
 use std::path::PathBuf;
@@ -35,7 +37,11 @@ enum Status {
 }
 
 struct Shell {
+    /// The docker CLI on this computer (None: not found); the one to run comes from the app's
+    /// choice at each start (`cli`).
     docker: Option<PathBuf>,
+    /// WSL: keeps the chosen distro running while the app runs (`keep_distro`).
+    keepalive: Mutex<Option<(String, std::process::Child)>>,
     image: String,
     /// The backend's host port, for the navigation guard (0 = none yet).
     port: Arc<AtomicU16>,
@@ -50,6 +56,44 @@ struct Shell {
 }
 
 impl Shell {
+    /// The CLI for the app's choice: the docker on this computer, or the one in the chosen WSL distro.
+    fn cli(&self) -> Option<docker::Cli> {
+        docker::cli(self.docker.as_deref())
+    }
+
+    /// A WSL distro stops a few seconds after its last wsl.exe session ends, with dockerd and every
+    /// container in it, systemd or not (verified with WSL 2.6). While the app runs on one, it holds
+    /// one session: a `cat` reading a pipe from the app, which ends when the app does (even when it
+    /// crashes: the pipe closes). Killing wsl.exe instead would leave its process in the distro.
+    fn keep_distro(&self, distro: Option<&str>) {
+        let mut k = self.keepalive.lock().unwrap();
+        if let Some((d, child)) = k.as_mut() {
+            if Some(d.as_str()) == distro && matches!(child.try_wait(), Ok(None)) {
+                return; // still holding it
+            }
+        }
+        if let Some((_, mut old)) = k.take() {
+            drop(old.stdin.take()); // EOF: its cat ends
+            std::thread::spawn(move || {
+                let _ = old.wait();
+            });
+        }
+        let (Some(d), Some(wsl)) = (distro, wsl::exe()) else { return };
+        let mut cmd = std::process::Command::new(wsl);
+        cmd.args(["-d", d, "--exec", "cat"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        if let Ok(child) = cmd.spawn() {
+            *k = Some((d.to_string(), child));
+        }
+    }
+
     fn report(&self, app: &AppHandle, s: Status) {
         {
             let mut h = self.history.lock().unwrap();
@@ -86,14 +130,37 @@ fn launch(app: AppHandle) {
             )
         };
         let cancelled = || shell.cancel.load(Ordering::SeqCst);
-        let result = match &shell.docker {
+        let cli = shell.cli();
+        shell.keep_distro(cli.as_ref().and_then(|c| c.wsl_distro()));
+        let result = match &cli {
+            None if matches!(docker::choice(), docker::Choice::Wsl(_)) => Err(backend::Problem {
+                title: "WSL isn't available".into(),
+                detail: "Pierside was set to use Docker in a WSL distro, but wsl.exe wasn't found.".into(),
+                hint: Some("Choose another engine.".into()),
+                installed: None,
+            }),
             None => Err(backend::Problem {
                 title: "The docker CLI wasn't found".into(),
                 detail: "Pierside looked for docker.exe on the PATH and where Rancher Desktop and Docker Desktop install it.".into(),
-                hint: Some("Install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, then try again.".into()),
+                hint: Some(
+                    if wsl::exe().is_some() {
+                        "Install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, or use Docker Engine in a WSL distro (Choose another context), then try again."
+                    } else {
+                        "Install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, then try again."
+                    }
+                    .into(),
+                ),
                 installed: None,
             }),
-            Some(dk) => backend::ensure(dk, &shell.image, shell.use_installed.swap(false, Ordering::SeqCst), &report, &cancelled),
+            Some(dk) => match wsl::check_docker(dk) {
+                Err(e) => Err(backend::Problem {
+                    title: format!("Docker Engine wasn't found in the WSL distro \"{}\"", dk.wsl_distro().unwrap_or_default()),
+                    detail: e,
+                    hint: Some("Install Docker Engine in the distro (docs.docker.com/engine/install), or choose another engine.".into()),
+                    installed: None,
+                }),
+                Ok(()) => backend::ensure(dk, &shell.image, shell.use_installed.swap(false, Ordering::SeqCst), &report, &cancelled),
+            },
         };
         let opened = result.and_then(|b| {
             shell.port.store(b.port, Ordering::SeqCst);
@@ -132,8 +199,8 @@ fn status(shell: State<'_, Shell>) -> Vec<Status> {
 /// engines::starters offers, never a path from the page. The wait goes on and notices the engine.
 #[tauri::command]
 async fn start_engine(app: AppHandle, id: String) -> Result<(), String> {
-    let docker = app.state::<Shell>().docker.clone();
-    tauri::async_runtime::spawn_blocking(move || engines::start(docker.as_deref(), &id)).await.map_err(|e| e.to_string())?
+    let docker = app.state::<Shell>().cli();
+    tauri::async_runtime::spawn_blocking(move || engines::start(docker.as_ref(), &id)).await.map_err(|e| e.to_string())?
 }
 
 /// "Continue with the installed version": the new backend image couldn't be downloaded, so start
@@ -144,11 +211,11 @@ fn start_installed(app: AppHandle, shell: State<'_, Shell>) {
     launch(app);
 }
 
-/// The docker contexts to choose from (the start screen's list).
+/// The docker contexts and WSL distros to choose from (the start screen's list).
 #[tauri::command]
 async fn contexts(app: AppHandle) -> Result<settings::Contexts, String> {
-    let docker = app.state::<Shell>().docker.clone().ok_or("The docker CLI wasn't found")?;
-    tauri::async_runtime::spawn_blocking(move || settings::contexts(&docker)).await.map_err(|e| e.to_string())
+    let docker = app.state::<Shell>().docker.clone();
+    tauri::async_runtime::spawn_blocking(move || settings::contexts(docker.as_deref())).await.map_err(|e| e.to_string())
 }
 
 /// Use this context from now on (None: the CLI's own), and start again on it. Only the app's
@@ -160,11 +227,29 @@ fn use_context(app: AppHandle, name: Option<String>) -> Result<(), String> {
             return Err(format!("\"{n}\" isn't a docker context name"));
         }
     }
+    choose(app, docker::Choice::Context(name))
+}
+
+/// Use the docker inside this WSL distro from now on (only a WSL2 distro that is there).
+#[tauri::command]
+async fn use_wsl(app: AppHandle, distro: String) -> Result<(), String> {
+    if !wsl::valid_distro(&distro) {
+        return Err(format!("\"{distro}\" isn't a WSL distro name"));
+    }
+    let list = tauri::async_runtime::spawn_blocking(wsl::distros).await.map_err(|e| e.to_string())??;
+    let found = list
+        .into_iter()
+        .find(|d| d.name.eq_ignore_ascii_case(&distro))
+        .ok_or(format!("There is no WSL2 distro \"{distro}\""))?;
+    choose(app, docker::Choice::Wsl(found.name))
+}
+
+fn choose(app: AppHandle, c: docker::Choice) -> Result<(), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let mut s = settings::load(&dir);
-    s.context = name.clone();
+    s.set(&c);
     settings::save(&dir, &s)?;
-    docker::set_context(name);
+    docker::set_choice(c);
     restart(app);
     Ok(())
 }
@@ -196,11 +281,21 @@ fn choose_context(app: AppHandle, shell: State<'_, Shell>) {
     }
 }
 
-/// The context the app chose, when it is the one in use (DOCKER_HOST wins over it). The AI access
-/// setup names it in the bridge command, so the assistant reaches the same engine.
+/// How a command meant for the app's engine starts (the AI access bridge, so the assistant reaches
+/// the same engine): `docker`, `docker --context <chosen>` (unless DOCKER_HOST wins over it), or
+/// `wsl.exe -d <distro> --exec docker`.
 #[tauri::command]
-fn app_context() -> Option<String> {
-    docker::context().filter(|_| docker::docker_host().is_none())
+fn app_engine() -> Vec<String> {
+    engine_prefix(&docker::choice(), docker::docker_host().is_some())
+}
+
+fn engine_prefix(choice: &docker::Choice, docker_host: bool) -> Vec<String> {
+    let v: Vec<&str> = match choice {
+        docker::Choice::Wsl(d) => vec!["wsl.exe", "-d", d, "--exec", "docker"],
+        docker::Choice::Context(Some(c)) if !docker_host => vec!["docker", "--context", c],
+        docker::Choice::Context(_) => vec!["docker"],
+    };
+    v.into_iter().map(String::from).collect()
 }
 
 /// The session ended (the backend restarted, so its token changed): back to the start screen,
@@ -215,7 +310,7 @@ fn reconnect(app: AppHandle, shell: State<'_, Shell>) {
 
 #[tauri::command]
 fn docker_cli(shell: State<'_, Shell>, args: Vec<String>, cwd: Option<String>, on_event: Channel<bridge::CliEvent>) -> u32 {
-    bridge::start(shell.runs.clone(), shell.docker.clone(), args, cwd, on_event)
+    bridge::start(shell.runs.clone(), shell.cli(), args, cwd, on_event)
 }
 
 #[tauri::command]
@@ -280,6 +375,17 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
     update::install(app).await
 }
 
+/// About → "Start Pierside when you sign in" and "Start minimized".
+#[tauri::command]
+async fn autostart_get(app: AppHandle) -> Result<autostart::State, String> {
+    tauri::async_runtime::spawn_blocking(move || autostart::get(&app)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn autostart_set(app: AppHandle, enabled: bool, minimized: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || autostart::set(&app, &autostart::State { enabled, minimized })).await.map_err(|e| e.to_string())?
+}
+
 /// PIERSIDE_PROBE=1 (development): once the UI has loaded, call what the page is granted and post the
 /// answers to the backend's /diag (read it with the token, dev/README.md). Checks the IPC on a new
 /// platform or webview without clicking through the UI.
@@ -329,6 +435,7 @@ pub fn run() {
     let version = context.package_info().version.to_string();
     let shell = Shell {
         docker: docker::find(),
+        keepalive: Mutex::new(None),
         image: backend::image(&version),
         port: Arc::new(AtomicU16::new(0)),
         starting: AtomicBool::new(false),
@@ -360,8 +467,9 @@ pub fn run() {
             start_installed,
             contexts,
             use_context,
+            use_wsl,
             choose_context,
-            app_context,
+            app_engine,
             reconnect,
             docker_cli,
             docker_cli_kill,
@@ -369,7 +477,9 @@ pub fn run() {
             notifications_available,
             app_licenses,
             update_check,
-            update_install
+            update_install,
+            autostart_get,
+            autostart_set
         ])
         .setup(|app| {
             let port = app.state::<Shell>().port.clone();
@@ -409,12 +519,17 @@ pub fn run() {
                 })
                 .visible(false)
                 .build()?;
+            let stored = app.path().app_config_dir().map(|dir| settings::load(&dir)).unwrap_or_default();
             // Hidden until the saved size and place are applied, so it doesn't open at the default and jump.
             let _ = w.restore_state(window_flags());
-            let _ = w.show();
-            if let Ok(dir) = app.path().app_config_dir() {
-                docker::set_context(settings::load(&dir).context);
+            // A start at sign-in stays in the taskbar (About → Start minimized).
+            if autostart::at_sign_in() && stored.start_minimized {
+                let _ = w.minimize();
             }
+            let _ = w.show();
+            docker::set_choice(stored.choice());
+            let version = app.package_info().version.to_string();
+            std::thread::spawn(move || autostart::refresh(&version));
             launch(app.handle().clone());
             Ok(())
         })
@@ -424,6 +539,7 @@ pub fn run() {
         if let RunEvent::Exit = event {
             // The backend container keeps running; docker commands started from the UI don't.
             app.state::<Shell>().runs.kill_all();
+            app.state::<Shell>().keep_distro(None);
         }
     });
 }
@@ -431,6 +547,15 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_command_reaches_the_apps_engine() {
+        use docker::Choice;
+        assert_eq!(engine_prefix(&Choice::Context(None), false), ["docker"]);
+        assert_eq!(engine_prefix(&Choice::Context(Some("x".into())), false), ["docker", "--context", "x"]);
+        assert_eq!(engine_prefix(&Choice::Context(Some("x".into())), true), ["docker"], "DOCKER_HOST wins");
+        assert_eq!(engine_prefix(&Choice::Wsl("Ubuntu".into()), false), ["wsl.exe", "-d", "Ubuntu", "--exec", "docker"]);
+    }
 
     #[test]
     fn navigation_guard() {
