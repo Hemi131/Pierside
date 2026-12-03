@@ -26,6 +26,8 @@ import type { ComposeProject } from "../../api/compose";
 import { composeMenu, EngineType } from "./ComposeRows";
 import { openForward } from "../../components/ForwardDialog";
 import CallMadeIcon from "@mui/icons-material/CallMade";
+import { SeverityCounts } from "../../components/SeverityCounts";
+import { useScanSummaryMap } from "../../api/scans";
 
 export const COLS = 9;
 
@@ -139,15 +141,18 @@ function ActionCell({ busy, active, paused, onToggle, toggleLabel, menu, onDelet
  *  48 px, too little for the indent plus the icon. They spill into the empty padding of the next cell. */
 const ICON_CELL = { "&&": { overflow: "visible" } };
 
-export function ContainerRow({ c, stats, nested, selected, onSelect, pending }: {
+export function ContainerRow({ c, stats, nested, selected, onSelect, pending, showVulns = true }: {
   c: Container;
   stats?: ContainerStats;
   nested?: boolean;
   selected: boolean;
   onSelect: (checked: boolean) => void;
   pending?: string;
+  /** The image's vulnerability counts next to its name (Filters → Show vulnerability counts of images). */
+  showVulns?: boolean;
 }) {
   const { containerAction, deleteContainers, copyRunCommand } = useActions();
+  const scans = useScanSummaryMap();
   const active = isActive(c.state);
   const paused = c.state === "paused";
   const open = (tab?: string) => navigate("containers", c.id, ...(tab ? [tab] : []));
@@ -191,9 +196,12 @@ export function ContainerRow({ c, stats, nested, selected, onSelect, pending }: 
         </Stack>
       </TableCell>
       <TableCell sx={{ maxWidth: 260 }}>
-        <Link href={href("images", c.image)} underline="hover" color="inherit" onClick={(e) => e.stopPropagation()} noWrap sx={{ display: "block", maxWidth: 240 }} title={c.image}>
-          {displayImage(c.image)}
-        </Link>
+        <Stack direction="row" spacing={0.75} alignItems="center" sx={{ minWidth: 0 }}>
+          <Link href={href("images", c.image)} underline="hover" color="inherit" onClick={(e) => e.stopPropagation()} noWrap sx={{ display: "block", maxWidth: 240, minWidth: 0 }} title={c.image}>
+            {displayImage(c.image)}
+          </Link>
+          {showVulns && c.imageId && <SeverityCounts compact summary={scans?.[c.imageId]} />}
+        </Stack>
       </TableCell>
       <TableCell>
         <Tooltip title={c.status}>

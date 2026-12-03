@@ -1,0 +1,11 @@
+{
+  "name": "pierside",
+  "owner": { "name": "Hemi131" },
+  "plugins": [
+    {
+      "name": "pierside",
+      "source": "./claude-mod",
+      "description": "Experimental: answer Pierside's AI access questions (allow this session, allow or deny an action) in Claude Code"
+    }
+  ]
+}

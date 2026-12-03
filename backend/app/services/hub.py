@@ -1,7 +1,7 @@
 """EngineHub: one Docker events subscription + per-container stats, fanned out to WS clients.
 
 Messages (JSON, `type` field):
-  {"type": "engine", "ok": bool, "error"?: str, "info"?: {...}}
+  {"type": "engine", "ok": bool, "error"?: str, "info"?: {...}, "unsupported"?: "podman"}
   {"type": "containers", "containers": [...]}        full snapshot, after changes (debounced)
   {"type": "stats", "stats": {id: {...}}, "totals": {...}}   every ~2 s while clients connected
   {"type": "event", "event": {"type", "action", "id", "name", "detail"?, "exitCode"?}}  engine events
@@ -19,12 +19,14 @@ from app.services.alerts import _timestamp, alerts, confirm
 from app.services.composereg import registry as composereg
 from app.services.docker_client import get_docker, query_json, stream_json_lines
 from app.services.engines import engines
+from app.services.hostenv import is_podman
 
 log = logging.getLogger("pierside.hub")
 
 DEBOUNCE_S = 0.15
 STATS_INTERVAL_S = 2.0
 IDLE_SHUTDOWN_S = 10.0
+PODMAN_RECHECK_S = 60.0  # an unsupported Podman engine is asked again this rarely
 SWARM_WATCH_S = 30.0  # how often the Swarm tasks are looked at for ones that keep failing
 _IGNORED_ACTIONS = ("exec_create", "exec_start", "exec_die", "top", "attach", "resize", "commit", "archive-path", "extract-to-dir")
 
@@ -147,6 +149,12 @@ class EngineHub:
         while True:
             try:
                 ver = await get_docker().version()
+                if is_podman(ver):
+                    # Not supported: no container list (the UI's EngineGate explains), checked again rarely.
+                    self.engine = {"type": "engine", "ok": False, "unsupported": "podman", "version": ver.get("Version"), "error": "Podman isn't supported","engine": engines.active_meta()}
+                    self.broadcast(self.engine)
+                    await asyncio.sleep(PODMAN_RECHECK_S)
+                    continue
                 info = await query_json("info")
                 self.info = {"ncpu": info.get("NCPU"), "memTotal": info.get("MemTotal"), "name": info.get("Name"), "os": info.get("OperatingSystem")}
                 self.engine = {"type": "engine", "ok": True, "version": ver.get("Version"), "info": self.info, "engine": engines.active_meta()}

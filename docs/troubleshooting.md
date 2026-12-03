@@ -20,6 +20,10 @@ On the local engine, Compose commands run on your computer, so they work in the 
 
 The server has no `docker compose` plugin. Install it on the server.
 
+### "Podman isn't supported"
+
+The engine Pierside reached is Podman, through its Docker-compatible socket. Pierside works with Docker Engine (moby) only: Rancher Desktop with dockerd (moby), Docker Desktop, or Docker Engine on Linux or in WSL. In the desktop app, choose another engine on the start screen (**Choose another context**) or unset `DOCKER_HOST`. For a server over SSH, switch to another engine in the engine switcher.
+
 ### Backend logs
 
 ```sh

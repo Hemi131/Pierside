@@ -27,6 +27,17 @@ def write_json(path: str, data, mode: int | None = None, indent: int | None = 2)
     os.replace(tmp, path)
 
 
+def write_bytes(path: str, data: bytes) -> None:
+    """write_json for bytes (e.g. a gzip file): temporary file, flushed, renamed over the old one."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 def keep_unreadable(path: str, error: Exception) -> None:
     """A file that can't be read would be overwritten by the next save (with what's in memory: nothing).
     Keep a copy next to it first, so its contents can still be recovered."""

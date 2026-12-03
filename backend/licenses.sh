@@ -4,7 +4,8 @@
 # licence isn't in licenses-allowed.txt: a new GPL or unknown licence must be looked at first.
 set -eu
 here=$(dirname "$0")
-pip install -q pip-licenses
+# Pinned: 6.0.0 no longer finds licence files in dist-info/licenses/ (PEP 639) and writes UNKNOWN.
+pip install -q pip-licenses==5.5.5
 skip="pip-licenses prettytable wcwidth pierside-backend"
 allowed=$(grep -v '^#' "$here/licenses-allowed.txt" | paste -sd ';')
 # shellcheck disable=SC2086

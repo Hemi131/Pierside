@@ -14,7 +14,7 @@ Switch engines from the same menu. Everything in Pierside (containers, images, v
 ## What the server needs
 
 - An SSH server you can log in to.
-- Docker, and a user that may use the Docker socket: a member of the `docker` group, or rootless Docker.
+- Docker, and a user that may use the Docker socket: a member of the `docker` group, or rootless Docker. Podman isn't supported, even through its Docker-compatible socket; Pierside shows a message instead of the server's containers.
 - For Compose actions: the `docker compose` plugin on the server.
 
 Pierside reaches the Docker socket by SSH socket forwarding. If the server disallows forwarding, it falls back to `docker system dial-stdio` automatically.

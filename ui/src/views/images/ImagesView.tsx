@@ -54,9 +54,13 @@ import { CopyToEngineDialog } from "./CopyToEngineDialog";
 import MoveUpOutlinedIcon from "@mui/icons-material/MoveUpOutlined";
 import type { ImageRow } from "./types";
 import { hostInfo } from "../../hooks/useHostInfo";
+import GppMaybeOutlinedIcon from "@mui/icons-material/GppMaybeOutlined";
+import { activeJobFor, cancelScans, isActive, severityRank, useScanFailureToasts, useScanJobs, useScanSummaries, useStartScan } from "../../api/scans";
+import { SeverityCounts } from "../../components/SeverityCounts";
+import { UpdateDatabaseButton } from "./UpdateDatabaseButton";
 
 type Filter = "all" | "used" | "unused";
-type SortKey = "name" | "created" | "size";
+type SortKey = "name" | "created" | "size" | "vulns";
 
 function systemImageWarning(): string {
   const { engineLabel } = hostInfo();
@@ -142,7 +146,7 @@ function PruneDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
   );
 }
 
-function RowMenu({ r, onDelete, onPull, onCopy }: { r: ImageRow; onDelete: () => void; onPull: () => void; onCopy: () => void }) {
+function RowMenu({ r, onDelete, onPull, onCopy, onScan }: { r: ImageRow; onDelete: () => void; onPull: () => void; onCopy: () => void; onScan: () => void }) {
   const { toast } = useFeedback();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const item = (label: string, icon: JSX.Element, fn: () => void, opts: { disabled?: boolean; danger?: boolean } = {}) => (
@@ -169,6 +173,7 @@ function RowMenu({ r, onDelete, onPull, onCopy }: { r: ImageRow; onDelete: () =>
         {item("Copy name", <ContentCopyIcon fontSize="small" />, () => void copyText(r.ref).then(() => toast("success", "Copied")), { disabled: r.dangling })}
         {item("Copy image ID", <ContentCopyIcon fontSize="small" />, () => void copyText(r.id).then(() => toast("success", "Copied")))}
         {item("Copy to another engine…", <MoveUpOutlinedIcon fontSize="small" />, onCopy)}
+        {item("Scan for vulnerabilities", <GppMaybeOutlinedIcon fontSize="small" />, onScan)}
         {item("Delete", <DeleteOutlineIcon fontSize="small" />, onDelete, { danger: true })}
       </Menu>
     </>
@@ -176,6 +181,7 @@ function RowMenu({ r, onDelete, onPull, onCopy }: { r: ImageRow; onDelete: () =>
 }
 
 export function ImagesView() {
+  const { toast } = useFeedback();
   const { data, error, reload } = useResource<ImageRow[]>("/images", ["image", "container"]);
   const { remove } = useImageActions(() => void reload());
   const [search, setSearch] = useState("");
@@ -188,14 +194,20 @@ export function ImagesView() {
   const [copyImage, setCopyImage] = useState<string | null>(null);
   const [pruneOpen, setPruneOpen] = useState(false);
   const [filterAnchor, setFilterAnchor] = useState<HTMLElement | null>(null);
+  const scans = useScanSummaries();
+  const scanJobs = useScanJobs();
+  const startScan = useStartScan();
+  useScanFailureToasts();
+  const scanning = scanJobs.filter(isActive);
   const layout = useColumnLayout("images", [
     { pos: 2, label: "Name" },
     { pos: 3, label: "Tag", autoHide: 5 },
     { pos: 4, label: "Image ID", autoHide: 2 },
     { pos: 5, label: "Created", autoHide: 1 },
     { pos: 6, label: "Size", autoHide: 3 },
-    { pos: 7, label: "Status", autoHide: 4 },
-    { pos: 8, label: "Actions", resizable: false },
+    { pos: 7, label: "Vulnerabilities", autoHide: 6 },
+    { pos: 8, label: "Status", autoHide: 4 },
+    { pos: 9, label: "Actions", resizable: false },
   ]);
 
 
@@ -206,9 +218,14 @@ export function ImagesView() {
       (r) => (filter === "all" || (filter === "used") === r.inUse) && (!q || r.ref.toLowerCase().includes(q) || r.id.slice(7).startsWith(q)),
     );
     const sign = sort.dir === "asc" ? 1 : -1;
-    out.sort((a, b) => sign * (sort.key === "name" ? a.ref.localeCompare(b.ref) : sort.key === "created" ? a.created - b.created : a.size - b.size));
+    const vulns = (r: ImageRow) => severityRank(scans.data?.[r.id]);
+    out.sort(
+      (a, b) =>
+        sign *
+        (sort.key === "name" ? a.ref.localeCompare(b.ref) : sort.key === "created" ? a.created - b.created : sort.key === "vulns" ? vulns(a) - vulns(b) : a.size - b.size),
+    );
     return out;
-  }, [visibleAll, search, filter, sort]);
+  }, [visibleAll, search, filter, sort, scans.data]);
 
   useEffect(() => {
     const refs = new Set(list.map((r) => r.ref));
@@ -225,6 +242,16 @@ export function ImagesView() {
   const totalSize = [...unique.values()].reduce((s, r) => s + r.size, 0);
   const usedSize = [...unique.values()].filter((r) => r.inUse).reduce((s, r) => s + r.size, 0);
   const hiddenSystem = (data ?? []).filter((r) => r.isSystem).length;
+  // One ref per image (a multi-tagged image is scanned once): the first row's.
+  const scanRefs = (rows: ImageRow[]) => [...new Map(rows.map((r) => [r.id, r.dangling ? r.id : r.ref])).values()];
+  const scanAll = () => {
+    const todo = [...unique.values()].filter((r) => !activeJobFor(scanJobs, r.id) && (!scans.data?.[r.id] || scans.data[r.id].outdated));
+    if (!todo.length) {
+      toast("info", "Every image has an up-to-date scan. Use an image's menu to scan it again.");
+      return;
+    }
+    void startScan(scanRefs(todo));
+  };
 
   return (
     <>
@@ -237,6 +264,20 @@ export function ImagesView() {
         }
         actions={
           <Stack direction="row" spacing={1}>
+            {scanning.length > 0 ? (
+              <Tooltip title={`${scanning.length} scan${scanning.length === 1 ? "" : "s"} running or waiting`}>
+                <Button variant="outlined" startIcon={<CircularProgress size={14} />} onClick={() => void cancelScans()}>
+                  Cancel scans
+                </Button>
+              </Tooltip>
+            ) : (
+              <Tooltip title="Scan the images that have no scan yet, or an outdated one">
+                <Button variant="outlined" startIcon={<GppMaybeOutlinedIcon />} onClick={scanAll} disabled={!data?.length}>
+                  Scan all
+                </Button>
+              </Tooltip>
+            )}
+            <UpdateDatabaseButton />
             <Button variant="outlined" startIcon={<DeleteSweepOutlinedIcon />} onClick={() => setPruneOpen(true)}>
               Clean up
             </Button>
@@ -269,6 +310,9 @@ export function ImagesView() {
         {selected.size > 0 && (
           <Stack direction="row" spacing={1} alignItems="center">
             <Typography color="text.secondary">{selected.size} selected</Typography>
+            <Button variant="outlined" startIcon={<GppMaybeOutlinedIcon />} onClick={() => void startScan(scanRefs(list.filter((r) => selected.has(r.ref))))}>
+              Scan
+            </Button>
             <Button
               variant="contained"
               color="error"
@@ -333,9 +377,15 @@ export function ImagesView() {
                   </TableSortLabel>
                   {layout.resizeHandle(6)}
                 </TableCell>
+                <TableCell sx={{ width: 170 }}>
+                  <TableSortLabel active={sort.key === "vulns"} direction={sort.dir} onClick={() => toggleSort("vulns")}>
+                    Vulnerabilities
+                  </TableSortLabel>
+                  {layout.resizeHandle(7)}
+                </TableCell>
                 <TableCell sx={{ width: 110 }}>
                   Status
-                  {layout.resizeHandle(7)}
+                  {layout.resizeHandle(8)}
                 </TableCell>
                 <TableCell align="right" sx={{ width: 130 }}>
                   Actions
@@ -345,7 +395,7 @@ export function ImagesView() {
             <TableBody>
               {list.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={8} sx={{ py: 6, textAlign: "center", color: "text.secondary" }}>
+                  <TableCell colSpan={9} sx={{ py: 6, textAlign: "center", color: "text.secondary" }}>
                     No images match the current filters.
                   </TableCell>
                 </TableRow>
@@ -387,6 +437,9 @@ export function ImagesView() {
                   </TableCell>
                   <TableCell align="right">{formatBytes(r.size)}</TableCell>
                   <TableCell>
+                    <SeverityCounts summary={scans.data?.[r.id]} job={activeJobFor(scanJobs, r.id)} />
+                  </TableCell>
+                  <TableCell>
                     {r.inUse ? (
                       <Tooltip title={`Used by ${r.containers} container${r.containers === 1 ? "" : "s"}`}>
                         <Stack direction="row" spacing={0.75} alignItems="center">
@@ -404,7 +457,9 @@ export function ImagesView() {
                         <PlayArrowIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>
-                    <RowMenu r={r} onDelete={() => void remove([r])} onPull={() => setPull({ open: true, ref: r.ref })} onCopy={() => setCopyImage(r.dangling ? r.id : r.ref)} />
+                    <RowMenu r={r} onDelete={() => void remove([r])} onPull={() => setPull({ open: true, ref: r.ref })} onCopy={() => setCopyImage(r.dangling ? r.id : r.ref)}
+                      onScan={() => void startScan([r.dangling ? r.id : r.ref])}
+                    />
                     <Tooltip title="Delete">
                       <IconButton onClick={() => void remove([r])} aria-label={`Delete ${r.ref}`}>
                         <DeleteOutlineIcon fontSize="small" />

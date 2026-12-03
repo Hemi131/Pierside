@@ -4,6 +4,12 @@ Each release of Pierside, newest first. The desktop app, the Rancher Desktop ext
 
 ## Unreleased
 
+## 2.0.2 - 2026-12-03
+
+- **Vulnerability scanning.** Scan images for known vulnerabilities with Trivy, on the engine they're on, without an account and without the image leaving the engine: from an image's ⋮ menu, the selection, or **Scan all**. The Images list gets a **Vulnerabilities** column, the image details a **Vulnerabilities** tab (filters, links to each CVE, SBOM download as CycloneDX or SPDX), and containers whose image has critical or high findings show them next to the image (Filters → **Show vulnerability counts of images** hides them). **Update database**, above the Images list and in the tab, downloads the newest database now, and says when a newer one is out. Java archives (JAR, WAR, …) are skipped. AI assistants can read the results with **See images** and start scans with the new **Scan images** permission. See [Vulnerability scanning](docs/image-scanning.md).
+- **Podman is recognised.** An engine that turns out to be Podman (through its Docker-compatible socket, locally or on a server over SSH) now gets a clear "Podman isn't supported" message instead of lists that half work. The desktop app says so on its start screen.
+- Experimental: an add-on for Claude Code that shows Pierside's AI access questions in Claude Code, for those who want to try it. See [AI access](docs/ai-access.md#experimental-answering-in-claude-code).
+
 ## 2.0.1 - 2026-11-30
 
 - **Desktop app: start at sign-in.** **About → Start Pierside when you sign in** starts the app when you sign in to Windows or your Linux desktop, by default minimized to the taskbar (**Start minimized**). If your engine isn't running yet, the start screen waits for it. See [Desktop app](docs/desktop-app.md#first-start-which-engine-it-uses).

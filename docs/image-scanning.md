@@ -1,0 +1,52 @@
+# Vulnerability scanning
+
+Pierside can check images for known vulnerabilities (CVEs) in their OS packages (Alpine, Debian, Ubuntu, Red Hat and others) and in language libraries (Go binaries, Python, Node.js, Ruby, Rust, PHP and .NET packages). It uses [Trivy](https://trivy.dev), an open-source scanner, on the engine the image is on. No account is needed, and the image never leaves the engine.
+
+## Scan an image
+
+- **One image:** the image's ⋮ menu → **Scan for vulnerabilities**, or the **Vulnerabilities** tab in the image's details.
+- **Several:** select them in the Images list and click **Scan**.
+- **Everything:** **Scan all** above the Images list scans every image that has no scan yet, or only an outdated one.
+
+Scans run one at a time per engine, in the background; you can keep working or switch engines meanwhile. **Cancel scans** stops them.
+
+## Reading the results
+
+- The **Vulnerabilities** column in the Images list shows the counts of the last scan: critical, high, medium and low. Hover over them for the details. Greyed-out counts are outdated (see below).
+- In the Containers list, a container whose image has critical or high findings shows their counts next to the image name. To hide these counts, untick **Show vulnerability counts of images** under Filters (the funnel button); scans and the Images list stay as they are.
+- The **Vulnerabilities** tab lists every finding, most severe first: the CVE (click it for its description), the package and where it was found, the installed version and the version that fixes it. You can filter by severity, show only findings with a fix, and search.
+
+Results belong to the image's content (its ID), so a scan on one engine also counts for the same image on another engine. Pierside keeps the results of the last 30 days.
+
+## Downloads and disk space
+
+The first scan on an engine downloads two things there. Pierside asks before it does:
+
+- the scanner image `ghcr.io/aquasecurity/trivy` (about 70 MB), pinned to a version Pierside was tested with;
+- Trivy's vulnerability database, into a volume named `pierside-scan-cache` (about 2 GB on disk). It is refreshed by itself before a scan once it is a day old.
+
+**Update database**, above the Images list and in an image's Vulnerabilities tab, downloads the newest published database to the engine you're on now, whatever the age of the one there. Hover over it to see when that one was built and whether a newer one is out; when one is, the button says **New database out**. To know that, Pierside reads the database's description from ghcr.io (about 1 KB, nothing is downloaded), at most every 30 minutes and only while the Images list or a Vulnerabilities tab is open. On an engine with no database yet, the button asks before the first download, as a first scan does. Until the new one is complete, the old one stays. Then use **Scan again** (or **Scan all**, which rescans outdated results) for results that use it. Trivy publishes a new database every few hours, so an update right after the last one may bring nothing new.
+
+The volume is hidden with the extension volumes, kept by **Prune**, and never shared with AI assistants. To free the space, show the extension volumes (Volumes → Filters) and delete it; the next scan downloads the database again.
+
+## How the scan works
+
+Each scan runs in a short-lived container that has no network access and sees the image read-only: nothing from the image can be sent anywhere. Only the database update has network access, and it never sees an image. The Docker socket is never given to the scanner.
+
+- **Docker Engine 28 or newer** (current Rancher Desktop and Docker Desktop): the image is mounted into the scanner directly.
+- **Older engines:** the image is first copied into the scanner (like `docker save`). This is slower, especially on an SSH engine.
+
+## Limits
+
+- **Offline engines:** the first scan on an engine needs it to reach ghcr.io (and Google's mirror of Trivy's database). Later, if the engine can't download a newer database, the scan uses the one it has and says so.
+- **Outdated results:** new vulnerabilities are published every day. Counts grey out once the database a scan used is more than a week old (counted from when that database was built, not from the scan); scan again to see what's known now.
+- **Java:** Java archives (`.jar`, `.war`, `.ear`, `.par`, and Jenkins' `.jpi` / `.hpi`) are skipped, so libraries inside them aren't checked; the rest of the image is scanned as usual. A JAR often doesn't say which library and version it holds (shaded or renamed JARs lack Maven's metadata). Trivy recognises those through a second database, an index of Maven Central, which would be another large download on every engine you scan on. Without it, Trivy can't scan an image that has a JAR in it at all, so Pierside leaves them out. To check a Java application's libraries, scan its build (`pom.xml`, Gradle lock files) with your usual tools.
+- **What is found:** packages installed by a package manager (the OS's, pip, npm, gem, Composer, NuGet), and Go and Rust binaries that record their libraries. Software copied into an image by hand isn't recognised.
+
+## SBOM
+
+The **SBOM** button in the Vulnerabilities tab downloads a list of every package found in the image (a software bill of materials), as CycloneDX or SPDX JSON. It is made from the last scan, without network access.
+
+## AI access
+
+With **See images**, an AI assistant can read the results of earlier scans (`image_vulnerabilities`). With **Scan images** it can also start a scan (`scan_image`). See [AI access](ai-access.md#the-whole-engine).

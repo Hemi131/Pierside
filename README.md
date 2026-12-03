@@ -49,6 +49,7 @@ Also on [pierside.dev](https://pierside.dev), with search.
 - [Compose projects](docs/compose.md)
 - [Ports and forwarding](docs/ports.md)
 - [Files, volumes and the editor](docs/files-and-volumes.md)
+- [Vulnerability scanning](docs/image-scanning.md)
 - [AI access (MCP server)](docs/ai-access.md)
 - [Alerts and notifications](docs/alerts.md)
 - [Troubleshooting](docs/troubleshooting.md)
@@ -60,7 +61,8 @@ Also on [pierside.dev](https://pierside.dev), with search.
 Pierside runs entirely on your machine and has no telemetry. An AI assistant only sees what you share with it under [AI access](docs/ai-access.md), which is off until you create a connection. The requests Pierside makes on its own:
 
 - a once-a-day check of this repository's newest release number on GitHub, which sends nothing about your installation and can be switched off (click the version in the footer);
-- in the desktop app: pulling its backend image from ghcr.io when it starts a new version, and, after that check found a newer release, downloading the update's description (`latest.json`) and package from GitHub.
+- in the desktop app: pulling its backend image from ghcr.io when it starts a new version, and, after that check found a newer release, downloading the update's description (`latest.json`) and package from GitHub;
+- when you scan an image for vulnerabilities: the engine downloads the scanner from ghcr.io and its vulnerability database (at most once a day); and while the Images list or an image's Vulnerabilities tab is open, Pierside asks ghcr.io (at most every 30 minutes) when the newest database was published. See [Vulnerability scanning](docs/image-scanning.md).
 
 ## About this repository
 

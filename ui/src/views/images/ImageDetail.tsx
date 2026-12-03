@@ -18,6 +18,7 @@ import { CopyToEngineDialog } from "./CopyToEngineDialog";
 import MoveUpOutlinedIcon from "@mui/icons-material/MoveUpOutlined";
 import { useImageActions } from "./ImagesView";
 import type { ImageRow } from "./types";
+import { VulnerabilitiesTab } from "./VulnerabilitiesTab";
 
 interface Details {
   inspect: {
@@ -38,6 +39,7 @@ const TABS = [
   { key: "layers", label: "Layers" },
   { key: "tags", label: "Tags" },
   { key: "containers", label: "Containers" },
+  { key: "vulnerabilities", label: "Vulnerabilities" },
   { key: "inspect", label: "Inspect" },
 ];
 
@@ -266,6 +268,7 @@ export function ImageDetail({ imageRef, tab }: { imageRef: string; tab?: string 
                 </Table>
               </Paper>
             ),
+          vulnerabilities: () => <VulnerabilitiesTab imageId={img.Id} imageRef={tags.includes(imageRef) ? imageRef : (tags[0] ?? img.Id)} />,
           inspect: () => <JsonTree data={img} />,
         }}
       />

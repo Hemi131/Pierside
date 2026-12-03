@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -11,10 +12,10 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import WS_TOKEN, public_port
 from app.security import DEV_ORIGINS
-from app.routers import commands, compose, glance, hostperf, containers, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, projects, standalone, swarm, system, volumes
-from app.services import hostenv
+from app.routers import commands, compose, glance, hostperf, containers, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, projects, scans, standalone, swarm, system, volumes
+from app.services import hostenv, scanjobs, scanner, scanstore
 from app.services.docker_client import close_docker, get_docker
-from app.services.engines import engines
+from app.services.engines import LOCAL_URL, engines
 from app.services.hub import hub
 from app.services.forwards import forwards
 from app.services.selfport import discover_public_port
@@ -28,6 +29,14 @@ from app.ws import events, exec as exec_ws, hostshell, logs, pull, stats
 log = logging.getLogger("pierside")
 
 
+async def _sweep_scans() -> None:
+    try:
+        async with aiodocker.Docker(url=LOCAL_URL) as docker:
+            await scanner.sweep(docker)
+    except Exception as e:  # never hold up startup or shutdown for this
+        log.debug("can't sweep scanner containers: %s", e)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await discover_public_port()
@@ -36,15 +45,19 @@ async def lifespan(_app: FastAPI):
     await forwards.startup()
     await remove_all_helpers()  # stale helpers from a previous run
     await remove_sandboxes()  # script sandboxes (on the local engine, whatever engine is active)
+    await _sweep_scans()  # scanner containers of a scan cut short (SSH engines: before their first scan)
+    await asyncio.to_thread(scanstore.prune)
     start_image_cleanup()  # images left behind by earlier versions
     watch.start()
     yield
     await watch.stop()
+    await scanjobs.shutdown()
     await hub.shutdown()
     await forwards.shutdown()
     await mcp_clients.shutdown()
     await remove_all_helpers()
     await remove_sandboxes()
+    await _sweep_scans()
     await close_docker()
 
 
@@ -125,6 +138,7 @@ app.include_router(hostdisk.router)
 app.include_router(networks.router)
 app.include_router(system.router)
 app.include_router(images.router)
+app.include_router(scans.router)
 app.include_router(swarm.router)
 app.include_router(engines_router.router)
 app.include_router(standalone.router)

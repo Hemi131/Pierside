@@ -59,6 +59,8 @@ If the connection may change things, Pierside can also ask before **each** such 
 
 Keep in mind what trust means: while a connection is trusted, any program on your computer that can run Docker can use it without asking. That program could already do more with Docker directly, so this is a convenience trade-off, not a new hole.
 
+Claude Code users can also try an [experimental add-on](#experimental-answering-in-claude-code) that shows these questions in Claude Code.
+
 ### Access token
 
 For assistants that run unattended and can't wait for a click. The command then carries a token (`-e PIERSIDE_MCP_TOKEN=pmcp_…`), shown only once; Pierside stores only a hash of it. It works without asking you, until you make a new token with the key button or remove the connection. Don't commit a configuration file that contains it.
@@ -117,6 +119,7 @@ These are not limited to the shared containers.
 |---|---|
 | **See images** | List images, their details and layers |
 | **Pull images** | Download an image to the engine |
+| **Scan images** | Scan an image for known vulnerabilities, like **Scan** in the Images list (see [Vulnerability scanning](image-scanning.md)). The first scan on an engine downloads the scanner and its database there. Reading the results of earlier scans only needs **See images**. |
 | **See volumes** | List volumes and their details. Reading files in a volume also needs **Read files**, and its paths apply inside the volume. |
 | **See networks** | List networks and what is attached |
 | **Connect networks** | Connect a shared container to a network, or disconnect it |
@@ -186,6 +189,7 @@ Not even with "Allow everything":
 - **Image details can contain secrets too.** With environment values hidden, the build history still shows `RUN` lines as they were written; a secret typed directly into a Dockerfile command is visible there.
 - **Run commands removes the other limits** for the containers it covers: a command can read any file, including those outside the allowed paths, read the values of environment variables even when they are hidden, and change anything inside them. Pierside asks about it with that warning. Leave it off unless you need it.
 - **The engine-wide permissions show more than the shared containers.** **See images** and **See networks** list everything of that kind on the engine. **See volumes** lists the volumes that are unused or used only by shared containers (all volumes when the connection shares all containers): a volume holds the data of the containers using it. Lists of a network's or volume's containers name only shared ones. **Engine info** gives totals for the whole engine, but names only what the connection can see anyway: its own containers in engine events and in the largest items of disk usage, and images, volumes and networks only with the permission for them.
+- **The limits hold only while the assistant can't use Docker itself.** Pierside checks the calls to its own tools. An assistant that can also run commands on your computer (Claude Code's Bash tool, for example) and finds the `docker` command there can go around every limit above: it can do anything Docker can, including reading Pierside's key and answering Pierside's questions itself. Where the limits matter, don't let the assistant run `docker`. In Claude Code a deny rule such as `Bash(docker:*)` stops the plain command; the connection itself still works, because Claude Code starts it outside the Bash tool. The firm way is to run the assistant where it can't reach Docker at all (another user account, a container or a sandbox).
 - **Container output is untrusted text.** A container can print something that reads like instructions. Read-only connections limit what such text could cause.
 - A connection that uses an access token keeps that token in the assistant's configuration in plain text. Prefer the approval mode unless the assistant must run unattended.
 
@@ -212,3 +216,29 @@ Changes apply to the next call; the assistant doesn't need to reconnect, except 
 ## Structured results
 
 Every tool also returns its result as structured data (MCP `structuredContent`, described by each tool's output schema), for clients and programs that work with data rather than text. Add `--structured` at the end of the connection command to get it. It is off by default, because some clients, Claude Code among them, then show the assistant the data instead of the text, which is longer and reads worse.
+
+## Experimental: answering in Claude Code
+
+!!! note "Experimental"
+    This add-on is an experiment and may have rough edges. Pierside's own question always works; use it when the add-on misbehaves, and please report what went wrong.
+
+If you use Claude Code with a connection you allow in Pierside, a small add-on can show Pierside's questions in Claude Code itself (in the terminal, in VS Code's Claude panel and in the desktop app), so you don't have to switch windows. Install it at the prompt of a Claude Code terminal session:
+
+```
+/plugin install pierside --marketplace Hemi131/Pierside
+```
+
+Answer `y` to add the marketplace, then choose user scope. `claude plugin update pierside` brings it up to date after a Pierside release; `claude plugin uninstall pierside` removes it.
+
+It shows the same code as Pierside's question. You can answer:
+
+| Question | In Claude Code | Only in Pierside |
+|---|---|---|
+| A new session | **Deny**, **Allow this session** | **Allow longer** (24 hours … always) |
+| Before an action | **Deny**, **Allow** (and **Allow all of this kind** for a script's calls) | |
+| [Asking for more](#asking-for-more) | **Deny**, **Deny, pause 2 min**, **Allow this session** | **Add to connection** |
+| [A script](#scripts) or its list of changes | | all of it: you read the script there |
+
+The question shows under the Pierside call that is waiting for it, or above the prompt when that call has returned or is out of view. A line under the prompt counts the questions waiting, and a system notification goes out when one has waited about 8 seconds (switch it off with the add-on's **System notifications** setting). The allow buttons appear a moment after the question. Pierside's own question stays open too; whichever you answer first counts.
+
+It finds your connections in Claude Code's own MCP settings (user scope, or a folder's local scope: the ones Pierside's AI access page sets up, with the command exactly as Pierside writes it; a project's `.mcp.json` is never read, since it comes with whatever folder you open) and asks Pierside's backend only while Claude waits for one of them, through the same `docker` command, context or WSL distro. It shows only the questions of the Claude session it runs in. It doesn't work with the Docker Desktop extension, whose backend container Docker Desktop hides. Only a press of yours answers: the add-on gives the assistant no tool or command of its own (but see [Things to keep in mind](#things-to-keep-in-mind) about an assistant that can run `docker` itself).

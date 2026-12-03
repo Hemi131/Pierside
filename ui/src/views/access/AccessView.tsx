@@ -66,6 +66,7 @@ type Action =
   | "exec"
   | "images"
   | "imagepull"
+  | "scan"
   | "volumes"
   | "networks"
   | "netconnect"
@@ -217,6 +218,11 @@ const ACTION_GROUPS: { title: string; note?: string; actions: ActionInfo[] }[] =
     actions: [
       { key: "images", label: "See images", help: "List images, their details and layers." },
       { key: "imagepull", label: "Pull images", help: "Download images to the engine.", risky: true },
+      {
+        key: "scan",
+        label: "Scan images",
+        help: "Scan images for known vulnerabilities, like Scan in the Images list. The first scan on an engine downloads the scanner and its database there. Reading earlier results only needs See images.",
+      },
       { key: "volumes", label: "See volumes", help: "List volumes and their details. Reading their files also needs Read files and its paths." },
       { key: "networks", label: "See networks", help: "List networks and what is attached." },
       { key: "netconnect", label: "Connect networks", help: "Connect shared containers to a network or disconnect them.", risky: true },

@@ -64,6 +64,8 @@ export interface EngineStatus {
   error?: string;
   version?: string;
   info?: { ncpu: number; memTotal: number; name: string; os: string };
+  /** The engine answers but isn't one Pierside supports (Podman's Docker-compatible API). */
+  unsupported?: "podman";
   /** Which engine the backend is talking to (local Rancher or a remote SSH host). */
   engine?: { id: string; name: string; type: "local" | "ssh"; publicHost?: string; target?: string; color?: string };
 }

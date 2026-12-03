@@ -8,7 +8,6 @@ memory. Runs as a background job the UI polls for progress.
 import asyncio
 import json
 import logging
-import os
 import secrets
 import time
 from urllib.parse import quote
@@ -17,7 +16,8 @@ import aiodocker
 
 from app.services import hostenv
 from app.services.docker_client import STREAM_TIMEOUT, get_docker
-from app.services.engines import LOCAL_ID, LOCAL_URL, SOCK_DIR, EngineError, Tunnel, engines
+from app.services.engine_client import close_engine, open_engine
+from app.services.engines import LOCAL_ID, EngineError, engines
 
 log = logging.getLogger("pierside.imagecopy")
 
@@ -46,29 +46,11 @@ async def _engine_info(docker: aiodocker.Docker) -> dict:
     return {"os": v.get("Os"), "arch": v.get("Arch"), "version": v.get("Version")}
 
 
-async def _open_target(target: str, job_id: str):
-    """(docker client, tunnel or None) for the target engine."""
-    if target == LOCAL_ID:
-        return aiodocker.Docker(url=LOCAL_URL), None
-    cfg = engines.registry.engines.get(target)
-    if cfg is None:
-        raise EngineError("Unknown target engine")
-    os.makedirs(SOCK_DIR, exist_ok=True)
-    tunnel = Tunnel(cfg)
-    tunnel.path = os.path.join(SOCK_DIR, f"{cfg.id}-copy-{job_id}.sock")  # separate from the active engine's tunnel
-    try:
-        await tunnel.start()
-    except BaseException:  # the caller never gets the tunnel to stop: do it here (SSH connection, socket file)
-        await asyncio.shield(tunnel.stop())
-        raise
-    return aiodocker.Docker(url=tunnel.url), tunnel
-
-
 async def _run(job: dict) -> None:
     src = get_docker()
     dst, tunnel = None, None
     try:
-        dst, tunnel = await _open_target(job["target"], job["id"])
+        dst, tunnel = await open_engine(job["target"], f"copy-{job['id']}")
         job["targetEngine"] = await _engine_info(dst)
         job["phase"] = "transferring"
 
@@ -111,10 +93,7 @@ async def _run(job: dict) -> None:
     finally:
         job["_finished"] = time.monotonic()
         job["elapsed"] = round(time.monotonic() - job["_started"], 1)
-        if dst is not None:
-            await dst.close()
-        if tunnel is not None:
-            await tunnel.stop()
+        await close_engine(dst, tunnel)
         _tasks.pop(job["id"], None)
 
 

@@ -1,0 +1,101 @@
+// Which of Pierside's pending questions belong to this Claude Code session, and which answers the band
+// may give. Pure: no `$`, so it is unit-tested.
+
+import type { Question } from '../types'
+
+/** One of this session's Pierside calls still running. */
+export type Call = {
+  /** Claude Code's `tool_use_id`: the transcript row the call draws as. */
+  id: string
+  /** The tool's name on Pierside (`delete_image`), without `mcp__<server>__`. */
+  tool: string
+  startedAt: number
+}
+
+/** What this session knows about its own Pierside calls. */
+export type Ours = {
+  /** Profiles of this session's Pierside servers. */
+  profiles: ReadonlySet<string>
+  /** Session codes Pierside told this session (in a tool result). */
+  codes: ReadonlySet<string>
+  /** Per profile: this session's calls still running. */
+  inFlight: ReadonlyMap<string, readonly Call[]>
+}
+
+/** The code in Pierside's "allow this connection first" answer: "… the code is K7QD: …". */
+export function codesIn(text: string): string[] {
+  return [...text.matchAll(/\bcode is ([A-Z2-7]{4})\b/g)].map((m) => m[1]!)
+}
+
+/**
+ * A question is this session's when its connection is one of ours and either its code is one Pierside
+ * gave this session, or this session has a call waiting on that connection right now (for an action,
+ * the same tool, or any call of a script). Two sessions on one connection at once can both see a
+ * question; the code is always shown, as in Pierside, so the person can tell.
+ */
+export function isOurs(q: Question, ours: Ours): boolean {
+  if (!ours.profiles.has(q.profileId)) return false
+  if (ours.codes.has(q.code)) return true
+  const running = (ours.inFlight.get(q.profileId) ?? []).map((c) => c.tool)
+  if (running.length === 0) return false
+  if (q.kind !== 'call') return true
+  return Boolean(q.via) || running.includes(q.tool) || running.includes('run_script')
+}
+
+/**
+ * The running call a question belongs to (its `tool_use_id`), so it can be shown under that call's row;
+ * null when none is running (a session or access question outlives the call that asked it).
+ * The oldest fitting call: Pierside asks for the call that has waited longest.
+ */
+export function anchorOf(q: Question, calls: readonly Call[]): string | null {
+  const oldest = (tool?: string) =>
+    [...calls].filter((c) => tool === undefined || c.tool === tool).sort((a, b) => a.startedAt - b.startedAt)[0]?.id ?? null
+  switch (q.kind) {
+    case 'call':
+      return q.via ? oldest('run_script') : oldest(q.tool)
+    case 'session':
+      return oldest()
+    case 'access':
+      return oldest('request_access')
+    case 'script':
+    case 'plan':
+      return oldest('run_script')
+    default:
+      return null
+  }
+}
+
+export type Answer = { decision: string; label: string; allows: boolean }
+
+/**
+ * The answers the band offers. Only short-lived ones: lasting trust (day … always), "Add to
+ * connection", scripts and change plans are answered in Pierside. Deny comes first.
+ */
+export function answersFor(q: Question): Answer[] {
+  switch (q.kind) {
+    case 'session':
+      return [
+        { decision: 'deny', label: 'Deny', allows: false },
+        { decision: 'once', label: 'Allow this session', allows: true },
+      ]
+    case 'call':
+      return [
+        { decision: 'deny', label: 'Deny', allows: false },
+        { decision: 'allow', label: 'Allow', allows: true },
+        ...(q.kindOption ? [{ decision: 'allow_kind', label: 'Allow all of this kind', allows: true }] : []),
+      ]
+    case 'access':
+      return [
+        { decision: 'deny', label: 'Deny', allows: false },
+        { decision: 'deny_pause', label: 'Deny, pause 2 min', allows: false },
+        { decision: 'session', label: 'Allow this session', allows: true },
+      ]
+    default:
+      return []
+  }
+}
+
+/** The key an answer is tied to: an `access` question can be replaced under the same id. */
+export function keyOf(q: Question): string {
+  return `${q.id}@${q.createdAt}`
+}

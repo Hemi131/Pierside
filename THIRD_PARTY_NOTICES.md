@@ -61,6 +61,7 @@ The app also carries the setup helper below as a separate program.
 
 - The image is built on the official `python:3.12-slim` image (Debian). It contains Debian packages under various licences, some of them GPL. Their sources are available from Debian (https://sources.debian.org); each release's notes name the exact base image digest.
 - At runtime Pierside may pull `alpine:3.20` for temporary helper containers (for example browsing volumes and server files). The sandbox for AI access scripts is made from Pierside's own image.
+- When you scan an image for vulnerabilities, the engine pulls `ghcr.io/aquasecurity/trivy` (Trivy, Apache-2.0, by Aqua Security), and Trivy downloads its vulnerability database. The database is compiled from public advisories (NVD, Linux distributions, GitHub and others), each under its own terms; see https://github.com/aquasecurity/trivy-db. Pierside doesn't include or redistribute either.
 
 ## Trademarks
 

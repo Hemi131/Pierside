@@ -50,6 +50,7 @@ ACTIONS = (
     "exec",  # run commands inside containers
     "images",  # list and inspect images
     "imagepull",  # pull images
+    "scan",  # scan images for vulnerabilities (pulls the scanner, downloads its database on the engine)
     "volumes",  # list and inspect volumes (their files also need "files")
     "networks",  # list and inspect networks
     "netconnect",  # connect and disconnect containers

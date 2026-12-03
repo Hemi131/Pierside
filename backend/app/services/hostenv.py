@@ -148,6 +148,13 @@ def classify_engine(info: dict) -> str | None:
     return None
 
 
+def is_podman(version: dict) -> bool:
+    """`GET /version` of Podman's Docker-compatible API: a component "Podman Engine" (verified on 6.2.1;
+    its `/info` names nothing Podman-specific). Pierside supports moby only, so Podman is refused with a
+    message instead of half working."""
+    return any("podman" in str((c or {}).get("Name") or "").lower() for c in version.get("Components") or [])
+
+
 def set_local_engine(info: dict) -> str:
     global _engine, _detected
     kind = classify_engine(info)
@@ -242,6 +249,8 @@ EXTENSION_LABEL = "com.docker.desktop.extension.api.version"
 # The desktop app's data volume (app/src-tauri/src/backend.rs VOLUME). `docker run -v` creates it
 # without labels, so it is known by its name alone.
 APP_VOLUME = "pierside-app-data"
+# The vulnerability scanner's database (services/scanner.py CACHE_VOLUME), one per engine.
+SCAN_CACHE_VOLUME = "pierside-scan-cache"
 # Images hidden in the Images list unless "Show system images" (Rancher/k8s plumbing).
 SYSTEM_IMAGE_REPOS = ("rancher/", "ghcr.io/rancher-sandbox/rancher-desktop/")
 # Images of Kubernetes (k3s) and of Rancher Desktop itself (its extension proxy), kept like extension
@@ -266,6 +275,6 @@ def is_extension_project(project: str | None) -> bool:
 
 def is_extension_name(name: str | None) -> bool:
     """A container, volume or network name (or a pattern starting like one) only an extension's project
-    gives, or the desktop app's data volume."""
+    gives, the desktop app's data volume, or the scanner's database volume."""
     name = name or ""
-    return name.startswith((EXTENSION_PROJECT_PREFIX, APP_VOLUME)) or _DD_EXTENSION_NAME.match(name) is not None
+    return name.startswith((EXTENSION_PROJECT_PREFIX, APP_VOLUME, SCAN_CACHE_VOLUME)) or _DD_EXTENSION_NAME.match(name) is not None

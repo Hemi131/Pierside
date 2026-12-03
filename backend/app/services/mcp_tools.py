@@ -138,7 +138,7 @@ class Tool:
 
 TOOLS: dict[str, Tool] = {}
 NO_ENGINE = ("list_engines", "connection_info", "request_access", "run_script")  # tools that aren't about one engine
-NOT_IN_SCRIPTS = ("run_script", "request_access")  # no scripts in scripts; asking for more access is the assistant's
+NOT_IN_SCRIPTS = ("run_script", "request_access", "scan_image")  # no scripts in scripts; asking for more access is the assistant's; a scan outlasts a script
 
 _CONTAINER = {"type": "string", "description": "Container name, as shown by list_containers"}
 _PATH = {"type": "string", "description": "Absolute path"}
@@ -1301,6 +1301,7 @@ _ACTION_TEXT = {
     "exec": "run commands in containers (they can read every file and environment value there, whatever the path and environment limits say)",
     "images": "see images",
     "imagepull": "pull images",
+    "scan": "scan images for vulnerabilities",
     "volumes": "see volumes",
     "networks": "see networks",
     "netconnect": "connect and disconnect networks",
@@ -3451,6 +3452,131 @@ async def pull_image(cx: Ctx, args: dict) -> Out:
     _pulls.pop(key, None)
     task.result()  # raises the pull's error, if any
     return Out({"image": ref, "done": True, "status": state["status"]}, f"{ref}: {state['status']}")
+
+
+# ---- vulnerability scans (services/scanner.py; results shared with the Images list) ---------------------
+
+SCAN_WAIT_S = 200  # below mcp_stdio.HTTP_TIMEOUT_S; a longer scan goes on and is read with image_vulnerabilities
+_SEVERITIES = ("critical", "high", "medium", "low", "unknown")
+_COUNTS = _obj(critical=_I, high=_I, medium=_I, low=_I, unknown=_I)
+
+
+async def _image_for_scan(cx: Ctx, args: dict) -> tuple[str, str]:
+    """(image id, the name to show) of the `image` argument on the call's engine."""
+    ref = _text(args, "image")
+    try:
+        info = await cx.get(f"images/{ref}/json")  # the connection refuses an unsafe path (mcp_access UnsafePath)
+    except aiodocker.DockerError as e:
+        if e.status == 404:
+            raise ToolError(f"No image {ref!r} on this engine (see list_images)")
+        raise
+    tags = [t for t in info.get("RepoTags") or [] if t != "<none>:<none>"]
+    shown = ref if ref in tags or not re.fullmatch(r"(sha256:)?[0-9a-f]{12,64}", ref) else (tags[0] if tags else info["Id"].removeprefix("sha256:")[:12])
+    return info["Id"], shown
+
+
+@tool(
+    "image_vulnerabilities",
+    "images",
+    "read",
+    "The known vulnerabilities (CVEs) found by the last scan of an image, most severe first: package, installed and fixed version. "
+    "Results are shared with Pierside's Images list; an image not scanned yet needs scan_image first.",
+    {
+        "image": {"type": "string", "description": "Name:tag or id"},
+        "severity": {"type": "string", "enum": list(_SEVERITIES), "description": "Only this severity and worse (default: all)"},
+        "fixable": {"type": "boolean", "description": "Only those with a fixed version"},
+        "offset": _OFFSET,
+    },
+    ("image",),
+    out=_obj(
+        image=_S,
+        id=_S,
+        scanned=_B,
+        scannedAt=_null(_S),
+        databaseFrom=_null(_S),
+        outdated=_null(_B),
+        os=_null(_S),
+        packages=_null(_I),
+        counts=_null(_COUNTS),
+        fixable=_null(_I),
+        matching=_I,
+        vulnerabilities=_arr(_obj(id=_S, severity=_enum(*_SEVERITIES), package=_S, installed=_S, fixed=_null(_S), status=_null(_S), title=_null(_S), url=_null(_S), target=_S)),
+        note=_null(_S),
+        truncated=_TRUNCATED,
+    ),
+)
+async def image_vulnerabilities(cx: Ctx, args: dict) -> Out:
+    from app.services import scanstore
+
+    image_id, shown = await _image_for_scan(cx, args)
+    worst = args.get("severity") or "unknown"
+    if worst not in _SEVERITIES:
+        raise ToolError(f"severity must be one of {', '.join(_SEVERITIES)}")
+    result = await asyncio.to_thread(scanstore.load, image_id)
+    data: dict = {"image": shown, "id": image_id.removeprefix("sha256:")[:12], "scanned": result is not None}
+    if result is None:
+        data.update(scannedAt=None, databaseFrom=None, outdated=None, os=None, packages=None, counts=None, fixable=None, matching=0, vulnerabilities=[])
+        data["note"] = "Not scanned yet: scan_image scans it (if this connection may), or the user can scan it in Pierside's Images list."
+        return Out(data, data["note"])
+    keep = _SEVERITIES[: _SEVERITIES.index(worst) + 1]
+    rows = [
+        {"id": v["id"], "severity": v["severity"], "package": v["pkg"], "installed": v["installed"], "fixed": v["fixed"], "status": v.get("status"), "title": v.get("title"), "url": v.get("url"), "target": v["target"]}
+        for v in result.get("vulns") or []
+        if v["severity"] in keep and (not args.get("fixable") or v["fixed"])
+    ]
+    notes = []
+    if scanstore.outdated(result):
+        notes.append("The database this scan used is over a week old; scan_image again for current findings.")
+    if result.get("staleDb"):
+        notes.append("The engine couldn't download a newer database for this scan.")
+    if result.get("eosl"):
+        notes.append(f"{result.get('os') or 'The OS'} no longer gets security updates.")
+    notes.append("Java archives (JAR) aren't looked into.")
+    data.update(
+        scannedAt=_utc(result["scannedAt"]),
+        databaseFrom=_utc(result["dbUpdatedAt"]) if result.get("dbUpdatedAt") else None,
+        outdated=scanstore.outdated(result),
+        os=result.get("os"),
+        packages=result.get("packages"),
+        counts=result["counts"],
+        fixable=result.get("fixable"),
+        matching=len(rows),
+        note=" ".join(notes),
+    )
+    data["vulnerabilities"], truncated = _page(rows, args, "vulnerabilities")
+    if truncated:
+        data["truncated"] = truncated
+    return _whole_out(data, _past_end(args, len(rows), "vulnerabilities"))
+
+
+@tool(
+    "scan_image",
+    "scan",
+    "change",
+    "Scan an image on the engine for known vulnerabilities with Trivy, the same scan as Pierside's Images list (the result is shared). "
+    "The first scan on an engine downloads the scanner and its vulnerability database there. "
+    f"Waits up to {SCAN_WAIT_S} seconds; a longer scan goes on, and image_vulnerabilities reads the result once it is done.",
+    {"image": {"type": "string", "description": "Name:tag or id"}},
+    ("image",),
+    out=_obj(image=_S, id=_S, done=_B, phase=_S, counts=_null(_COUNTS), fixable=_null(_I)),
+)
+async def scan_image(cx: Ctx, args: dict) -> Out:
+    from app.services import scanjobs
+
+    image_id, shown = await _image_for_scan(cx, args)
+    # A job of its own connection, like the UI's: it outlives this call and shows in the Images list.
+    job = scanjobs.start(cx.engine, scanjobs.engine_name(cx.engine), image_id, shown)
+    job = await scanjobs.wait(job["id"], SCAN_WAIT_S) or job
+    data = {"image": shown, "id": image_id.removeprefix("sha256:")[:12], "done": job["state"] == "done", "phase": job["phase"], "counts": None, "fixable": None}
+    if job["state"] == "error":
+        raise ToolError(f"The scan failed: {job['error']}")
+    if job["state"] == "cancelled":
+        raise ToolError("The scan was cancelled (by the user in Pierside, or because Pierside is stopping)")
+    if not data["done"]:
+        return Out(data, f"Still scanning {shown} ({job['phase']}); call image_vulnerabilities in a while for the result.")
+    data["counts"], data["fixable"] = job["summary"]["counts"], job["summary"]["fixable"]
+    counts = ", ".join(f"{n} {k}" for k, n in data["counts"].items() if n) or "no known vulnerabilities"
+    return Out(data, f"Scanned {shown}: {counts} ({data['fixable']} with a fix). image_vulnerabilities lists them.")
 
 
 # ---- volumes -----------------------------------------------------------------------------------------

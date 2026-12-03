@@ -14,6 +14,8 @@ macOS isn't available yet; there, use the [Rancher Desktop](rancher-desktop.md) 
   - Docker Engine on Linux. Your user must be allowed to use it: `sudo usermod -aG docker $USER`, then log out and in, or
   - on Windows, Docker Engine installed in a WSL2 distro (see [Docker Engine in WSL](#docker-engine-in-wsl)). No `docker` command on Windows is needed then.
 
+  Podman isn't supported, even through its Docker-compatible socket. If your docker context or `DOCKER_HOST` points at Podman, the start screen says so.
+
 ## Install
 
 Download the app from the [newest release](https://github.com/Hemi131/Pierside/releases/latest).

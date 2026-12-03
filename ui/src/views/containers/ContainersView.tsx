@@ -58,6 +58,7 @@ export function ContainersView() {
   const [showSystem, setShowSystem] = usePersistentState("containers.showSystem", false);
   const [showExtension, setShowExtension] = usePersistentState("containers.showExtension", false);
   const [showSwarmHistory, setShowSwarmHistory] = usePersistentState("containers.showSwarmHistory", false);
+  const [showVulns, setShowVulns] = usePersistentState("containers.showVulns", true);
   const [expanded, setExpanded] = usePersistentState<Record<string, boolean>>("containers.expanded", {});
   const [sort, setSort] = usePersistentState<Sort>("containers.sort", { key: "name", dir: "asc" });
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -150,7 +151,7 @@ export function ContainersView() {
       <Stack direction="row" alignItems="center" flexWrap="wrap" useFlexGap columnGap={2} rowGap={1} sx={{ mb: 1.5, minHeight: 40 }}>
         <SearchField value={search} onChange={setSearch} />
         <Tooltip title="Filters">
-          <IconButton onClick={(e) => setFilterAnchor(e.currentTarget)} color={showSystem || showExtension || showSwarmHistory ? "primary" : "default"}>
+          <IconButton onClick={(e) => setFilterAnchor(e.currentTarget)} color={showSystem || showExtension || showSwarmHistory || !showVulns ? "primary" : "default"}>
             <FilterListIcon fontSize="small" />
           </IconButton>
         </Tooltip>
@@ -166,6 +167,10 @@ export function ContainersView() {
           <MenuItem onClick={() => setShowSwarmHistory(!showSwarmHistory)}>
             <Checkbox size="small" checked={showSwarmHistory} sx={{ p: 0, mr: 1 }} />
             Show stopped swarm task containers (task history)
+          </MenuItem>
+          <MenuItem onClick={() => setShowVulns(!showVulns)}>
+            <Checkbox size="small" checked={showVulns} sx={{ p: 0, mr: 1 }} />
+            Show vulnerability counts of images
           </MenuItem>
         </Menu>
         {layout.columnsButton}
@@ -252,6 +257,7 @@ export function ContainersView() {
                       selected={selected.has(r.c.id)}
                       onSelect={(on) => toggle([r.c.id], on)}
                       pending={pending.get(r.c.id)}
+                      showVulns={showVulns}
                     />
                   );
                 }
@@ -283,6 +289,7 @@ export function ContainersView() {
                           selected={selected.has(c.id)}
                           onSelect={(on) => toggle([c.id], on)}
                           pending={pending.get(c.id) ?? pending.get(projectKey(r.name))}
+                          showVulns={showVulns}
                         />
                       ))}
                   </Fragment>

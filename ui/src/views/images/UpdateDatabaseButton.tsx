@@ -1,0 +1,88 @@
+import { useEffect, useState } from "react";
+import { Button, CircularProgress, Tooltip } from "@mui/material";
+import UpdateIcon from "@mui/icons-material/Update";
+import { api } from "../../api/ddclient";
+import { activeDatabaseJob, cancelScans, getDatabaseState, PHASE_LABEL, updateDatabase, useScanJobs, type DatabaseState, type ScannerState } from "../../api/scans";
+import { useFeedback } from "../../components/Feedback";
+import { useEngine } from "../../hooks/useEngine";
+import { relativeTime } from "../../utils/format";
+
+/**
+ * Download the newest vulnerability database to the active engine now (it is otherwise refreshed before
+ * a scan once it is a day old). Highlighted when a clearly newer one is published: the backend reads its
+ * ~1 KB manifest from the registry, cached 30 min, whenever this button is shown (Images page, an image's
+ * Vulnerabilities tab).
+ */
+export function UpdateDatabaseButton() {
+  const { toast, confirm } = useFeedback();
+  const active = useEngine().engine?.engine;
+  const engineId = active?.id;
+  const where = active?.name ?? "this engine";
+  const job = activeDatabaseJob(useScanJobs(), engineId);
+  const [state, setState] = useState<DatabaseState | null>(null);
+  useEffect(() => {
+    if (job) return; // read again once the update is over
+    let live = true;
+    setState(null);
+    getDatabaseState()
+      .then((d) => live && setState(d))
+      .catch(() => live && setState(null));
+    return () => void (live = false);
+  }, [job, engineId]);
+
+  const update = async () => {
+    try {
+      // Nothing downloaded on this engine yet: ask first, as a first scan does.
+      const st = await api.get<ScannerState>("/scans/scanner");
+      if (!st.scannerPresent || !st.databasePresent) {
+        const downloads = [
+          !st.scannerPresent && `the scanner (${st.image}, about 70 MB)`,
+          !st.databasePresent && "its vulnerability database (about 2 GB on disk, in the volume pierside-scan-cache)",
+        ].filter(Boolean);
+        const ok = await confirm({
+          title: "Download the vulnerability database?",
+          message: `Pierside scans images with Trivy, on the engine. ${where} downloads ${downloads.join(" and ")}.`,
+          confirmLabel: "Download",
+        });
+        if (!ok) return;
+      }
+      await updateDatabase();
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  if (job) {
+    return (
+      <Tooltip title={`${PHASE_LABEL[job.phase]} on ${job.engineName}… Click to cancel; the database there stays as it was.`}>
+        <Button variant="outlined" startIcon={<CircularProgress size={14} />} onClick={() => void cancelScans(job.id)}>
+          Cancel update
+        </Button>
+      </Tooltip>
+    );
+  }
+  const info = state?.database;
+  // An engine without a database has nothing to be behind: no highlight there (the backend calls it newer).
+  const newer = !!info && !!state?.newer;
+  const published =
+    state == null
+      ? ""
+      : state.published == null
+        ? "Couldn't check whether a newer one is out."
+        : newer
+          ? `A newer one is out: built ${relativeTime(state.published)}.`
+          : `It is the newest published one (checked ${relativeTime(state.publishedCheckedAt)}).`;
+  const tip = !state
+    ? `Download the newest vulnerability database to ${where} now.`
+    : info
+    ? `The vulnerability database on ${where} was built ${relativeTime(info.updatedAt)}${info.downloadedAt ? ` and downloaded ${relativeTime(info.downloadedAt)}` : ""}. ${published} ` +
+      "It is refreshed by itself before a scan once it is a day old; this downloads the newest published one now."
+    : `${where} has no vulnerability database yet. This downloads it now; a first scan does too.`;
+  return (
+    <Tooltip title={tip}>
+      <Button variant={newer ? "contained" : "outlined"} color={newer ? "warning" : "primary"} startIcon={<UpdateIcon />} onClick={() => void update()}>
+        {newer ? "New database out" : "Update database"}
+      </Button>
+    </Tooltip>
+  );
+}

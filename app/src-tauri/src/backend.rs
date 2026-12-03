@@ -323,6 +323,24 @@ fn create(dk: &Cli, image: &str, engine: &EngineFacts) -> Output {
     out
 }
 
+/// `docker version --format COMPONENTS_FORMAT` names a "Podman Engine" on Podman's Docker-compatible
+/// API (verified on 6.2.1), "Engine" on moby. Pierside supports moby only.
+const COMPONENTS_FORMAT: &str = "{{range .Server.Components}}{{.Name}};{{end}}";
+
+pub fn is_podman(components: &str) -> bool {
+    components.split(';').any(|c| c.to_lowercase().contains("podman"))
+}
+
+fn podman_refused(components: &str) -> Problem {
+    let other = if docker::docker_host().is_some() { "unset DOCKER_HOST" } else { "choose another engine" };
+    Problem {
+        title: "Podman isn't supported".into(),
+        detail: format!("Engine components: {}", components.trim().trim_end_matches(';').replace(';', ", ")),
+        hint: Some(format!("Pierside works with Docker Engine (moby): Rancher Desktop with dockerd (moby), Docker Desktop, or Docker Engine on Linux or in WSL. Start one of them and {other}.")),
+        installed: None,
+    }
+}
+
 fn answered(version: &Output) -> bool {
     version.ok() && !version.stdout.trim().is_empty()
 }
@@ -445,6 +463,11 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
         if !answered(&version) {
             return Err(unreachable(dk, &place, &version));
         }
+    }
+    // Podman's Docker-compatible API answers `version` too; refuse it before running anything there.
+    let components = docker::run(dk, &["version", "--format", COMPONENTS_FORMAT], SHORT);
+    if components.ok() && is_podman(&components.stdout) {
+        return Err(podman_refused(&components.stdout));
     }
 
     let existing = if inspect.ok() { parse_inspect(&inspect.stdout) } else { None };
@@ -636,6 +659,14 @@ pub fn ticket(b: &Backend) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn podman_is_recognised() {
+        assert!(is_podman("Podman Engine;Conmon;OCI Runtime (crun);\n"));
+        assert!(!is_podman("Engine;containerd;runc;docker-init;\n"));
+        assert!(!is_podman(""));
+        assert_eq!(podman_refused("Podman Engine;Conmon;\n").detail, "Engine components: Podman Engine, Conmon");
+    }
 
     #[test]
     fn decides_what_to_do() {
