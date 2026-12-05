@@ -1,0 +1,1757 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Install Pierside's desktop app on Windows or Linux: it works with the Docker engine you already have, or brings its own on Windows, and updates itself.">
+      
+      
+      
+        <link rel="canonical" href="https://pierside.dev/desktop-app/">
+      
+      
+        <link rel="prev" href="../install/">
+      
+      
+        <link rel="next" href="../rancher-desktop/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/icon.svg">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Desktop app - Pierside</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  
+  <style>/* Pierside colours (the extension's own theme). Inlined into every page by main.html (not a
+   separate file: one render-blocking request less). */
+:root, [data-md-color-scheme="default"] {
+  --md-primary-fg-color: #0a63ed;
+  --md-primary-fg-color--light: #3d8bff;
+  --md-primary-fg-color--dark: #084fbd;
+  --md-accent-fg-color: #0a63ed;
+}
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #1b1f24;
+  --md-primary-fg-color--light: #22272e;
+  --md-primary-fg-color--dark: #14171b;
+  --md-accent-fg-color: #58a6ff;
+  --md-default-bg-color: #1b1f24;
+  --md-typeset-a-color: #58a6ff;
+}
+/* The footer's small print: the theme's 45 % white is below 4.5:1 on its footer (Lighthouse). */
+.md-footer {
+  --md-footer-fg-color--light: #ffffffd9;
+  --md-footer-fg-color--lighter: #ffffffb3;
+}
+/* The header's tabs and repository facts: the theme dims them to 70 / 75 % white, 3.3:1 on our blue;
+   95 % is 4.9:1. The current tab, no longer set apart by brightness, is underlined. */
+.md-tabs__link { opacity: .95; }
+.md-tabs__item--active .md-tabs__link { text-decoration: underline 2px; text-underline-offset: .35em; }
+.md-source__facts { opacity: .95; }</style>
+  <link rel="icon" type="image/png" sizes="48x48" href="../assets/favicon-48.png">
+  <link rel="icon" type="image/png" sizes="96x96" href="../assets/favicon-96.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="../assets/favicon-192.png">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png"><meta property="og:type" content="website">
+  <meta property="og:site_name" content="Pierside">
+  <meta property="og:title" content="Desktop app – Pierside">
+  <meta property="og:description" content="Install Pierside's desktop app on Windows or Linux: it works with the Docker engine you already have, or brings its own on Windows, and updates itself.">
+  <meta property="og:url" content="https://pierside.dev/desktop-app/">
+  <meta property="og:image" content="https://pierside.dev/assets/social-card.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Pierside: a desktop for all your Docker engines, on your machine and on your servers over SSH">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Desktop app – Pierside">
+  <meta name="twitter:description" content="Install Pierside's desktop app on Windows or Linux: it works with the Docker engine you already have, or brings its own on Windows, and updates itself.">
+  <meta name="twitter:image" content="https://pierside.dev/assets/social-card.png">
+
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#desktop-app-windows-linux" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="Pierside" class="md-header__button md-logo" aria-label="Pierside" data-md-component="logo">
+      
+  <img src="../assets/icon.svg" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Pierside
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Desktop app
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Light mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Light mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m14.3 16-.7-2h-3.2l-.7 2H7.8L11 7h2l3.2 9zM20 8.69V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12zm-9.15 3.96h2.3L12 9z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Dark mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Dark mode" for="__palette_2" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Automatic mode"  type="radio" name="__palette" id="__palette_2">
+    
+      <label class="md-header__button md-icon" title="Automatic mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/Hemi131/Pierside" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    Hemi131/Pierside
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../install/" class="md-tabs__link">
+          
+  
+  
+  Install
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../remote-engines/" class="md-tabs__link">
+          
+  
+  
+  Documentation
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../changelog/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Changelog
+
+      </a>
+    </li>
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="Pierside" class="md-nav__button md-logo" aria-label="Pierside" data-md-component="logo">
+      
+  <img src="../assets/icon.svg" alt="logo">
+
+    </a>
+    Pierside
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/Hemi131/Pierside" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    Hemi131/Pierside
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Install
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Install
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Choose how to run Pierside
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Desktop app
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Desktop app
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#requirements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Requirements
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#install" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Install
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Install">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#windows" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Windows
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#linux-appimage-any-distribution" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Linux: AppImage (any distribution)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#linux-debian-ubuntu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Linux: Debian, Ubuntu
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#building-it-yourself" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Building it yourself
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#first-start-which-engine-it-uses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        First start: which engine it uses
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="First start: which engine it uses">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#which-engine-to-choose" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which engine to choose
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#new-to-docker-windows" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        New to Docker? (Windows)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#piersides-own-engine-windows" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pierside's own engine (Windows)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#docker-engine-in-wsl" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Docker Engine in WSL
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#updating" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Updating
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#uninstalling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Uninstalling
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#using-the-app-next-to-an-extension" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Using the app next to an extension
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#differences-from-the-extensions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Differences from the extensions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#troubleshooting" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Troubleshooting
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#open-source-licenses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Open-source licenses
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../rancher-desktop/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Rancher Desktop extension
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../docker-desktop/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Docker Desktop extension
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Documentation
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../remote-engines/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Remote engines over SSH
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../what-works-where/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    What works where
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compose/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compose projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ports/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ports and forwarding
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../files-and-volumes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Files, volumes and the editor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../image-scanning/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Vulnerability scanning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ai-access/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AI access (MCP server)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../alerts/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Alerts and notifications
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../building/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Building from source
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Changelog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#requirements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Requirements
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#install" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Install
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Install">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#windows" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Windows
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#linux-appimage-any-distribution" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Linux: AppImage (any distribution)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#linux-debian-ubuntu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Linux: Debian, Ubuntu
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#building-it-yourself" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Building it yourself
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#first-start-which-engine-it-uses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        First start: which engine it uses
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="First start: which engine it uses">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#which-engine-to-choose" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which engine to choose
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#new-to-docker-windows" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        New to Docker? (Windows)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#piersides-own-engine-windows" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pierside's own engine (Windows)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#docker-engine-in-wsl" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Docker Engine in WSL
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#updating" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Updating
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#uninstalling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Uninstalling
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#using-the-app-next-to-an-extension" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Using the app next to an extension
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#differences-from-the-extensions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Differences from the extensions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#troubleshooting" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Troubleshooting
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#open-source-licenses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Open-source licenses
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+
+<h1 id="desktop-app-windows-linux">Desktop app (Windows, Linux)<a class="headerlink" href="#desktop-app-windows-linux" title="Permanent link">&para;</a></h1>
+<p>The recommended way to run Pierside: a program of its own that works with the Docker engine you already have, whether that's Rancher Desktop, Docker Desktop, or Docker Engine on Linux or in WSL. On Windows it can also bring <a href="#piersides-own-engine-windows">its own engine</a>, so you need nothing else. It has the same features as the <a href="../install/">extensions</a>, in its own window, and it updates itself.</p>
+<p>macOS isn't available yet; there, use the <a href="../rancher-desktop/">Rancher Desktop</a> or <a href="../docker-desktop/">Docker Desktop</a> extension.</p>
+<h2 id="requirements">Requirements<a class="headerlink" href="#requirements" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Windows 10 or 11</strong> (x64). WebView2 is part of Windows; on older systems the installer adds it.</li>
+<li><strong>Linux</strong> (x86_64) with WebKitGTK 4.1, which current Ubuntu, Debian, Fedora and openSUSE releases have.</li>
+<li>On Windows, <strong>Pierside's own engine</strong> needs only WSL 2 (see <a href="#piersides-own-engine-windows">Pierside's own engine</a>). Otherwise:</li>
+<li>A running Docker engine with the <code>docker</code> command available:</li>
+<li>Rancher Desktop with <strong>dockerd (moby)</strong> (containerd isn't supported), or</li>
+<li>Docker Desktop, or</li>
+<li>Docker Engine on Linux. Your user must be allowed to use it: <code>sudo usermod -aG docker $USER</code>, then log out and in, or</li>
+<li>on Windows, Docker Engine installed in a WSL2 distro (see <a href="#docker-engine-in-wsl">Docker Engine in WSL</a>). No <code>docker</code> command on Windows is needed then.</li>
+</ul>
+<p>Podman isn't supported, even through its Docker-compatible socket. If your docker context or <code>DOCKER_HOST</code> points at Podman, the start screen says so.</p>
+<h2 id="install">Install<a class="headerlink" href="#install" title="Permanent link">&para;</a></h2>
+<p>Download the app from the <a href="https://github.com/Hemi131/Pierside/releases/latest">newest release</a>.</p>
+<h3 id="windows">Windows<a class="headerlink" href="#windows" title="Permanent link">&para;</a></h3>
+<p>Download <code>Pierside_&lt;version&gt;_x64-setup.exe</code> and run it. It installs for your user only, without administrator rights, and adds Pierside to the Start menu.</p>
+<p>The installer isn't signed with a paid certificate yet. Windows SmartScreen may say it "protected your PC": click <strong>More info</strong>, then <strong>Run anyway</strong>. Updates the app installs itself are signed and checked.</p>
+<h3 id="linux-appimage-any-distribution">Linux: AppImage (any distribution)<a class="headerlink" href="#linux-appimage-any-distribution" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code>chmod<span class="w"> </span>+x<span class="w"> </span>Pierside_&lt;version&gt;_amd64.AppImage
+./Pierside_&lt;version&gt;_amd64.AppImage
+</code></pre></div>
+<p>The AppImage brings the libraries it needs along, so it runs on most distributions.</p>
+<h3 id="linux-debian-ubuntu">Linux: Debian, Ubuntu<a class="headerlink" href="#linux-debian-ubuntu" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code>sudo<span class="w"> </span>apt<span class="w"> </span>install<span class="w"> </span>./Pierside_&lt;version&gt;_amd64.deb
+</code></pre></div>
+<p>The <code>.deb</code> uses your system's WebKitGTK and GTK, and installs Pierside into the applications menu.</p>
+<h3 id="building-it-yourself">Building it yourself<a class="headerlink" href="#building-it-yourself" title="Permanent link">&para;</a></h3>
+<p>See <a href="../building/#desktop-app">Building from source</a>; on Linux, <code>./app/build-linux.sh</code> does it in one step.</p>
+<h2 id="first-start-which-engine-it-uses">First start: which engine it uses<a class="headerlink" href="#first-start-which-engine-it-uses" title="Permanent link">&para;</a></h2>
+<p>The first time, the app opens with the list of engines (see <a href="#which-engine-to-choose">Which engine to choose</a>), the usual choice already selected: the docker command's current context, or Pierside's own engine on Windows without Docker. Click <strong>Use this engine</strong>. Until a start has worked once, the list comes first each time. After that, the app:</p>
+<ol>
+<li>uses the engine your <code>docker</code> command uses: <code>DOCKER_HOST</code> if set, otherwise the current docker context (<code>docker context show</code>), unless you chose another context in Pierside (see below);</li>
+<li>starts Pierside's backend there as the container <strong><code>pierside-app</code></strong>, with its settings, engines and SSH keys in the volume <strong><code>pierside-app-data</code></strong> (the first start downloads the backend image and shows its progress);</li>
+<li>shows Pierside's window.</li>
+</ol>
+<p>The backend keeps running after you close the window, so the next start takes a second. Port forwards and <a href="../ai-access/">AI access</a> keep working meanwhile. Starting the app a second time brings the open window to the front, and the window opens where and as large as you left it.</p>
+<p><strong>Starting at sign-in:</strong> switch on <strong>About → Start Pierside when you sign in</strong>. With <strong>Start minimized</strong> (on by default), that start puts the window in the taskbar while it starts the backend; click it there when you need it. On Windows the entry also appears in <strong>Task Manager → Startup apps</strong> (and <strong>Settings → Apps → Startup</strong>), where you can switch it off too. On Linux it is the file <code>~/.config/autostart/Pierside.desktop</code>.</p>
+<p><strong>The engine isn't running yet</strong> (for example Pierside starts at sign-in before Rancher Desktop or Docker Desktop): the start screen waits and goes on by itself as soon as the engine answers. When Rancher Desktop or Docker Desktop is installed and serves the current context, it offers a button to start it.</p>
+<p><strong>No Docker on Windows yet:</strong> the list selects <strong>Pierside's engine</strong>; see <a href="#new-to-docker-windows">New to Docker?</a>. If the docker command goes missing later, the list opens by itself again.</p>
+<p><strong>Another local engine:</strong> <strong>Choose another context</strong> on the start screen (shown while it waits for the engine or after a problem), or <strong>About → Local engine → Change…</strong>, lists your docker contexts and, on Windows, Pierside's own engine and the WSL distros with Docker Engine installed. The choice is Pierside's own: your <code>docker</code> command keeps its current context. <code>DOCKER_HOST</code>, when set, still wins over any context. Each engine has its own backend with its own settings. With a context chosen in Pierside, the <a href="../ai-access/">AI access</a> command names it (<code>docker --context &lt;name&gt; exec …</code>) so the assistant reaches the same engine. Remote servers don't need a context: add them in Pierside as <a href="../remote-engines/">SSH engines</a>.</p>
+<h3 id="which-engine-to-choose">Which engine to choose<a class="headerlink" href="#which-engine-to-choose" title="Permanent link">&para;</a></h3>
+<p>The start screen's list (the first screen at the first start; later <strong>Choose another context</strong>, or <strong>About → Local engine → Change…</strong>) puts the two usual choices first, under <strong>Recommended</strong>:</p>
+<table>
+<thead>
+<tr>
+<th>You have</th>
+<th>Choose</th>
+<th>What you get</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Docker Desktop or Rancher Desktop (dockerd)</td>
+<td><strong>The docker command's current context</strong></td>
+<td>Pierside on the engine you already use, with all your containers, images and volumes. It follows <code>docker context use</code>.</td>
+</tr>
+<tr>
+<td>Linux with Docker Engine</td>
+<td><strong>The docker command's current context</strong></td>
+<td>The same, on your system's Docker Engine.</td>
+</tr>
+<tr>
+<td>Windows without Docker Desktop or Rancher Desktop, or you'd like Pierside to have its own engine</td>
+<td><strong>Pierside's engine</strong></td>
+<td>A Docker engine just for Pierside, set up by Pierside and running while it runs. See <a href="#piersides-own-engine-windows">Pierside's own engine</a>.</td>
+</tr>
+<tr>
+<td>Docker Engine you installed yourself in a WSL distro (Ubuntu with <code>docker-ce</code>, for example)</td>
+<td>That distro under <strong>Docker Engine in WSL</strong></td>
+<td>Pierside on that distro's engine. See <a href="#docker-engine-in-wsl">Docker Engine in WSL</a>.</td>
+</tr>
+<tr>
+<td>Several docker contexts, and Pierside should stay on one of them</td>
+<td>That context by its name under <strong>Docker contexts</strong> (the current one is listed there too)</td>
+<td>Pierside stays on it, whatever <code>docker context use</code> says later.</td>
+</tr>
+<tr>
+<td>Servers you reach over SSH</td>
+<td>Any of the above for the local engine</td>
+<td>Add the servers in Pierside as <a href="../remote-engines/">SSH engines</a> and switch between them in Pierside. Don't choose an <code>ssh://</code> context here: Pierside's backend would then run on the server.</td>
+</tr>
+</tbody>
+</table>
+<p>Not sure? On Windows with Docker Desktop or Rancher Desktop, keep <strong>the docker command's current context</strong>. On Windows with neither, take <strong>Pierside's engine</strong>.</p>
+<p>Each engine has its own backend with its own settings (SSH engines, AI access connections), so switching to another one later starts with empty settings there; switching back finds the old ones again. Pierside's engine can run next to Docker Desktop or Rancher Desktop, but Pierside uses one local engine at a time.</p>
+<h3 id="new-to-docker-windows">New to Docker? (Windows)<a class="headerlink" href="#new-to-docker-windows" title="Permanent link">&para;</a></h3>
+<p>You don't need to install Docker first. Pierside sets up a Docker engine of its own.</p>
+<p><strong>What your computer needs:</strong></p>
+<ul>
+<li>Windows 10 version 22H2 or Windows 11, with current updates. Any edition works, Home included.</li>
+<li><strong>Hyper-V is not needed.</strong> The engine runs in WSL 2 (Windows Subsystem for Linux), which uses Windows' <em>Virtual Machine Platform</em>. Pierside can switch that on for you.</li>
+<li><strong>Virtualization switched on in the computer's firmware.</strong> To check, open <strong>Task Manager → Performance → CPU</strong> and look for <strong>Virtualization: Enabled</strong>. If it says <em>Disabled</em>, switch it on in the BIOS / UEFI settings, where it is usually called <em>Intel Virtualization Technology</em> (VT-x), <em>AMD-V</em> or <em>SVM</em>; see <a href="https://aka.ms/enablevirtualization">Microsoft's guide</a>. Most computers from the last ten years have it on already.</li>
+<li>About 110 MB to download, plus disk space for the images you use.</li>
+</ul>
+<p><strong>Steps:</strong></p>
+<ol>
+<li><a href="#windows">Install the app</a> and start it.</li>
+<li>The start screen opens the list of engines with <strong>Pierside's engine</strong> selected.</li>
+<li>If its line says WSL isn't installed, click <strong>Install WSL…</strong> and allow it when Windows asks. When Windows needs a restart, restart it, then open Pierside again; <strong>Pierside's engine</strong> is still selected.</li>
+<li>Click <strong>Use this engine</strong>. Pierside downloads its engine, starts it and opens its window. Next time this takes a few seconds.</li>
+</ol>
+<p><strong>Your first container:</strong> in <strong>Images</strong>, click <strong>Pull</strong> and enter <code>nginx</code>, then <strong>Run</strong> it with a port such as <code>8080</code>. In <strong>Containers</strong>, click the port to open the page in your browser. The <strong>Terminal</strong> at the bottom of Pierside's window is a Docker console where <code>docker</code> commands work. In Windows' own terminal, use them through WSL: <code>wsl -d pierside-engine docker ps</code>.</p>
+<p>If your organization manages the computer, WSL may be switched off by its policy; the engine's line then says so (see below).</p>
+<h3 id="piersides-own-engine-windows">Pierside's own engine (Windows)<a class="headerlink" href="#piersides-own-engine-windows" title="Permanent link">&para;</a></h3>
+<p>On Windows, Pierside can bring its own Docker engine: a small WSL 2 distro called <code>pierside-engine</code> (Alpine Linux with Docker Engine, Compose and Buildx), used only by Pierside. You don't need Docker Desktop, Rancher Desktop or a <code>docker</code> command on Windows. Choose <strong>Pierside's engine</strong> at the top of the list (<strong>Choose another context</strong> on the start screen, or <strong>About → Local engine → Change…</strong>), then <strong>Use this engine</strong>.</p>
+<ul>
+<li><strong>Choosing it the first time downloads it</strong> (about 110 MB, from the same GitHub release as the app, checked against a checksum the app carries) and sets it up with <code>wsl --import</code>, without administrator rights. The start screen shows the progress.</li>
+<li><strong>It runs while Pierside runs.</strong> Closing the app stops its containers cleanly, as <code>docker stop</code> would; containers with a restart policy come back at the next start. The backend and port forwards also stop with it.</li>
+<li><strong>Your data</strong> (images, containers, volumes) is in the distro's disk, <code>%LOCALAPPDATA%\dev.pierside.desktop\engine\distro\ext4.vhdx</code>. The disk grows as you use it and doesn't shrink by itself when you delete things.</li>
+<li><strong>Updates</strong> come with the app: when a new app version brings a new engine version, the next start downloads it and updates the engine in place. Containers, images and volumes stay.</li>
+<li><strong>About → Pierside's engine</strong> shows its version, how much disk it uses and whether its network rules are in place, and has <strong>Remove…</strong>, which deletes the engine with all its containers, images and volumes. Pierside's own settings live on the engine too (the volume <code>pierside-app-data</code>: SSH engines and their keys, AI access connections, scan results), so they go with it; the backends on your other engines keep theirs.</li>
+<li><strong>Compose, the Docker console and the AI access command</strong> use the engine's own <code>docker</code> command (through <code>wsl.exe -d pierside-engine</code>), as with <a href="#docker-engine-in-wsl">Docker Engine in WSL</a>. Files on your Windows drives appear in it under <code>/mnt/c/…</code>.</li>
+</ul>
+<p><strong>If WSL isn't installed</strong> or not ready, the engine's line says why. When Microsoft's own setup can fix it, <strong>Install WSL…</strong> runs <code>wsl --install --no-distribution</code> (Windows asks for permission first). Windows may then need a restart: do it when it suits you, Pierside never restarts your computer. If virtualization is switched off in the computer's firmware (BIOS / UEFI), or your organization's policy turns WSL off, the line explains that and links to Microsoft's help; Pierside can't change either.</p>
+<p><strong>How it differs from Docker Desktop's engine.</strong> All WSL 2 distros share one network, so the engine keeps out of the way of other engines in WSL (Docker Desktop's, Rancher Desktop's, your own): it uses its own bridge <code>pierside0</code> and its own firewall rules instead of Docker's, and its own address range (a <code>10.x.0.0/16</code> not used by your VPN or network, chosen at the first start and then kept). This means:</p>
+<ul>
+<li>Containers on different Docker networks can't reach each other, <code>--internal</code> networks have no way out, and containers of other engines in WSL can't reach Pierside's, nor the other way round. If another program deletes the engine's firewall rules, the engine puts them back within 30 seconds, and About says when it did.</li>
+<li>A program in a container sees connections to a published port as coming from the engine itself, not from the real client's address.</li>
+<li>Published ports go through Docker's userland proxy, including UDP; publishing a large range of ports costs a process per port.</li>
+<li>IPv6 is off, and <code>--icc=false</code> on a network has no effect.</li>
+<li><strong>Swarm</strong>: Pierside creates the Swarm with data path port 4790, because UDP port 4789 is often already taken in WSL. With <code>docker swarm init</code> of your own, add <code>--data-path-port 4790</code>.</li>
+<li>WSL's memory limit (<code>memory=</code> in <code>%USERPROFILE%\.wslconfig</code>) applies to all WSL distros together. Pierside doesn't change that file.</li>
+</ul>
+<h3 id="docker-engine-in-wsl">Docker Engine in WSL<a class="headerlink" href="#docker-engine-in-wsl" title="Permanent link">&para;</a></h3>
+<p>On Windows, Pierside can use Docker Engine installed directly in a WSL2 distro (for example <code>docker-ce</code> in Ubuntu, without Docker Desktop). Choose the distro under <strong>Docker Engine in WSL</strong> in the list above. Pierside then runs the distro's own <code>docker</code> command through <code>wsl.exe</code>, so Compose files, <code>.env</code> files and registry logins are the distro's. Compose files picked on Windows (<code>C:\…</code> or <code>\\wsl.localhost\&lt;distro&gt;\…</code>) are handed to it as the distro sees them.</p>
+<p>What the distro needs:</p>
+<ul>
+<li><strong>Docker Engine</strong> with its service started at boot: <code>systemd=true</code> under <code>[boot]</code> in <code>/etc/wsl.conf</code>, or start it yourself (<code>sudo service docker start</code>). When it isn't running, the start screen offers <strong>Start Docker in <distro></strong>.</li>
+<li><strong>The distro's default user in the <code>docker</code> group:</strong> <code>sudo usermod -aG docker $USER</code>, then <code>wsl --terminate &lt;distro&gt;</code> in Windows.</li>
+<li><strong>WSL's localhost forwarding</strong>, which is on by default: the app reaches its backend in the distro at <code>localhost</code>. If you switched off <code>localhostForwarding</code> in <code>.wslconfig</code>, switch it on again, or use <code>networkingMode=mirrored</code>.</li>
+</ul>
+<p>WSL stops a distro a few seconds after the last program using it ends, and its Docker Engine, the backend and your containers stop with it. While Pierside is open it keeps the distro running. After you close the app, the backend runs only as long as something else keeps the distro running (an open WSL terminal, for example); the next start brings it back. Port forwards and <a href="../ai-access/">AI access</a> work only while it runs.</p>
+<p>The <a href="../ai-access/">AI access</a> command then starts with <code>wsl.exe -d &lt;distro&gt; --exec docker …</code>, so an assistant on Windows reaches the same engine. An assistant running inside the distro uses the plain <code>docker exec …</code> command instead.</p>
+<p><strong>Your own docker context instead:</strong> if you already reach the distro's engine through a docker context on Windows (<code>ssh://</code> to an SSH server in the distro, for example), you can choose that context like any other. Avoid exposing the engine as <code>tcp://localhost:2375</code> without TLS: every program on your computer could then control it as root.</p>
+<h2 id="updating">Updating<a class="headerlink" href="#updating" title="Permanent link">&para;</a></h2>
+<p>When a newer release exists, the footer shows <strong>Update available</strong>. In <strong>About</strong>, <strong>Update and restart</strong> downloads the new version, installs it and starts it again. The backend follows on that start, and your settings are kept.</p>
+<ul>
+<li>The <strong>.deb</strong> package doesn't update itself: download and install the new package the same way.</li>
+<li>The check for a newer version can be switched off in <strong>About</strong>. The app then never asks for updates either.</li>
+</ul>
+<h2 id="uninstalling">Uninstalling<a class="headerlink" href="#uninstalling" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Windows:</strong> <strong>Settings → Apps → Installed apps → Pierside → Uninstall</strong>. This also removes the start at sign-in. If Pierside's own engine is installed, the uninstaller asks whether to remove it too, with all its containers, images and volumes (with <strong>Delete the application data</strong> ticked, it is removed without asking). An update never removes it. To remove it later: <code>wsl --unregister pierside-engine</code>.</li>
+<li><strong>AppImage:</strong> delete the file.</li>
+<li><strong>.deb:</strong> <code>sudo apt remove pierside</code>.</li>
+</ul>
+<p>On Linux, switch off <strong>Start Pierside when you sign in</strong> before uninstalling, or delete <code>~/.config/autostart/Pierside.desktop</code> afterwards.</p>
+<p>The backend container and its settings stay on the engine. To remove them too, stop the backend first, so that it removes its port forwards and helper containers itself:</p>
+<div class="highlight"><pre><span></span><code>docker<span class="w"> </span>stop<span class="w"> </span>pierside-app
+docker<span class="w"> </span>rm<span class="w"> </span>pierside-app
+docker<span class="w"> </span>volume<span class="w"> </span>rm<span class="w"> </span>pierside-app-data
+</code></pre></div>
+<h2 id="using-the-app-next-to-an-extension">Using the app next to an extension<a class="headerlink" href="#using-the-app-next-to-an-extension" title="Permanent link">&para;</a></h2>
+<p>The app and the extensions can be installed together, on the same engine. Each has its own backend and its own settings: the app's are in <code>pierside-app-data</code>, an extension's in its own volume. Engines, SSH keys and AI access connections you add in one don't appear in the other.</p>
+<h2 id="differences-from-the-extensions">Differences from the extensions<a class="headerlink" href="#differences-from-the-extensions" title="Permanent link">&para;</a></h2>
+<ul>
+<li>There is no <strong>Open in separate window</strong>: the app already is one.</li>
+<li><strong>Compose</strong> commands and the <strong>Docker console</strong> run with your own <code>docker</code> command, as in a terminal.</li>
+<li>On a <strong>rootless</strong> Docker engine, the app mounts that engine's own socket. Features that need root on the engine (helpers for files you can't read, for example) say so instead of working.</li>
+</ul>
+<h2 id="troubleshooting">Troubleshooting<a class="headerlink" href="#troubleshooting" title="Permanent link">&para;</a></h2>
+<p>When the start screen reports a problem, <strong>Copy details</strong> copies everything a bug report needs (the message, the steps so far, the app's version).</p>
+<ul>
+<li><strong>Waiting for the Docker engine</strong> doesn't end: start the engine (the start screen's button, or Rancher Desktop / Docker Desktop yourself), or <strong>Choose another context</strong>. On Linux with Docker Engine: <code>sudo systemctl start docker</code>.</li>
+<li><strong>Your user may not use the Docker socket</strong> (Linux): add yourself to the <code>docker</code> group (<code>sudo usermod -aG docker $USER</code>), log out and in again.</li>
+<li><strong>The Docker engine of context "…" isn't reachable</strong>: the context's settings are wrong or it no longer exists. <strong>Choose another context</strong>, or check <code>docker context ls</code>.</li>
+<li><strong>Docker in WSL: Couldn't download … (<code>docker-credential-…</code>)</strong>: WSL adds Windows' <code>PATH</code> to the distro's, and the distro's <code>docker</code> command then finds a credential helper of a Windows program (Rancher Desktop's, for example) that can't run there. Add <code>appendWindowsPath=false</code> under <code>[interop]</code> in the distro's <code>/etc/wsl.conf</code> and run <code>wsl --terminate &lt;distro&gt;</code>. Your own <code>docker pull</code> in the distro fails the same way until then.</li>
+<li><strong>Pierside's engine: WSL isn't installed / needs the Virtual Machine Platform</strong>: see <a href="#piersides-own-engine-windows">Pierside's own engine</a>. After <strong>Install WSL…</strong> and a restart, choose the engine again.</li>
+<li><strong>Pierside's engine didn't start</strong>: the details show what it said. Its own log: <code>wsl -d pierside-engine cat /var/log/pierside-engine.log</code>. Containers without internet while published ports work: another program removed the engine's firewall rules; they come back within 30 seconds (About shows it).</li>
+<li><strong>Docker in WSL: Pierside's backend doesn't answer</strong>: check that <code>localhostForwarding</code> isn't switched off in <code>.wslconfig</code> (see <a href="#docker-engine-in-wsl">Docker Engine in WSL</a>).</li>
+<li><strong>Couldn't download ghcr.io/hemi131/pierside:…</strong> after an update without internet: <strong>Continue with the installed version</strong> starts the backend you already have; the next start tries the new one again. After an update, the backend image the app no longer uses is removed, unless something else still uses it.</li>
+<li><strong>Pierside's backend doesn't answer</strong>: the details show the last lines of its log. More with <code>docker logs pierside-app</code>.</li>
+</ul>
+<h2 id="open-source-licenses">Open-source licenses<a class="headerlink" href="#open-source-licenses" title="Permanent link">&para;</a></h2>
+<p><strong>About → Open-source licenses</strong> shows the licences of everything the app contains, and of the backend it runs. The same texts are in the <code>licenses</code> folder installed with the app.</p>
+
+
+
+
+
+
+
+  
+  
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../install/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Choose how to run Pierside">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Choose how to run Pierside
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../rancher-desktop/" class="md-footer__link md-footer__link--next" aria-label="Next: Rancher Desktop extension">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Rancher Desktop extension
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  <div class="md-copyright__highlight">
+    Pierside · <a href="https://github.com/Hemi131/Pierside/blob/main/LICENSE">Apache-2.0</a> ·
+    <a href="../privacy/">Privacy and credits</a>
+  </div>
+  Not affiliated with Docker, Inc., SUSE, Microsoft, Anthropic or Cognition. Docker, Docker Desktop, Rancher Desktop, Windows, Claude, Claude Code,
+  Devin and other names are trademarks of their respective owners.
+</div>
+      
+        
+<div class="md-social">
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://github.com/Hemi131/Pierside" target="_blank" rel="noopener" title="github.com" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+    </a>
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://hub.docker.com/r/hemi131/pierside" target="_blank" rel="noopener" title="hub.docker.com" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M349.9 236.3h-66.1v-59.4h66.1zm0-204.3h-66.1v60.7h66.1zm78.2 144.8H362v59.4h66.1zm-156.3-72.1h-66.1v60.1h66.1zm78.1 0h-66.1v60.1h66.1zm276.8 100c-14.4-9.7-47.6-13.2-73.1-8.4-3.3-24-16.7-44.9-41.1-63.7l-14-9.3-9.3 14c-18.4 27.8-23.4 73.6-3.7 103.8-8.7 4.7-25.8 11.1-48.4 10.7H2.4c-8.7 50.8 5.8 116.8 44 162.1 37.1 43.9 92.7 66.2 165.4 66.2 157.4 0 273.9-72.5 328.4-204.2 21.4.4 67.6.1 91.3-45.2 1.5-2.5 6.6-13.2 8.5-17.1zm-511.1-27.9h-66v59.4h66.1v-59.4zm78.1 0h-66.1v59.4h66.1zm78.1 0h-66.1v59.4h66.1zm-78.1-72.1h-66.1v60.1h66.1z"/></svg>
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.top", "navigation.footer", "search.highlight", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
