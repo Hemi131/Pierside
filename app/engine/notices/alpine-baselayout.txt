@@ -1,0 +1,4 @@
+alpine-baselayout 3.8.0-r0
+source: https://salsa.debian.org/md/netbase/-/raw/v6.4/etc/protocols https://salsa.debian.org/md/netbase/-/raw/v6.4/etc/services
+
+(no licence file in its source; the licence named in the list applies, its text is below)

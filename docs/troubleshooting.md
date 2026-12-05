@@ -41,6 +41,10 @@ Include these when you [report a problem](https://github.com/Hemi131/Pierside/is
 
 The app uses the engine your `docker` command uses (`DOCKER_HOST`, or the current docker context), unless you chose another one in Pierside. Start that engine, check that `docker info` works in a terminal, then click **Try again**. If it reaches the wrong engine, click **Choose another context** and pick the right one; this doesn't change your `docker` command's context.
 
+### Windows: Pierside's own engine
+
+If its line on the start screen says WSL isn't installed or not ready, **Install WSL…** runs Microsoft's setup; restart Windows when it suits you, then open Pierside again. If it still says WSL 2 needs virtualization, check **Task Manager → Performance → CPU**: **Virtualization** must say *Enabled*; otherwise switch it on in the computer's BIOS / UEFI (see [New to Docker?](desktop-app.md#new-to-docker-windows)). If it didn't start, or its containers have no internet, see [Desktop app: Troubleshooting](desktop-app.md#troubleshooting). Its limits (client addresses, IPv6, Swarm's port) are in [Pierside's own engine](desktop-app.md#piersides-own-engine-windows).
+
 ### Windows: Docker Engine in WSL
 
 Choose the distro under **Docker Engine in WSL** (**Choose another context** on the start screen, or **About → Local engine → Change…**). If downloads fail with `docker-credential-…`, or the backend doesn't answer, see [Desktop app: Troubleshooting](desktop-app.md#troubleshooting). What the distro needs is in [Docker Engine in WSL](desktop-app.md#docker-engine-in-wsl).

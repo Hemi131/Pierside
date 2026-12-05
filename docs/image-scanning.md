@@ -25,9 +25,19 @@ The first scan on an engine downloads two things there. Pierside asks before it 
 - the scanner image `ghcr.io/aquasecurity/trivy` (about 70 MB), pinned to a version Pierside was tested with;
 - Trivy's vulnerability database, into a volume named `pierside-scan-cache` (about 2 GB on disk). It is refreshed by itself before a scan once it is a day old.
 
-**Update database**, above the Images list and in an image's Vulnerabilities tab, downloads the newest published database to the engine you're on now, whatever the age of the one there. Hover over it to see when that one was built and whether a newer one is out; when one is, the button says **New database out**. To know that, Pierside reads the database's description from ghcr.io (about 1 KB, nothing is downloaded), at most every 30 minutes and only while the Images list or a Vulnerabilities tab is open. On an engine with no database yet, the button asks before the first download, as a first scan does. Until the new one is complete, the old one stays. Then use **Scan again** (or **Scan all**, which rescans outdated results) for results that use it. Trivy publishes a new database every few hours, so an update right after the last one may bring nothing new.
+**Update database**, above the Images list and in an image's Vulnerabilities tab, downloads the newest published database to the engine you're on now, whatever the age of the one there. Hover over it to see when that one was built and whether a newer one is out; when one is, the button says **New database out**. To know that, Pierside reads the database's description from where Trivy downloads it (Google's mirror, mirror.gcr.io, which picks up a new database a little after ghcr.io; about 1 KB, nothing is downloaded), at most every 30 minutes and only while the Images list or a Vulnerabilities tab is open. On an engine with no database yet, the button asks before the first download, as a first scan does. Until the new one is complete, the old one stays. Then use **Scan again** (or **Scan all**, which rescans outdated results) for results that use it. Trivy publishes a new database every few hours, so an update right after the last one may bring nothing new.
 
 The volume is hidden with the extension volumes, kept by **Prune**, and never shared with AI assistants. To free the space, show the extension volumes (Volumes → Filters) and delete it; the next scan downloads the database again.
+
+## Your own registry (a company mirror)
+
+If your engines can't reach ghcr.io and mirror.gcr.io, or shouldn't, point Pierside at a registry that mirrors them, such as Nexus, Artifactory or Harbor. Click the gear button next to **Update database** (**Scanner source**). Leave a field empty to keep the default. Each engine has its own setting: it applies to the engine you're on, so an engine at work can use the company mirror while another keeps the defaults.
+
+- **Database repository:** where the vulnerability database comes from, e.g. `nexus.example.com:8443/aquasec/trivy-db`. Without a tag, `:2` is used (the database's current format). The engine downloads from there, and Pierside checks there whether a newer database is out.
+- **Scanner image repository:** where the scanner image comes from, e.g. `nexus.example.com:8443/aquasecurity/trivy`, without a tag. The engine pulls the exact version Pierside was tested with, by its digest, so the mirror has to serve that image (a proxy of `ghcr.io/aquasecurity/trivy` does). The engine itself pulls it, so it must trust the registry's certificate (or list the registry under `insecure-registries` in its daemon settings).
+- **Skip TLS verification for the database:** for a registry with a company certificate. Trivy's container doesn't know your company's certificate authority; with this on, the database download (Trivy's `--insecure`) and Pierside's check for a newer database don't verify the certificate, and plain HTTP is allowed too. A registry at `localhost` or a private IP address may use plain HTTP even without it.
+
+The registry must allow pulling without a login.
 
 ## How the scan works
 
@@ -38,7 +48,7 @@ Each scan runs in a short-lived container that has no network access and sees th
 
 ## Limits
 
-- **Offline engines:** the first scan on an engine needs it to reach ghcr.io (and Google's mirror of Trivy's database). Later, if the engine can't download a newer database, the scan uses the one it has and says so.
+- **Offline engines:** the first scan on an engine needs it to reach ghcr.io (and Google's mirror of Trivy's database), or [your own registry](#your-own-registry-a-company-mirror). Later, if the engine can't download a newer database, the scan uses the one it has and says so.
 - **Outdated results:** new vulnerabilities are published every day. Counts grey out once the database a scan used is more than a week old (counted from when that database was built, not from the scan); scan again to see what's known now.
 - **Java:** Java archives (`.jar`, `.war`, `.ear`, `.par`, and Jenkins' `.jpi` / `.hpi`) are skipped, so libraries inside them aren't checked; the rest of the image is scanned as usual. A JAR often doesn't say which library and version it holds (shaded or renamed JARs lack Maven's metadata). Trivy recognises those through a second database, an index of Maven Central, which would be another large download on every engine you scan on. Without it, Trivy can't scan an image that has a JAR in it at all, so Pierside leaves them out. To check a Java application's libraries, scan its build (`pom.xml`, Gradle lock files) with your usual tools.
 - **What is found:** packages installed by a package manager (the OS's, pip, npm, gem, Composer, NuGet), and Go and Rust binaries that record their libraries. Software copied into an image by hand isn't recognised.

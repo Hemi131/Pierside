@@ -11,6 +11,8 @@ mod bridge;
 mod docker;
 mod engines;
 mod hostbin;
+mod menu;
+mod own_engine;
 mod settings;
 mod update;
 mod wsl;
@@ -50,6 +52,8 @@ struct Shell {
     cancel: AtomicBool,
     /// The next start runs the backend container's own image (start_installed).
     use_installed: AtomicBool,
+    /// An engine was chosen in this run: a first start goes on to it instead of opening the list.
+    picked: AtomicBool,
     history: Mutex<Vec<Status>>,
     splash: Mutex<Option<Url>>,
     runs: Arc<bridge::Runs>,
@@ -65,6 +69,8 @@ impl Shell {
     /// container in it, systemd or not (verified with WSL 2.6). While the app runs on one, it holds
     /// one session: a `cat` reading a pipe from the app, which ends when the app does (even when it
     /// crashes: the pipe closes). Killing wsl.exe instead would leave its process in the distro.
+    /// Letting go of Pierside's own engine (quit, another engine chosen) stops its dockerd first, so
+    /// its containers stop cleanly instead of dying with the distro.
     fn keep_distro(&self, distro: Option<&str>) {
         let mut k = self.keepalive.lock().unwrap();
         if let Some((d, child)) = k.as_mut() {
@@ -72,7 +78,10 @@ impl Shell {
                 return; // still holding it
             }
         }
-        if let Some((_, mut old)) = k.take() {
+        if let Some((d, mut old)) = k.take() {
+            if d == own_engine::DISTRO && distro != Some(own_engine::DISTRO) {
+                let _ = own_engine::stop();
+            }
             drop(old.stdin.take()); // EOF: its cat ends
             std::thread::spawn(move || {
                 let _ = old.wait();
@@ -130,8 +139,24 @@ fn launch(app: AppHandle) {
             )
         };
         let cancelled = || shell.cancel.load(Ordering::SeqCst);
+        // Until a start has reached the backend once, the first screen is the list of engines; the
+        // start follows the choice made there (and Try again retries it).
+        let config = app.path().app_config_dir().ok();
+        if !shell.picked.load(Ordering::SeqCst) && config.as_deref().is_some_and(settings::first_start) {
+            shell.report(&app, Status::Choose);
+            shell.starting.store(false, Ordering::SeqCst);
+            return;
+        }
         let cli = shell.cli();
-        shell.keep_distro(cli.as_ref().and_then(|c| c.wsl_distro()));
+        match cli.as_ref().and_then(|c| c.wsl_distro()) {
+            // Pierside's own engine may not be installed yet: own_engine::ensure holds it once it is
+            // (and letting go of it here would stop it, on every reconnect).
+            Some(own_engine::DISTRO) => {}
+            d => shell.keep_distro(d),
+        }
+        // No docker CLI on Windows (most often: no Docker at all yet): after the problem, the list
+        // of engines opens by itself with Pierside's own engine; Cancel there shows the problem.
+        let offer_list = cli.is_none() && cfg!(windows) && !matches!(docker::choice(), docker::Choice::Wsl(_)) && wsl::exe().is_some();
         let result = match &cli {
             None if matches!(docker::choice(), docker::Choice::Wsl(_)) => Err(backend::Problem {
                 title: "WSL isn't available".into(),
@@ -143,7 +168,9 @@ fn launch(app: AppHandle) {
                 title: "The docker CLI wasn't found".into(),
                 detail: "Pierside looked for docker.exe on the PATH and where Rancher Desktop and Docker Desktop install it.".into(),
                 hint: Some(
-                    if wsl::exe().is_some() {
+                    if wsl::exe().is_some() && own_engine::rootfs().is_some() {
+                        "Use Pierside's own engine (Choose another context: it needs only WSL2), or install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, then try again."
+                    } else if wsl::exe().is_some() {
                         "Install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, or use Docker Engine in a WSL distro (Choose another context), then try again."
                     } else {
                         "Install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, then try again."
@@ -152,6 +179,13 @@ fn launch(app: AppHandle) {
                 ),
                 installed: None,
             }),
+            // Pierside's own: installed, updated and started here; then like any WSL engine.
+            Some(dk) if own_engine::is_own_cli(dk) => own_engine::ensure(
+                &|s| report(backend::Event::Step(s)),
+                &cancelled,
+                &|| shell.keep_distro(Some(own_engine::DISTRO)),
+            )
+            .and_then(|()| backend::ensure(dk, &shell.image, shell.use_installed.swap(false, Ordering::SeqCst), &report, &cancelled)),
             Some(dk) => match wsl::check_docker(dk) {
                 Err(e) => Err(backend::Problem {
                     title: format!("Docker Engine wasn't found in the WSL distro \"{}\"", dk.wsl_distro().unwrap_or_default()),
@@ -170,6 +204,9 @@ fn launch(app: AppHandle) {
         });
         match opened {
             Ok((_b, url)) => {
+                if let Some(dir) = &config {
+                    settings::mark_started(dir);
+                }
                 shell.report(&app, Status::Ready);
                 if let (Some(w), Ok(url)) = (app.get_webview_window("main"), url.parse::<Url>()) {
                     let _ = w.navigate(url);
@@ -177,7 +214,12 @@ fn launch(app: AppHandle) {
             }
             // Cancelled: whoever cancelled starts again.
             Err(_) if cancelled() => {}
-            Err(p) => shell.report(&app, Status::Failed(p)),
+            Err(p) => {
+                shell.report(&app, Status::Failed(p));
+                if offer_list {
+                    shell.report(&app, Status::Choose);
+                }
+            }
         }
         shell.starting.store(false, Ordering::SeqCst);
     });
@@ -215,7 +257,10 @@ fn start_installed(app: AppHandle, shell: State<'_, Shell>) {
 #[tauri::command]
 async fn contexts(app: AppHandle) -> Result<settings::Contexts, String> {
     let docker = app.state::<Shell>().docker.clone();
-    tauri::async_runtime::spawn_blocking(move || settings::contexts(docker.as_deref())).await.map_err(|e| e.to_string())
+    let mut c = tauri::async_runtime::spawn_blocking(move || settings::contexts(docker.as_deref())).await.map_err(|e| e.to_string())?;
+    c.first_start = !app.state::<Shell>().picked.load(Ordering::SeqCst)
+        && app.path().app_config_dir().is_ok_and(|d| settings::load(&d).started_once == Some(false));
+    Ok(c)
 }
 
 /// Use this context from now on (None: the CLI's own), and start again on it. Only the app's
@@ -244,12 +289,40 @@ async fn use_wsl(app: AppHandle, distro: String) -> Result<(), String> {
     choose(app, docker::Choice::Wsl(found.name))
 }
 
-fn choose(app: AppHandle, c: docker::Choice) -> Result<(), String> {
+/// Use Pierside's own engine from now on: the start installs it first when it isn't there (the
+/// start screen said how much it downloads before this was pressed).
+#[tauri::command]
+fn use_own_engine(app: AppHandle) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Pierside's own engine is for Windows".into());
+    }
+    choose(app, docker::Choice::Wsl(own_engine::DISTRO.into()))
+}
+
+/// Install WSL (Microsoft's `wsl --install --no-distribution`; Windows asks for permission). true:
+/// Windows has to restart before WSL works, which the start screen says; Pierside never restarts it.
+/// It was asked for Pierside's engine, so that becomes the choice: the next start (after the
+/// restart) sets the engine up without asking again.
+#[tauri::command]
+async fn install_wsl(app: AppHandle) -> Result<bool, String> {
+    let restart = tauri::async_runtime::spawn_blocking(own_engine::install_wsl).await.map_err(|e| e.to_string())??;
+    save_choice(&app, docker::Choice::Wsl(own_engine::DISTRO.into()))?;
+    Ok(restart)
+}
+
+/// Remember the engine to use (settings.json) and use it from the next start on.
+fn save_choice(app: &AppHandle, c: docker::Choice) -> Result<(), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let mut s = settings::load(&dir);
     s.set(&c);
     settings::save(&dir, &s)?;
     docker::set_choice(c);
+    app.state::<Shell>().picked.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+fn choose(app: AppHandle, c: docker::Choice) -> Result<(), String> {
+    save_choice(&app, c)?;
     restart(app);
     Ok(())
 }
@@ -296,6 +369,60 @@ fn engine_prefix(choice: &docker::Choice, docker_host: bool) -> Vec<String> {
         docker::Choice::Context(_) => vec!["docker"],
     };
     v.into_iter().map(String::from).collect()
+}
+
+/// About → Pierside's engine: installed, running, version, disk, network rules.
+#[tauri::command]
+async fn own_engine_status() -> Result<own_engine::Status, String> {
+    tauri::async_runtime::spawn_blocking(own_engine::status).await.map_err(|e| e.to_string())
+}
+
+/// About → Remove Pierside's engine (the UI asked first): deletes it with all its containers, images
+/// and volumes. When the app uses it, the UI runs on it: the window goes back to the start screen,
+/// which shows the removal and then the list of engines.
+#[tauri::command]
+async fn own_engine_remove(app: AppHandle) -> Result<(), String> {
+    if !own_engine::is_own(&docker::choice()) {
+        return tauri::async_runtime::spawn_blocking(own_engine::remove).await.map_err(|e| e.to_string())?;
+    }
+    let shell = app.state::<Shell>();
+    {
+        let mut h = shell.history.lock().unwrap();
+        h.clear();
+        h.push(Status::Step(backend::Step { text: "Removing Pierside's engine".into(), detail: None }));
+    }
+    shell.port.store(0, Ordering::SeqCst);
+    if let (Some(w), Some(url)) = (app.get_webview_window("main"), shell.splash.lock().unwrap().clone()) {
+        let _ = w.navigate(url);
+    }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let shell = app2.state::<Shell>();
+        shell.keep_distro(None); // stops it cleanly
+        let done = own_engine::remove().and_then(|()| {
+            let dir = app2.path().app_config_dir().map_err(|e| e.to_string())?;
+            let mut s = settings::load(&dir);
+            s.set(&docker::Choice::Context(None));
+            settings::save(&dir, &s)?;
+            docker::set_choice(docker::Choice::Context(None));
+            Ok(())
+        });
+        shell.history.lock().unwrap().clear();
+        shell.report(
+            &app2,
+            match done {
+                Ok(()) => Status::Choose,
+                Err(e) => Status::Failed(backend::Problem {
+                    title: "Pierside's engine couldn't be removed".into(),
+                    detail: e,
+                    hint: Some("Try again from About, or remove it in a terminal: wsl --unregister pierside-engine".into()),
+                    installed: None,
+                }),
+            },
+        );
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// The session ended (the backend restarted, so its token changed): back to the start screen,
@@ -411,6 +538,58 @@ const PROBE: &str = r#"
 })();
 "#;
 
+/// Run on every page the window loads (the start screen and the UI): the window is an app, not a
+/// browser. No browser menu on right click, except in text fields, editors and on selected text
+/// (cut / copy / paste); no Print / Save page (Ctrl+P, Ctrl+S) unless the page used the key itself;
+/// Back / Forward (Alt+arrows, the browser keys, the mouse's side buttons) only between the UI's own
+/// pages (hash routes), never onto the start screen. `navigation.entries()` lists only the run of
+/// same-origin entries around the current one, and the start screen is another origin, so its ends
+/// are the UI's ends. Without the Navigation API (WebKitGTK), and on the start screen, never.
+const WINDOW_SCRIPT: &str = r#"
+(() => {
+  const editable = (t) => {
+    const el = t instanceof Element ? t : t && t.parentElement;
+    if (!el) return false;
+    const field = el.closest('input, textarea');
+    if (field) return !field.disabled && !field.readOnly;
+    return !!el.isContentEditable;
+  };
+  const selected = () => {
+    const s = window.getSelection();
+    return !!s && !s.isCollapsed && s.toString().length > 0;
+  };
+  window.addEventListener('contextmenu', (e) => {
+    if (e.defaultPrevented || editable(e.target) || selected()) return;
+    e.preventDefault();
+  });
+  const inUi = () => location.host !== 'tauri.localhost' && location.protocol !== 'tauri:';
+  // May the window go one step back (-1) or forward (+1)?
+  const mayGo = (step) => {
+    const nav = window.navigation;
+    if (!inUi() || !nav || !nav.currentEntry) return false;
+    const i = nav.currentEntry.index;
+    return step < 0 ? i > 0 : i >= 0 && i < nav.entries().length - 1;
+  };
+  window.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented) return;
+    const k = (e.key || '').toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (k === 'p' || k === 's')) {
+      e.preventDefault();
+      return;
+    }
+    let step = 0;
+    if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) step = e.key === 'ArrowLeft' ? -1 : 1;
+    else if (e.key === 'BrowserBack' || e.key === 'BrowserForward') step = e.key === 'BrowserBack' ? -1 : 1;
+    if (step && !mayGo(step)) e.preventDefault();
+  });
+  const sideButton = (e) => {
+    if ((e.button === 3 || e.button === 4) && !mayGo(e.button === 3 ? -1 : 1)) e.preventDefault();
+  };
+  window.addEventListener('mousedown', sideButton, true);
+  window.addEventListener('mouseup', sideButton, true);
+})();
+"#;
+
 /// Only the start screen and the backend's own address stay in the window.
 fn allowed_in_window(url: &Url, port: u16) -> bool {
     match url.scheme() {
@@ -441,6 +620,7 @@ pub fn run() {
         starting: AtomicBool::new(false),
         cancel: AtomicBool::new(false),
         use_installed: AtomicBool::new(false),
+        picked: AtomicBool::new(false),
         history: Mutex::new(Vec::new()),
         splash: Mutex::new(None),
         runs: Arc::new(bridge::Runs::default()),
@@ -468,6 +648,10 @@ pub fn run() {
             contexts,
             use_context,
             use_wsl,
+            use_own_engine,
+            install_wsl,
+            own_engine_status,
+            own_engine_remove,
             choose_context,
             app_engine,
             reconnect,
@@ -489,6 +673,10 @@ pub fn run() {
                 .title("Pierside")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(900.0, 600.0)
+                .initialization_script(WINDOW_SCRIPT)
+                // Reading the clipboard (the terminals' paste, the editor's) without WebView2 asking for
+                // permission once per run. Only our own pages stay in the window (allowed_in_window).
+                .enable_clipboard_access()
                 .on_navigation(move |url| {
                     if allowed_in_window(url, port.load(Ordering::SeqCst)) {
                         return true;
@@ -519,6 +707,7 @@ pub fn run() {
                 })
                 .visible(false)
                 .build()?;
+            menu::only_editing_items(&w);
             let stored = app.path().app_config_dir().map(|dir| settings::load(&dir)).unwrap_or_default();
             // Hidden until the saved size and place are applied, so it doesn't open at the default and jump.
             let _ = w.restore_state(window_flags());
@@ -528,6 +717,10 @@ pub fn run() {
             }
             let _ = w.show();
             docker::set_choice(stored.choice());
+            // %LOCALAPPDATA%\<identifier>\engine: Pierside's own engine (its disk, download, record).
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                own_engine::set_dir(dir.join("engine"));
+            }
             let version = app.package_info().version.to_string();
             std::thread::spawn(move || autostart::refresh(&version));
             launch(app.handle().clone());
@@ -537,7 +730,8 @@ pub fn run() {
         .expect("error while building Pierside");
     app.run(|app, event| {
         if let RunEvent::Exit = event {
-            // The backend container keeps running; docker commands started from the UI don't.
+            // The backend container keeps running (except on Pierside's own engine, which stops with
+            // the app: keep_distro); docker commands started from the UI don't.
             app.state::<Shell>().runs.kill_all();
             app.state::<Shell>().keep_distro(None);
         }

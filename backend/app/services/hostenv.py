@@ -127,7 +127,10 @@ def origin_regex() -> str:
 
 # ---- what the local engine is ------------------------------------------------------------------------
 
-ENGINES = ("rancher", "docker-desktop", "wsl", "other")
+# The daemon label of Pierside's own engine (app/engine/daemon.json).
+OWN_ENGINE_LABEL = "com.pierside.engine"
+
+ENGINES = ("rancher", "docker-desktop", "pierside", "wsl", "other")
 _engine: str = "rancher" if HOST == "rancher-extension" else "other"
 _detected = False
 
@@ -141,6 +144,9 @@ def classify_engine(info: dict) -> str | None:
     # Windows: "Rancher Desktop WSL Distribution" (verified); macOS/Linux: Lima VM "lima-rancher-desktop".
     if "rancher desktop" in os_name or "rancher-desktop" in name:
         return "rancher"
+    # Pierside's own engine (the app's WSL2 distro, app/engine/daemon.json): a daemon label of its own.
+    if any(str(label).startswith(f"{OWN_ENGINE_LABEL}=") for label in info.get("Labels") or []):
+        return "pierside"
     # Docker Engine installed in a WSL2 distro (Rancher's and Docker Desktop's run on WSL2 too, so they
     # are told apart above): "6.6.87.2-microsoft-standard-WSL2" (verified).
     if "microsoft-standard-wsl2" in str(info.get("KernelVersion") or "").lower():
@@ -184,7 +190,7 @@ async def detect_local_engine(url: str = "unix:///var/run/docker.sock", timeout:
         await docker.close()
 
 
-_LOCAL_NAMES = {"rancher": "Local (Rancher Desktop)", "docker-desktop": "Local (Docker Desktop)", "wsl": "Local (Docker in WSL)", "other": "Local engine"}
+_LOCAL_NAMES = {"rancher": "Local (Rancher Desktop)", "docker-desktop": "Local (Docker Desktop)", "wsl": "Local (Docker in WSL)", "pierside": "Local (Pierside's engine)", "other": "Local engine"}
 
 
 def local_engine_name() -> str:
@@ -210,14 +216,14 @@ _WIN_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 def engine_path(p: str) -> str:
     r"""A Windows path as the local engine sees it; anything else unchanged.
 
-    Rancher (WSL) and Docker Engine in a WSL distro expose Windows drives at /mnt/<drive> (WSL's
+    Rancher (WSL), Docker Engine in a WSL distro and Pierside's own engine expose Windows drives at /mnt/<drive> (WSL's
     default automount root): 'C:\x\y' -> '/mnt/c/x/y'. Docker Desktop's API takes Windows paths itself,
     so they are left alone there (not verified yet: the Docker Desktop work checks it), and so is any
     other engine's.
     """
     p = p.strip()
     m = _WIN_PATH.match(p)
-    if not m or _engine not in ("rancher", "wsl"):
+    if not m or _engine not in ("rancher", "wsl", "pierside"):
         return p
     return f"/mnt/{m.group(1).lower()}/" + m.group(2).replace("\\", "/")
 

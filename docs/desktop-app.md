@@ -1,6 +1,6 @@
 # Desktop app (Windows, Linux)
 
-The recommended way to run Pierside: a program of its own that works with the Docker engine you already have, whether that's Rancher Desktop, Docker Desktop, or Docker Engine on Linux or in WSL. It has the same features as the [extensions](install.md), in its own window, and it updates itself.
+The recommended way to run Pierside: a program of its own that works with the Docker engine you already have, whether that's Rancher Desktop, Docker Desktop, or Docker Engine on Linux or in WSL. On Windows it can also bring [its own engine](#piersides-own-engine-windows), so you need nothing else. It has the same features as the [extensions](install.md), in its own window, and it updates itself.
 
 macOS isn't available yet; there, use the [Rancher Desktop](rancher-desktop.md) or [Docker Desktop](docker-desktop.md) extension.
 
@@ -8,6 +8,7 @@ macOS isn't available yet; there, use the [Rancher Desktop](rancher-desktop.md) 
 
 - **Windows 10 or 11** (x64). WebView2 is part of Windows; on older systems the installer adds it.
 - **Linux** (x86_64) with WebKitGTK 4.1, which current Ubuntu, Debian, Fedora and openSUSE releases have.
+- On Windows, **Pierside's own engine** needs only WSL 2 (see [Pierside's own engine](#piersides-own-engine-windows)). Otherwise:
 - A running Docker engine with the `docker` command available:
   - Rancher Desktop with **dockerd (moby)** (containerd isn't supported), or
   - Docker Desktop, or
@@ -49,7 +50,7 @@ See [Building from source](building.md#desktop-app); on Linux, `./app/build-linu
 
 ## First start: which engine it uses
 
-When it opens, the app:
+The first time, the app opens with the list of engines (see [Which engine to choose](#which-engine-to-choose)), the usual choice already selected: the docker command's current context, or Pierside's own engine on Windows without Docker. Click **Use this engine**. Until a start has worked once, the list comes first each time. After that, the app:
 
 1. uses the engine your `docker` command uses: `DOCKER_HOST` if set, otherwise the current docker context (`docker context show`), unless you chose another context in Pierside (see below);
 2. starts Pierside's backend there as the container **`pierside-app`**, with its settings, engines and SSH keys in the volume **`pierside-app-data`** (the first start downloads the backend image and shows its progress);
@@ -61,7 +62,70 @@ The backend keeps running after you close the window, so the next start takes a 
 
 **The engine isn't running yet** (for example Pierside starts at sign-in before Rancher Desktop or Docker Desktop): the start screen waits and goes on by itself as soon as the engine answers. When Rancher Desktop or Docker Desktop is installed and serves the current context, it offers a button to start it.
 
-**Another local engine:** **Choose another context** on the start screen (shown while it waits for the engine or after a problem), or **About → Local engine → Change…**, lists your docker contexts and, on Windows, the WSL distros with Docker Engine installed. The choice is Pierside's own: your `docker` command keeps its current context. `DOCKER_HOST`, when set, still wins over any context. Each engine has its own backend with its own settings. With a context chosen in Pierside, the [AI access](ai-access.md) command names it (`docker --context <name> exec …`) so the assistant reaches the same engine. Remote servers don't need a context: add them in Pierside as [SSH engines](remote-engines.md).
+**No Docker on Windows yet:** the list selects **Pierside's engine**; see [New to Docker?](#new-to-docker-windows). If the docker command goes missing later, the list opens by itself again.
+
+**Another local engine:** **Choose another context** on the start screen (shown while it waits for the engine or after a problem), or **About → Local engine → Change…**, lists your docker contexts and, on Windows, Pierside's own engine and the WSL distros with Docker Engine installed. The choice is Pierside's own: your `docker` command keeps its current context. `DOCKER_HOST`, when set, still wins over any context. Each engine has its own backend with its own settings. With a context chosen in Pierside, the [AI access](ai-access.md) command names it (`docker --context <name> exec …`) so the assistant reaches the same engine. Remote servers don't need a context: add them in Pierside as [SSH engines](remote-engines.md).
+
+### Which engine to choose
+
+The start screen's list (the first screen at the first start; later **Choose another context**, or **About → Local engine → Change…**) puts the two usual choices first, under **Recommended**:
+
+| You have | Choose | What you get |
+|---|---|---|
+| Docker Desktop or Rancher Desktop (dockerd) | **The docker command's current context** | Pierside on the engine you already use, with all your containers, images and volumes. It follows `docker context use`. |
+| Linux with Docker Engine | **The docker command's current context** | The same, on your system's Docker Engine. |
+| Windows without Docker Desktop or Rancher Desktop, or you'd like Pierside to have its own engine | **Pierside's engine** | A Docker engine just for Pierside, set up by Pierside and running while it runs. See [Pierside's own engine](#piersides-own-engine-windows). |
+| Docker Engine you installed yourself in a WSL distro (Ubuntu with `docker-ce`, for example) | That distro under **Docker Engine in WSL** | Pierside on that distro's engine. See [Docker Engine in WSL](#docker-engine-in-wsl). |
+| Several docker contexts, and Pierside should stay on one of them | That context by its name under **Docker contexts** (the current one is listed there too) | Pierside stays on it, whatever `docker context use` says later. |
+| Servers you reach over SSH | Any of the above for the local engine | Add the servers in Pierside as [SSH engines](remote-engines.md) and switch between them in Pierside. Don't choose an `ssh://` context here: Pierside's backend would then run on the server. |
+
+Not sure? On Windows with Docker Desktop or Rancher Desktop, keep **the docker command's current context**. On Windows with neither, take **Pierside's engine**.
+
+Each engine has its own backend with its own settings (SSH engines, AI access connections), so switching to another one later starts with empty settings there; switching back finds the old ones again. Pierside's engine can run next to Docker Desktop or Rancher Desktop, but Pierside uses one local engine at a time.
+
+### New to Docker? (Windows)
+
+You don't need to install Docker first. Pierside sets up a Docker engine of its own.
+
+**What your computer needs:**
+
+- Windows 10 version 22H2 or Windows 11, with current updates. Any edition works, Home included.
+- **Hyper-V is not needed.** The engine runs in WSL 2 (Windows Subsystem for Linux), which uses Windows' *Virtual Machine Platform*. Pierside can switch that on for you.
+- **Virtualization switched on in the computer's firmware.** To check, open **Task Manager → Performance → CPU** and look for **Virtualization: Enabled**. If it says *Disabled*, switch it on in the BIOS / UEFI settings, where it is usually called *Intel Virtualization Technology* (VT-x), *AMD-V* or *SVM*; see [Microsoft's guide](https://aka.ms/enablevirtualization). Most computers from the last ten years have it on already.
+- About 110 MB to download, plus disk space for the images you use.
+
+**Steps:**
+
+1. [Install the app](#windows) and start it.
+2. The start screen opens the list of engines with **Pierside's engine** selected.
+3. If its line says WSL isn't installed, click **Install WSL…** and allow it when Windows asks. When Windows needs a restart, restart it, then open Pierside again; **Pierside's engine** is still selected.
+4. Click **Use this engine**. Pierside downloads its engine, starts it and opens its window. Next time this takes a few seconds.
+
+**Your first container:** in **Images**, click **Pull** and enter `nginx`, then **Run** it with a port such as `8080`. In **Containers**, click the port to open the page in your browser. The **Terminal** at the bottom of Pierside's window is a Docker console where `docker` commands work. In Windows' own terminal, use them through WSL: `wsl -d pierside-engine docker ps`.
+
+If your organization manages the computer, WSL may be switched off by its policy; the engine's line then says so (see below).
+
+### Pierside's own engine (Windows)
+
+On Windows, Pierside can bring its own Docker engine: a small WSL 2 distro called `pierside-engine` (Alpine Linux with Docker Engine, Compose and Buildx), used only by Pierside. You don't need Docker Desktop, Rancher Desktop or a `docker` command on Windows. Choose **Pierside's engine** at the top of the list (**Choose another context** on the start screen, or **About → Local engine → Change…**), then **Use this engine**.
+
+- **Choosing it the first time downloads it** (about 110 MB, from the same GitHub release as the app, checked against a checksum the app carries) and sets it up with `wsl --import`, without administrator rights. The start screen shows the progress.
+- **It runs while Pierside runs.** Closing the app stops its containers cleanly, as `docker stop` would; containers with a restart policy come back at the next start. The backend and port forwards also stop with it.
+- **Your data** (images, containers, volumes) is in the distro's disk, `%LOCALAPPDATA%\dev.pierside.desktop\engine\distro\ext4.vhdx`. The disk grows as you use it and doesn't shrink by itself when you delete things.
+- **Updates** come with the app: when a new app version brings a new engine version, the next start downloads it and updates the engine in place. Containers, images and volumes stay.
+- **About → Pierside's engine** shows its version, how much disk it uses and whether its network rules are in place, and has **Remove…**, which deletes the engine with all its containers, images and volumes. Pierside's own settings live on the engine too (the volume `pierside-app-data`: SSH engines and their keys, AI access connections, scan results), so they go with it; the backends on your other engines keep theirs.
+- **Compose, the Docker console and the AI access command** use the engine's own `docker` command (through `wsl.exe -d pierside-engine`), as with [Docker Engine in WSL](#docker-engine-in-wsl). Files on your Windows drives appear in it under `/mnt/c/…`.
+
+**If WSL isn't installed** or not ready, the engine's line says why. When Microsoft's own setup can fix it, **Install WSL…** runs `wsl --install --no-distribution` (Windows asks for permission first). Windows may then need a restart: do it when it suits you, Pierside never restarts your computer. If virtualization is switched off in the computer's firmware (BIOS / UEFI), or your organization's policy turns WSL off, the line explains that and links to Microsoft's help; Pierside can't change either.
+
+**How it differs from Docker Desktop's engine.** All WSL 2 distros share one network, so the engine keeps out of the way of other engines in WSL (Docker Desktop's, Rancher Desktop's, your own): it uses its own bridge `pierside0` and its own firewall rules instead of Docker's, and its own address range (a `10.x.0.0/16` not used by your VPN or network, chosen at the first start and then kept). This means:
+
+- Containers on different Docker networks can't reach each other, `--internal` networks have no way out, and containers of other engines in WSL can't reach Pierside's, nor the other way round. If another program deletes the engine's firewall rules, the engine puts them back within 30 seconds, and About says when it did.
+- A program in a container sees connections to a published port as coming from the engine itself, not from the real client's address.
+- Published ports go through Docker's userland proxy, including UDP; publishing a large range of ports costs a process per port.
+- IPv6 is off, and `--icc=false` on a network has no effect.
+- **Swarm**: Pierside creates the Swarm with data path port 4790, because UDP port 4789 is often already taken in WSL. With `docker swarm init` of your own, add `--data-path-port 4790`.
+- WSL's memory limit (`memory=` in `%USERPROFILE%\.wslconfig`) applies to all WSL distros together. Pierside doesn't change that file.
 
 ### Docker Engine in WSL
 
@@ -88,7 +152,7 @@ When a newer release exists, the footer shows **Update available**. In **About**
 
 ## Uninstalling
 
-- **Windows:** **Settings → Apps → Installed apps → Pierside → Uninstall**. This also removes the start at sign-in.
+- **Windows:** **Settings → Apps → Installed apps → Pierside → Uninstall**. This also removes the start at sign-in. If Pierside's own engine is installed, the uninstaller asks whether to remove it too, with all its containers, images and volumes (with **Delete the application data** ticked, it is removed without asking). An update never removes it. To remove it later: `wsl --unregister pierside-engine`.
 - **AppImage:** delete the file.
 - **.deb:** `sudo apt remove pierside`.
 
@@ -120,6 +184,8 @@ When the start screen reports a problem, **Copy details** copies everything a bu
 - **Your user may not use the Docker socket** (Linux): add yourself to the `docker` group (`sudo usermod -aG docker $USER`), log out and in again.
 - **The Docker engine of context "…" isn't reachable**: the context's settings are wrong or it no longer exists. **Choose another context**, or check `docker context ls`.
 - **Docker in WSL: Couldn't download … (`docker-credential-…`)**: WSL adds Windows' `PATH` to the distro's, and the distro's `docker` command then finds a credential helper of a Windows program (Rancher Desktop's, for example) that can't run there. Add `appendWindowsPath=false` under `[interop]` in the distro's `/etc/wsl.conf` and run `wsl --terminate <distro>`. Your own `docker pull` in the distro fails the same way until then.
+- **Pierside's engine: WSL isn't installed / needs the Virtual Machine Platform**: see [Pierside's own engine](#piersides-own-engine-windows). After **Install WSL…** and a restart, choose the engine again.
+- **Pierside's engine didn't start**: the details show what it said. Its own log: `wsl -d pierside-engine cat /var/log/pierside-engine.log`. Containers without internet while published ports work: another program removed the engine's firewall rules; they come back within 30 seconds (About shows it).
 - **Docker in WSL: Pierside's backend doesn't answer**: check that `localhostForwarding` isn't switched off in `.wslconfig` (see [Docker Engine in WSL](#docker-engine-in-wsl)).
 - **Couldn't download ghcr.io/hemi131/pierside:…** after an update without internet: **Continue with the installed version** starts the backend you already have; the next start tries the new one again. After an update, the backend image the app no longer uses is removed, unless something else still uses it.
 - **Pierside's backend doesn't answer**: the details show the last lines of its log. More with `docker logs pierside-app`.

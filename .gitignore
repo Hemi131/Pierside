@@ -57,3 +57,7 @@ desktop.ini
 *.log
 npm-debug.log*
 app/src-tauri/licenses/
+# Pierside's own engine (make engine-rootfs)
+app/engine/out/
+# The engine packages' sources (make engine-notices; CI attaches them to each release)
+app/engine/sources/

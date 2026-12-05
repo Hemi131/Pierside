@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, field_validator
 
 from app.services import containers as containers_svc
-from app.services import docker_client
+from app.services import docker_client, scanner
 from app.services.mcp_access import clients as mcp_clients, profiles as mcp_profiles
 from app.services.engines import LOCAL_ID, EngineConfig, EngineError, engines, probe, server_host_key
 from app.services.helper import forget_helpers, remove_all_helpers
@@ -147,6 +147,7 @@ async def remove_engine(engine_id: str):
     mcp_profiles.forget_engine(engine_id)  # and the AI access connections set up for it
     await mcp_clients.drop(engine_id)
     await watch.forget(engine_id)  # and its background watching
+    scanner.forget_engine(engine_id)  # and where its scanner came from
     return {"ok": True}
 
 

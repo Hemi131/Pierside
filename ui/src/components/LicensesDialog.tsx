@@ -20,10 +20,11 @@ const APP_TITLES: Record<string, string> = {
   "app.txt": "Rust crates compiled into the app",
   "webview2.txt": "Microsoft Edge WebView2 loader",
   "linux-libraries.txt": "Libraries bundled in the AppImage",
+  "engine.txt": "Pierside's own engine (Alpine packages)",
   LICENSE: "Pierside (Apache-2.0)",
   NOTICE: "Pierside NOTICE",
 };
-const APP_ORDER = ["app.txt", "webview2.txt", "linux-libraries.txt", "LICENSE", "NOTICE"];
+const APP_ORDER = ["app.txt", "webview2.txt", "linux-libraries.txt", "engine.txt", "LICENSE", "NOTICE"];
 
 export function LicensesDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { toast } = useFeedback();

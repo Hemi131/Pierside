@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { Button, CircularProgress, Tooltip } from "@mui/material";
+import { Button, CircularProgress, IconButton, Tooltip } from "@mui/material";
 import UpdateIcon from "@mui/icons-material/Update";
+import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
+import { ScannerSourceDialog } from "./ScannerSourceDialog";
 import { api } from "../../api/ddclient";
 import { activeDatabaseJob, cancelScans, getDatabaseState, PHASE_LABEL, updateDatabase, useScanJobs, type DatabaseState, type ScannerState } from "../../api/scans";
 import { useFeedback } from "../../components/Feedback";
@@ -20,6 +22,8 @@ export function UpdateDatabaseButton() {
   const where = active?.name ?? "this engine";
   const job = activeDatabaseJob(useScanJobs(), engineId);
   const [state, setState] = useState<DatabaseState | null>(null);
+  const [sourceOpen, setSourceOpen] = useState(false);
+  const [reload, setReload] = useState(0);
   useEffect(() => {
     if (job) return; // read again once the update is over
     let live = true;
@@ -28,7 +32,25 @@ export function UpdateDatabaseButton() {
       .then((d) => live && setState(d))
       .catch(() => live && setState(null));
     return () => void (live = false);
-  }, [job, engineId]);
+  }, [job, engineId, reload]);
+
+  const sourceButton = (
+    <>
+      <Tooltip title={`Scanner source: where ${where} gets Trivy and its database from (e.g. a company mirror)`}>
+        <IconButton onClick={() => setSourceOpen(true)} aria-label="Scanner source">
+          <SettingsOutlinedIcon fontSize="small" />
+        </IconButton>
+      </Tooltip>
+      <ScannerSourceDialog
+        open={sourceOpen}
+        engineId={engineId}
+        onClose={() => {
+          setSourceOpen(false);
+          setReload((n) => n + 1);
+        }}
+      />
+    </>
+  );
 
   const update = async () => {
     try {
@@ -54,11 +76,14 @@ export function UpdateDatabaseButton() {
 
   if (job) {
     return (
-      <Tooltip title={`${PHASE_LABEL[job.phase]} on ${job.engineName}… Click to cancel; the database there stays as it was.`}>
-        <Button variant="outlined" startIcon={<CircularProgress size={14} />} onClick={() => void cancelScans(job.id)}>
-          Cancel update
-        </Button>
-      </Tooltip>
+      <>
+        <Tooltip title={`${PHASE_LABEL[job.phase]} on ${job.engineName}… Click to cancel; the database there stays as it was.`}>
+          <Button variant="outlined" startIcon={<CircularProgress size={14} />} onClick={() => void cancelScans(job.id)}>
+            Cancel update
+          </Button>
+        </Tooltip>
+        {sourceButton}
+      </>
     );
   }
   const info = state?.database;
@@ -71,7 +96,7 @@ export function UpdateDatabaseButton() {
         ? "Couldn't check whether a newer one is out."
         : newer
           ? `A newer one is out: built ${relativeTime(state.published)}.`
-          : `It is the newest published one (checked ${relativeTime(state.publishedCheckedAt)}).`;
+          : `It is the newest ${state.source ? `on ${state.source}` : "published one"} (checked ${relativeTime(state.publishedCheckedAt)}).`;
   const tip = !state
     ? `Download the newest vulnerability database to ${where} now.`
     : info
@@ -79,10 +104,13 @@ export function UpdateDatabaseButton() {
       "It is refreshed by itself before a scan once it is a day old; this downloads the newest published one now."
     : `${where} has no vulnerability database yet. This downloads it now; a first scan does too.`;
   return (
-    <Tooltip title={tip}>
-      <Button variant={newer ? "contained" : "outlined"} color={newer ? "warning" : "primary"} startIcon={<UpdateIcon />} onClick={() => void update()}>
-        {newer ? "New database out" : "Update database"}
-      </Button>
-    </Tooltip>
+    <>
+      <Tooltip title={tip}>
+        <Button variant={newer ? "contained" : "outlined"} color={newer ? "warning" : "primary"} startIcon={<UpdateIcon />} onClick={() => void update()}>
+          {newer ? "New database out" : "Update database"}
+        </Button>
+      </Tooltip>
+      {sourceButton}
+    </>
   );
 }

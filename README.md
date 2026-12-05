@@ -4,9 +4,11 @@
 
 Containers, Compose, Swarm, files, logs and shell, with an MCP server for AI assistants. Familiar if you come from Docker Desktop.
 
+Free and open source (Apache-2.0). No account, no telemetry.
+
 **Website and documentation: [pierside.dev](https://pierside.dev)**
 
-![Containers list grouped by Compose project](docs/images/containers.png)
+![Pierside in 50 seconds: containers grouped by Compose project, merged logs, editing a file in a container, a shell, vulnerability scanning, switching to a server over SSH and its processes](docs/images/demo.gif)
 
 | Merged Compose logs | Files and code editor |
 |---|---|
@@ -18,7 +20,7 @@ Containers, Compose, Swarm, files, logs and shell, with an MCP server for AI ass
 
 | | How | Details |
 |---|---|---|
-| **Desktop app** (recommended) | From the [newest release](https://github.com/Hemi131/Pierside/releases/latest): Windows `Pierside_<version>_x64-setup.exe`, Linux `Pierside_<version>_amd64.AppImage` or `.deb`. Works with Rancher Desktop, Docker Desktop or Docker Engine (on Linux, or in WSL on Windows), and updates itself. | [Desktop app](docs/desktop-app.md) |
+| **Desktop app** (recommended) | From the [newest release](https://github.com/Hemi131/Pierside/releases/latest): Windows `Pierside_<version>_x64-setup.exe`, Linux `Pierside_<version>_amd64.AppImage` or `.deb`. Works with Rancher Desktop, Docker Desktop or Docker Engine (on Linux, or in WSL on Windows); no Docker on Windows yet? It can bring its own engine, so you need only WSL 2. Updates itself. | [Desktop app](docs/desktop-app.md) |
 | **Rancher Desktop extension** | `rdctl extension install ghcr.io/hemi131/pierside:latest` | [Rancher Desktop](docs/rancher-desktop.md) |
 | **Docker Desktop extension** | `docker extension install ghcr.io/hemi131/pierside-extension:latest` | [Docker Desktop](docs/docker-desktop.md) |
 
@@ -31,6 +33,7 @@ Not sure which? See [Choose how to run Pierside](docs/install.md). All three are
 - **Compose:** merged, colour-coded logs of all services; Up, Down, Pull and recreate, and View configuration with the common flags. Projects stay listed after `down`.
 - **Files:** browse, find by name, upload, edit, delete and change permissions, in containers and in volumes. The code editor has syntax highlighting, error checking for JSON, YAML and Compose files, a diff of your changes before saving, and VS Code shortcuts.
 - **Images:** pull with progress, run with options, inspect layers, prune, copy an image to another engine without a registry.
+- **Vulnerability scanning:** scan images with Trivy on the engine they're on, without an account and without the image leaving the engine; findings per image and next to each container, with SBOM download.
 - **Volumes and networks:** create, inspect, prune; connect and disconnect containers.
 - **Ports:** forward a container port to `localhost` without recreating the container, including from a remote server.
 - **Disk usage:** what takes space, with one-click cleanup.

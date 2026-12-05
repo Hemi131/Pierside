@@ -35,6 +35,20 @@ export interface AutostartState {
   minimized: boolean;
 }
 
+/** Pierside's own engine (the app on Windows: a WSL2 distro of its own, app/src-tauri/src/own_engine.rs). */
+export interface OwnEngineStatus {
+  installed: boolean;
+  running: boolean;
+  version: string | null;
+  /** Its disk (ext4.vhdx): grows with images and volumes, never shrinks by itself. */
+  diskBytes: number | null;
+  pool: string | null;
+  /** Its network rules are in place (null: not running, unknown). */
+  rulesOk: boolean | null;
+  /** When something else last removed its network rules and they were set again (UTC, ISO). */
+  rulesRestored: string | null;
+}
+
 export interface Host {
   kind: HostKind;
   /** The user's computer: "win32" | "darwin" | "linux", or null when the host can't tell. */
@@ -83,6 +97,12 @@ export interface Host {
 
   /** Pierside's app: back to its start screen to choose the docker context it runs the backend on. */
   chooseContext?(): void;
+  /** Pierside's own engine: its state, and removing it with all its containers, images and volumes
+   *  (when the app runs on it, the window goes to the start screen first). */
+  ownEngine?: {
+    status(): Promise<OwnEngineStatus>;
+    remove(): Promise<void>;
+  };
   /** How a command meant for the app's engine starts (the AI access bridge): `["docker"]`,
    *  `["docker", "--context", <chosen>]`, or `["wsl.exe", "-d", <distro>, "--exec", "docker"]` for
    *  Docker Engine in a WSL distro. */

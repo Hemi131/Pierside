@@ -20,10 +20,13 @@ their call's.
 
 import asyncio
 import io
+import ipaddress
 import json
 import logging
+import os
 import re
 import secrets
+import shlex
 import struct
 import tarfile
 import time
@@ -37,8 +40,10 @@ import aiohttp
 
 from app.services import hostenv
 from app.services.docker_client import STREAM_TIMEOUT
+from app.services.engines import DATA_DIR
 from app.services.helper import HELPER_LABEL, OWNER_LABEL, install_id
 from app.services.scanstore import SEVERITIES
+from app.services.store import keep_unreadable, write_json
 
 log = logging.getLogger("pierside.scanner")
 
@@ -46,7 +51,7 @@ log = logging.getLogger("pierside.scanner")
 SCANNER_REPO = "ghcr.io/aquasecurity/trivy"
 SCANNER_TAG = "0.77.0"
 SCANNER_DIGEST = "sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
-SCANNER_IMAGE = f"{SCANNER_REPO}@{SCANNER_DIGEST}"
+SCANNER_IMAGE = f"{SCANNER_REPO}@{SCANNER_DIGEST}"  # the default source; what runs is scanner_image()
 
 CACHE_VOLUME = hostenv.SCAN_CACHE_VOLUME  # protected: hostenv.is_extension_name
 CACHE_LABEL = "com.pierside.scan-cache"
@@ -88,6 +93,130 @@ def _docker_message(e: aiodocker.DockerError) -> str:
     return (e.message.get("message") if isinstance(e.message, dict) else str(e.message)) or str(e)
 
 
+# ---- where Trivy comes from (the user's own registry, e.g. a company mirror) ---------------------------
+
+# Per engine (engines reach different registries): /data/scanner.json = {"engines": {<engine id>:
+# {dbRepository, scannerRepository, insecure}}}; an engine not in it uses Trivy's defaults and ghcr.io.
+# The scanner image is always the pinned digest, from whichever repository; the engine pulls it, so the
+# engine itself must trust that registry. `insecure` is for what Pierside and Trivy fetch themselves: the
+# database download (Trivy --insecure) and the check for a newer one. Every function that runs the
+# scanner or reads the database therefore takes the engine's id.
+SETTINGS_FILE = os.path.join(DATA_DIR, "scanner.json")
+DB_TAG = "2"  # the database's schema version, Trivy's own default tag
+_HOST = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$")
+_PATH_PART = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$")
+_TAG = re.compile(r"^\w[\w.-]{0,127}$")
+_DEFAULTS = {"dbRepository": None, "scannerRepository": None, "insecure": False}
+_settings: dict[str, dict] | None = None  # engine id -> its settings (only engines with their own)
+
+
+class SettingsError(ValueError):
+    """A setting that can't be used; the message is for the user."""
+
+
+def _split_repo(text: str, what: str, tag_allowed: bool) -> tuple[str, str, str | None]:
+    """"host[:port]/path[:tag]" -> (host, path, tag or None). The registry's address is required."""
+    ref = text.strip()
+    if "@" in ref:
+        raise SettingsError(f"{what}: give a repository, without a digest.")
+    tag = None
+    head, sep, tail = ref.rpartition(":")
+    if sep and "/" not in tail:  # a registry port is not a tag
+        ref, tag = head, tail
+    host, slash, path = ref.partition("/")
+    if not slash or not path or not _HOST.match(host) or not ("." in host or ":" in host or host.split(":")[0] == "localhost"):
+        raise SettingsError(f"{what}: start with the registry's address, e.g. nexus.example.com:8443/{'aquasec/trivy-db' if tag_allowed else 'aquasecurity/trivy'}.")
+    if not all(_PATH_PART.match(p) for p in path.split("/")):
+        raise SettingsError(f"{what}: a repository name has lower-case letters, digits and . _ - between slashes.")
+    if tag is not None and not tag_allowed:
+        raise SettingsError(f"{what}: give the repository without a tag; Pierside pulls the scanner version it was tested with ({SCANNER_TAG}).")
+    if tag is not None and not _TAG.match(tag):
+        raise SettingsError(f"{what}: {tag!r} is not a tag.")
+    return host, path, tag
+
+
+def _clean(raw: dict) -> dict:
+    """Settings as given (or stored) -> normalised: the database's repository with its tag, empty -> None.
+    Raises SettingsError."""
+    db = str(raw.get("dbRepository") or "").strip() or None
+    image = str(raw.get("scannerRepository") or "").strip() or None
+    if db:
+        host, path, tag = _split_repo(db, "Database repository", True)
+        db = f"{host}/{path}:{tag or DB_TAG}"
+    if image:
+        host, path, _ = _split_repo(image, "Scanner image repository", False)
+        image = f"{host}/{path}"
+    return {"dbRepository": db, "scannerRepository": image, "insecure": bool(raw.get("insecure"))}
+
+
+def _load() -> dict[str, dict]:
+    global _settings
+    if _settings is None:
+        raw: dict = {}
+        try:
+            with open(SETTINGS_FILE, encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict) or not isinstance(raw.get("engines", {}), dict):
+                raise ValueError("not an object")
+        except FileNotFoundError:
+            raw = {}
+        except (OSError, ValueError) as e:
+            keep_unreadable(SETTINGS_FILE, e)
+            raw = {}
+        _settings = {}
+        for engine_id, s in (raw.get("engines") or {}).items():
+            try:
+                _settings[str(engine_id)] = _clean(s if isinstance(s, dict) else {})
+            except SettingsError as e:
+                log.error("ignoring the scanner source of engine %s in %s: %s", engine_id, SETTINGS_FILE, e)
+    return _settings
+
+
+def settings(engine_id: str) -> dict:
+    """The engine's scanner source settings (the defaults when it has none of its own)."""
+    return _load().get(engine_id) or dict(_DEFAULTS)
+
+
+def save_settings(engine_id: str, raw: dict) -> dict:
+    """Check, store and use the engine's new settings (the defaults: forgotten). Raises SettingsError."""
+    clean = _clean(raw)
+    stored = dict(_load())
+    if clean == _DEFAULTS:
+        stored.pop(engine_id, None)
+    else:
+        stored[engine_id] = clean
+    write_json(SETTINGS_FILE, {"engines": stored})
+    _settings.clear()
+    _settings.update(stored)
+    return dict(clean)
+
+
+def forget_engine(engine_id: str) -> None:
+    """An engine removed from Pierside: its settings go too."""
+    if engine_id in _load():
+        save_settings(engine_id, {})
+
+
+def scanner_repo(engine_id: str) -> str:
+    return settings(engine_id)["scannerRepository"] or SCANNER_REPO
+
+
+def scanner_image(engine_id: str) -> str:
+    """What runs on the engine: the pinned digest, from its configured repository."""
+    return f"{scanner_repo(engine_id)}@{SCANNER_DIGEST}"
+
+
+def db_source_name(engine_id: str) -> str:
+    """Where the engine's database comes from, for messages."""
+    db = settings(engine_id)["dbRepository"]
+    return db.split("/", 1)[0] if db else "mirror.gcr.io / ghcr.io"
+
+
+def _db_args(engine_id: str) -> list[str]:
+    s = settings(engine_id)
+    return [*(["--db-repository", s["dbRepository"]] if s["dbRepository"] else []), *(["--insecure"] if s["insecure"] else [])]
+
+
 # ---- engine facts ------------------------------------------------------------------------------------
 
 
@@ -107,9 +236,9 @@ async def supports_image_mount(docker: aiodocker.Docker) -> bool:
 # ---- scanner image and cache volume ------------------------------------------------------------------
 
 
-async def scanner_present(docker: aiodocker.Docker) -> bool:
+async def scanner_present(docker: aiodocker.Docker, engine_id: str) -> bool:
     try:
-        await bounded(docker._query_json(f"images/{quote(SCANNER_IMAGE, safe='')}/json"), API_S, "to answer")
+        await bounded(docker._query_json(f"images/{quote(scanner_image(engine_id), safe='')}/json"), API_S, "to answer")
         return True
     except aiodocker.DockerError as e:
         if e.status == 404:
@@ -117,19 +246,20 @@ async def scanner_present(docker: aiodocker.Docker) -> bool:
         raise
 
 
-async def ensure_scanner(docker: aiodocker.Docker) -> bool:
+async def ensure_scanner(docker: aiodocker.Docker, engine_id: str) -> bool:
     """Pull the scanner by digest if it isn't there, and tag it (so the Images list names it). True if pulled."""
-    if await scanner_present(docker):
+    if await scanner_present(docker, engine_id):
         return False
+    repo, image = scanner_repo(engine_id), scanner_image(engine_id)
     try:
-        await bounded(docker.images.pull(SCANNER_REPO, tag=SCANNER_DIGEST), PULL_S, f"to download the scanner ({SCANNER_REPO})")
+        await bounded(docker.images.pull(repo, tag=SCANNER_DIGEST), PULL_S, f"to download the scanner ({repo})")
     except aiodocker.DockerError as e:
-        raise ScanError(f"Can't download the scanner {SCANNER_REPO}:{SCANNER_TAG}: {_docker_message(e)}") from None
-    if not await scanner_present(docker):  # a failed pull can end without an error status
-        raise ScanError(f"Can't download the scanner {SCANNER_REPO}:{SCANNER_TAG} (does the engine reach ghcr.io?)")
+        raise ScanError(f"Can't download the scanner {repo}:{SCANNER_TAG}: {_docker_message(e)}") from None
+    if not await scanner_present(docker, engine_id):  # a failed pull can end without an error status
+        raise ScanError(f"Can't download the scanner {repo}:{SCANNER_TAG} (does the engine reach {repo.split('/', 1)[0]}?)")
     try:
         await bounded(
-            _call(docker, f"images/{quote(SCANNER_IMAGE, safe='')}/tag", params={"repo": SCANNER_REPO, "tag": SCANNER_TAG}),
+            _call(docker, f"images/{quote(image, safe='')}/tag", params={"repo": repo, "tag": SCANNER_TAG}),
             API_S,
             "to tag the scanner",
         )
@@ -187,7 +317,7 @@ def file_tar(name: str, data: bytes) -> bytes:
     return buf.getvalue()
 
 
-def _base(cmd: list[str], *, network: bool, mounts: list[dict], read_only: bool) -> dict:
+def _base(engine_id: str, cmd: list[str], *, network: bool, mounts: list[dict], read_only: bool) -> dict:
     host = {
         "Mounts": mounts,
         "CapDrop": ["ALL"],
@@ -201,7 +331,7 @@ def _base(cmd: list[str], *, network: bool, mounts: list[dict], read_only: bool)
     if not network:
         host["NetworkMode"] = "none"
     return {
-        "Image": SCANNER_IMAGE,
+        "Image": scanner_image(engine_id),
         "Cmd": cmd,
         "Labels": {HELPER_LABEL: SCAN_LABEL, OWNER_LABEL: install_id()},
         "NetworkDisabled": not network,
@@ -287,11 +417,11 @@ def _ts(value) -> float | None:
         return None
 
 
-async def db_info(docker: aiodocker.Docker) -> dict | None:
+async def db_info(docker: aiodocker.Docker, engine_id: str) -> dict | None:
     """{updatedAt, downloadedAt} of the database in the cache volume (epoch seconds); None if there is none."""
     code, out, err = await run(
         docker,
-        _base(["version", "--format", "json", "--cache-dir", CACHE], network=False, mounts=[_cache(True)], read_only=True),
+        _base(engine_id, ["version", "--format", "json", "--cache-dir", CACHE], network=False, mounts=[_cache(True)], read_only=True),
         API_S * 2,
         "to read the scanner's database",
     )
@@ -311,22 +441,25 @@ def db_fresh(info: dict | None, now: float | None = None) -> bool:
 
 # Trivy skips the download until the database's own NextUpdate (a day after it was built). Forced: into a
 # folder of its own, swapped in only when complete, so a failed download keeps the old database.
-_FORCED_UPDATE = f"""set -e
+def _forced_update(args: list[str]) -> str:
+    return f"""set -e
 rm -rf {CACHE}/next
-trivy image --download-db-only --quiet --cache-dir {CACHE}/next
+trivy image --download-db-only --quiet --cache-dir {CACHE}/next {" ".join(shlex.quote(a) for a in args)}
 rm -rf {CACHE}/db
 mv {CACHE}/next/db {CACHE}/db
 rm -rf {CACHE}/next
 """
 
 
-async def update_db(docker: aiodocker.Docker, force: bool = False) -> None:
-    """Download the vulnerability database into the cache volume (needs the engine to reach ghcr.io / mirror.gcr.io).
-    Without `force`, Trivy downloads only when its database is due; with it, always (the newest published one)."""
-    config = _base(["image", "--download-db-only", "--cache-dir", CACHE, "--quiet"], network=True, mounts=[_cache(False)], read_only=True)
+async def update_db(docker: aiodocker.Docker, engine_id: str, force: bool = False) -> None:
+    """Download the vulnerability database into the cache volume (needs the engine to reach mirror.gcr.io /
+    ghcr.io, or its configured repository). Without `force`, Trivy downloads only when its database is due;
+    with it, always (the newest published one)."""
+    args = _db_args(engine_id)
+    config = _base(engine_id, ["image", "--download-db-only", "--cache-dir", CACHE, "--quiet", *args], network=True, mounts=[_cache(False)], read_only=True)
     if force:
         config["Entrypoint"] = ["sh", "-c"]
-        config["Cmd"] = [_FORCED_UPDATE]
+        config["Cmd"] = [_forced_update(args)]
     code, _out, err = await run(docker, config, DB_S, "to download the vulnerability database")
     if code != 0:
         raise ScanError(f"Can't download the vulnerability database: {_trivy_error(err)}")
@@ -336,12 +469,39 @@ async def update_db(docker: aiodocker.Docker, force: bool = False) -> None:
 
 # Trivy's database is an OCI artifact (tag 2 = schema 2); its manifest (about 1 KB) names when it was built.
 # Read by the backend itself, never on the engine: only when the Vulnerabilities tab asks, cached.
-DB_ARTIFACTS = ("https://ghcr.io/v2/aquasecurity/trivy-db/manifests/2", "https://mirror.gcr.io/v2/aquasec/trivy-db/manifests/2")
+# In Trivy's own order (its default --db-repository): mirror.gcr.io first. It picks up a push to ghcr.io
+# some minutes late (seen: half an hour), and asking ghcr.io first called a database "out" that a
+# download right then didn't get, because the download came from the mirror.
+DB_ARTIFACTS = ("https://mirror.gcr.io/v2/aquasec/trivy-db/manifests/2", "https://ghcr.io/v2/aquasecurity/trivy-db/manifests/2")
 PUBLISHED_TTL_S = 1800
 NEWER_SLACK_S = 1800  # the artifact is pushed some minutes after the database inside it was built
 _MANIFEST = "application/vnd.oci.image.manifest.v1+json"
-_published: tuple[float, float | None] = (0.0, None)  # (when checked, the newest's build time)
-published_checked_at: float | None = None  # wall clock of that check, for the UI
+# (first manifest URL, TLS checked) -> (monotonic time of the check, wall clock of it, the newest's build time)
+_published: dict[tuple[str, bool], tuple[float, float, float]] = {}
+
+
+def _http_allowed(host: str) -> bool:
+    """Where Trivy's registry library (go-containerregistry) falls back to plain http by itself, without
+    --insecure: localhost, loopback and private addresses (verified with Trivy 0.77.0 on 172.17.0.1)."""
+    name = host[1:].split("]", 1)[0] if host.startswith("[") else host.split(":", 1)[0]
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_private
+    except ValueError:
+        return False
+
+
+def db_manifest_urls(engine_id: str) -> tuple[str, ...]:
+    """Where to read the newest database's manifest: the engine's configured repository (plain http too
+    where Trivy would use it: TLS not checked, or a local / private address), else Trivy's defaults in
+    Trivy's order."""
+    s = settings(engine_id)
+    if not s["dbRepository"]:
+        return DB_ARTIFACTS
+    host, path, tag = _split_repo(s["dbRepository"], "Database repository", True)
+    url = f"{host}/v2/{path}/manifests/{tag or DB_TAG}"
+    return (f"https://{url}", f"http://{url}") if s["insecure"] or _http_allowed(host) else (f"https://{url}",)
 
 
 async def _manifest(http: aiohttp.ClientSession, url: str) -> dict:
@@ -362,23 +522,26 @@ async def _manifest(http: aiohttp.ClientSession, url: str) -> dict:
         return await resp.json(content_type=None)
 
 
-async def published_db() -> float | None:
-    """When the newest published database was built (epoch seconds), None if neither registry answers."""
-    global _published, published_checked_at
-    checked, created = _published
-    if created is not None and time.monotonic() - checked < PUBLISHED_TTL_S:
-        return created
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as http:
-        for url in DB_ARTIFACTS:
+async def published_db(engine_id: str) -> tuple[float, float] | None:
+    """(when the newest database at the engine's source was built, when that was checked), epoch seconds;
+    None if no registry answers. Kept PUBLISHED_TTL_S per source, so engines sharing one ask once."""
+    urls = db_manifest_urls(engine_id)
+    insecure = settings(engine_id)["insecure"]
+    key = (urls[0], not insecure)
+    cached = _published.get(key)
+    if cached and time.monotonic() - cached[0] < PUBLISHED_TTL_S:
+        return cached[2], cached[1]
+    connector = aiohttp.TCPConnector(ssl=False) if insecure else None
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), connector=connector) as http:
+        for url in urls:
             try:
                 created = _ts(((await _manifest(http, url)).get("annotations") or {}).get("org.opencontainers.image.created"))
             except (aiohttp.ClientError, TimeoutError, ValueError) as e:
                 log.debug("can't read %s: %s", url, e)
                 continue
             if created:
-                _published = (time.monotonic(), created)
-                published_checked_at = time.time()
-                return created
+                _published[key] = (time.monotonic(), time.time(), created)
+                return created, _published[key][1]
     return None
 
 
@@ -411,10 +574,11 @@ _COMMON = [
 ]  # fmt: skip
 
 
-async def scan(docker: aiodocker.Docker, image_id: str, image_mount: bool) -> bytes:
+async def scan(docker: aiodocker.Docker, engine_id: str, image_id: str, image_mount: bool) -> bytes:
     """Trivy's JSON report for the image (by id) on this engine."""
     if image_mount:
         config = _base(
+            engine_id,
             ["rootfs", "/img", *_COMMON],
             network=False,
             mounts=[_cache(True), {"Type": "image", "Source": image_id, "Target": "/img", "ReadOnly": True}],
@@ -424,7 +588,7 @@ async def scan(docker: aiodocker.Docker, image_id: str, image_mount: bool) -> by
     else:
         # `docker save` is a tar (OCI layout on current engines, also Docker's manifest.json): unpacked
         # into the container's own filesystem by the archive API, which needs it writable.
-        config = _base(["image", "--input", "/scratch/img", *_COMMON], network=False, mounts=[_cache(True)], read_only=False)
+        config = _base(engine_id, ["image", "--input", "/scratch/img", *_COMMON], network=False, mounts=[_cache(True)], read_only=False)
 
         async def saved() -> AsyncIterator[bytes]:
             async with docker._query(f"images/{quote(image_id, safe='')}/get", timeout=STREAM_TIMEOUT) as resp:
@@ -438,11 +602,11 @@ async def scan(docker: aiodocker.Docker, image_id: str, image_mount: bool) -> by
     return out
 
 
-async def convert(docker: aiodocker.Docker, report: bytes, fmt: str) -> bytes:
+async def convert(docker: aiodocker.Docker, engine_id: str, report: bytes, fmt: str) -> bytes:
     """An SBOM (CycloneDX or SPDX JSON) from a stored report, in a container with no network."""
     if fmt not in SBOM_FORMATS:
         raise ScanError("Unknown SBOM format")
-    config = _base(["convert", "--quiet", "--format", fmt, "/tmp/report.json"], network=False, mounts=[], read_only=False)
+    config = _base(engine_id, ["convert", "--quiet", "--format", fmt, "/tmp/report.json"], network=False, mounts=[], read_only=False)
     code, out, err = await run(docker, config, CONVERT_S, "to write the SBOM", [("/tmp", file_tar("report.json", report))])
     if code != 0 or not out.strip():
         raise ScanError(f"Can't write the SBOM: {_trivy_error(err)}")

@@ -37,6 +37,7 @@ import type { ComposeProjects } from "../../api/compose";
 import { UsageCards } from "./UsageCards";
 import { useColumnLayout } from "../../components/table/useColumnLayout";
 import { inInteractiveTerminal } from "../../utils/keys";
+import { host } from "../../host";
 
 const HEADERS: { key?: SortKey; label: string; align?: "right"; width?: number | string }[] = [
   { key: "name", label: "Name" },
@@ -206,8 +207,15 @@ export function ContainersView() {
       {all.length === 0 && downProjects.length === 0 ? (
         <EmptyState icon={<ViewInArOutlinedIcon sx={{ fontSize: 48 }} />} title="Your running containers show here">
           <Typography variant="body1">
-            A container is an isolated environment for your code. Run one with <code>docker run</code> or start a compose project with{" "}
-            <code>docker compose up</code>.
+            A container is an isolated environment for your code. Pull an image in <b>Images</b> and click <b>Run</b>, or use{" "}
+            <code>docker run</code> or <code>docker compose up</code>
+            {host.dockerCli ? (
+              <>
+                {" "}
+                in the <b>Terminal</b> at the bottom
+              </>
+            ) : null}
+            .
           </Typography>
         </EmptyState>
       ) : (

@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from app.services import scanjobs, scanner, scanstore
 from app.services.docker_client import get_docker, query_json
-from app.services.engines import engines
+from app.services.engines import LOCAL_ID, engines
 from app.services.scanner import ScanError
 
 router = APIRouter(prefix="/scans", tags=["scans"])
@@ -33,15 +33,15 @@ async def summary():
 @router.get("/scanner")
 async def scanner_state():
     """What a first scan on the active engine would download (for the UI's first-use question)."""
-    docker = get_docker()
+    docker, engine_id = get_docker(), engines.active_id
     present, volume, mount = await asyncio.gather(
-        scanner.scanner_present(docker),
+        scanner.scanner_present(docker, engine_id),
         _volume_exists(),
         scanner.supports_image_mount(docker),
         return_exceptions=True,
     )
     return {
-        "image": f"{scanner.SCANNER_REPO}:{scanner.SCANNER_TAG}",
+        "image": f"{scanner.scanner_repo(engine_id)}:{scanner.SCANNER_TAG}",
         "scannerPresent": present is True,
         "databasePresent": volume is True,
         "imageMount": mount is True,
@@ -89,20 +89,66 @@ async def database():
     """The active engine's vulnerability database ({updatedAt, downloadedAt}, epoch seconds, or null), when
     the newest published one was built (`published`, null if the registry didn't answer), and whether that
     one is newer (`newer`)."""
-    docker = get_docker()
+    docker, engine_id = get_docker(), engines.active_id
 
     async def local() -> dict | None:
-        if not await scanner.scanner_present(docker) or not await _volume_exists():
+        if not await scanner.scanner_present(docker, engine_id) or not await _volume_exists():
             return None
-        return await scanjobs.database_info(docker, engines.active_id)
+        return await scanjobs.database_info(docker, engine_id)
 
-    info, published = await asyncio.gather(local(), scanner.published_db())
+    info, published = await asyncio.gather(local(), scanner.published_db(engine_id))
+    built, checked = published or (None, None)
     return {
         "database": info,
-        "published": published,
-        "publishedCheckedAt": scanner.published_checked_at if published is not None else None,
-        "newer": scanner.newer_published(info, published),
+        "published": built,
+        "publishedCheckedAt": checked,
+        "newer": scanner.newer_published(info, built),
+        "source": scanner.settings(engine_id)["dbRepository"],  # the engine's own repository, else null (Trivy's defaults)
     }
+
+
+class ScannerSettings(BaseModel):
+    engine: str  # named, so a switch meanwhile can't put them on another engine
+    dbRepository: str | None = None
+    scannerRepository: str | None = None
+    insecure: bool = False
+
+
+def _known(engine_id: str) -> str:
+    if engine_id != LOCAL_ID and engine_id not in engines.registry.engines:
+        raise HTTPException(404, "No such engine")
+    return engine_id
+
+
+def _settings_out(engine_id: str, s: dict) -> dict:
+    return {
+        **s,
+        "engine": engine_id,
+        "engineName": scanjobs.engine_name(engine_id),
+        "defaults": {
+            "dbRepository": "mirror.gcr.io/aquasec/trivy-db:2, then ghcr.io/aquasecurity/trivy-db:2",
+            "scannerRepository": scanner.SCANNER_REPO,
+            "scannerTag": scanner.SCANNER_TAG,
+            "scannerDigest": scanner.SCANNER_DIGEST,
+        },
+    }
+
+
+@router.get("/settings")
+async def get_settings(engine: str | None = None):
+    """Where an engine (default: the active one) gets the scanner and its database from (empty: the
+    defaults), and those defaults."""
+    engine_id = _known(engine or engines.active_id)
+    return _settings_out(engine_id, scanner.settings(engine_id))
+
+
+@router.put("/settings")
+async def put_settings(body: ScannerSettings):
+    engine_id = _known(body.engine)
+    try:
+        return _settings_out(engine_id, await asyncio.to_thread(scanner.save_settings, engine_id, body.model_dump(exclude={"engine"})))
+    except scanner.SettingsError as e:
+        raise HTTPException(400, str(e)) from None
 
 
 @router.post("/database")
@@ -140,10 +186,10 @@ async def sbom(image_id: str, format: str = "cyclonedx"):
     report = await asyncio.to_thread(scanstore.report, image_id)
     if report is None:
         raise HTTPException(404, "Not scanned yet")
-    docker = get_docker()
+    docker, engine_id = get_docker(), engines.active_id
     try:
-        await scanner.ensure_scanner(docker)
-        data = await scanner.convert(docker, report, format)
+        await scanner.ensure_scanner(docker, engine_id)
+        data = await scanner.convert(docker, engine_id, report, format)
     except ScanError as e:
         raise HTTPException(502, str(e)) from None
     found = await asyncio.to_thread(scanstore.load, image_id)

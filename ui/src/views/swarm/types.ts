@@ -44,6 +44,8 @@ export interface SwarmTask {
   desiredState: string;
   message: string;
   error: string | null;
+  /** A word of explanation for an error the engine's own words don't explain (services/swarm.task_hint). */
+  hint?: string | null;
   timestamp: string;
   containerId: string | null;
   exitCode: number | null;

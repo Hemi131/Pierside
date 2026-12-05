@@ -35,10 +35,9 @@ pub struct Distro {
     pub running: bool,
 }
 
-/// `wsl.exe -l -v` -> the WSL2 distros that may hold someone's own Docker Engine: never Docker
-/// Desktop's or Rancher Desktop's own. The header is in the system's language, so it is skipped by
-/// position; the output is UTF-8 with WSL_UTF8=1 and UTF-16 without (older WSL): NULs are dropped.
-pub fn parse_list(out: &str) -> Vec<Distro> {
+/// `wsl.exe -l -v` -> every WSL2 distro. The header is in the system's language, so it is skipped
+/// by position; the output is UTF-8 with WSL_UTF8=1 and UTF-16 without (older WSL): NULs are dropped.
+pub fn parse_all(out: &str) -> Vec<Distro> {
     let text = out.replace(['\0', '\u{feff}'], "");
     text.lines()
         .skip(1)
@@ -47,22 +46,52 @@ pub fn parse_list(out: &str) -> Vec<Distro> {
             let (name, state, version) = (words.next()?, words.next()?, words.next()?);
             (version == "2" && valid_distro(name)).then(|| Distro { name: name.to_string(), running: state == "Running" })
         })
+        .collect()
+}
+
+/// The WSL2 distros that may hold someone's own Docker Engine: never Docker Desktop's, Rancher
+/// Desktop's or Pierside's own (own_engine.rs, offered on its own).
+pub fn parse_list(out: &str) -> Vec<Distro> {
+    parse_all(out)
+        .into_iter()
         .filter(|d| {
             let n = d.name.to_lowercase();
-            !n.starts_with("docker-desktop") && !n.starts_with("rancher-desktop")
+            !n.starts_with("docker-desktop") && !n.starts_with("rancher-desktop") && n != crate::own_engine::DISTRO
         })
         .collect()
 }
 
-pub fn distros() -> Result<Vec<Distro>, String> {
+/// WSL's error code in its message: the last part of `Wsl/…/<CODE>` ("Error code:
+/// Wsl/Service/WSL_E_DISTRO_NOT_FOUND"; the label before it is in the system's language).
+pub fn error_code(text: &str) -> Option<&str> {
+    let text = text.trim_start_matches('\u{feff}');
+    let start = text.find("Wsl/")?;
+    let token = text[start..].split_whitespace().next()?;
+    token.rsplit('/').next().filter(|c| !c.is_empty())
+}
+
+fn list_output() -> Result<String, String> {
     let wsl = exe().ok_or("WSL isn't installed")?;
     let mut cmd = Command::new(wsl);
     cmd.args(["-l", "-v"]).env("WSL_UTF8", "1");
     let out = docker::run_program(cmd, Duration::from_secs(15));
     if !out.ok() {
+        // WSL without any distro yet fails the listing; that is an empty list.
+        if error_code(&format!("{}\n{}", out.stdout, out.stderr).replace('\0', "")) == Some("WSL_E_DEFAULT_DISTRO_NOT_FOUND") {
+            return Ok(String::new());
+        }
         return Err(out.problem());
     }
-    Ok(parse_list(&out.stdout))
+    Ok(out.stdout)
+}
+
+pub fn distros() -> Result<Vec<Distro>, String> {
+    list_output().map(|o| parse_list(&o))
+}
+
+/// Every WSL2 distro, Pierside's own included.
+pub fn all_distros() -> Result<Vec<Distro>, String> {
+    list_output().map(|o| parse_all(&o))
 }
 
 /// One distro, as the start screen's list shows it.
@@ -189,6 +218,7 @@ mod tests {
   Ubuntu-24.04            Running         2
   rancher-desktop         Running         2
   legacy                  Stopped         1
+  pierside-engine         Running         2
 ";
         let d = parse_list(out);
         assert_eq!(
@@ -199,6 +229,20 @@ mod tests {
         let utf16: String = out.chars().flat_map(|c| [c, '\0']).collect();
         assert_eq!(parse_list(&format!("\u{feff}{utf16}")), d);
         assert!(parse_list("").is_empty());
+        // Pierside's own engine is listed only among all of them.
+        assert!(parse_all(out).iter().any(|d| d.name == "pierside-engine" && d.running));
+    }
+
+    #[test]
+    fn reads_wsl_error_codes() {
+        // Recorded (WSL 2.6.3, Czech Windows).
+        assert_eq!(error_code("Neexistuje žádná distribuce se zadaným názvem.\nKód chyby: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\n"), Some("WSL_E_DISTRO_NOT_FOUND"));
+        assert_eq!(
+            error_code("Please enable the Virtual Machine Platform Windows feature and ensure virtualization is enabled in the BIOS.\r\nError code: Wsl/Service/CreateInstance/CreateVm/HCS/HCS_E_HYPERV_NOT_INSTALLED\r\n"),
+            Some("HCS_E_HYPERV_NOT_INSTALLED")
+        );
+        assert_eq!(error_code("Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND"), Some("WSL_E_DEFAULT_DISTRO_NOT_FOUND"));
+        assert_eq!(error_code("no code here"), None);
     }
 
     #[test]

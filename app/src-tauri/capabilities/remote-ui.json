@@ -21,6 +21,8 @@
     "allow-update-install",
     "allow-autostart-get",
     "allow-autostart-set",
+    "allow-own-engine-status",
+    "allow-own-engine-remove",
     "dialog:allow-open",
     "notification:default",
     "opener:default"

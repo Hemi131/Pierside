@@ -1,0 +1,4 @@
+alpine-base 3.25.0-r0
+source: Alpine Linux's own (aports 3.25-stable, alpine-base)
+
+(no licence file in its source; the licence named in the list applies, its text is below)

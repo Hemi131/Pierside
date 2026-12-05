@@ -26,9 +26,19 @@ tauri-plugin-window-state = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", default-features = false, features = ["json"] }
+# Pierside's own engine: its rootfs download (own_engine.rs). The HTTP / TLS stack the updater already
+# brings (same features, its ring provider), and the checksum.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.10"
 # Start at sign-in (autostart.rs). Directly rather than tauri-plugin-autostart, which can neither keep it
 # to the current user nor quote the path.
 auto-launch = "0.6"
+
+# The right-click menu's items (menu.rs), through WebView2's own API; the versions Tauri (wry) uses.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
 
 # The notification plugin shows notifications in the background and reports success either way; asking
 # the session bus for the notification service first tells the UI when nothing can appear.

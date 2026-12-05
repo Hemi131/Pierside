@@ -1,4 +1,4 @@
-import { FormControlLabel, Link, Paper, Stack, Switch, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography } from "@mui/material";
+import { Box, FormControlLabel, Link, Paper, Stack, Switch, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography } from "@mui/material";
 import { useState } from "react";
 import { StatusDot } from "../../components/common";
 import { href } from "../../hooks/useRoute";
@@ -81,7 +81,13 @@ export function TasksTable({ tasks, serviceNames }: { tasks: SwarmTask[]; servic
                 </TableCell>
                 <TableCell sx={{ textTransform: "capitalize" }}>{t.desiredState}</TableCell>
                 <TableCell>{t.node}</TableCell>
-                <TableCell sx={{ color: t.error ? "error.main" : "text.secondary", wordBreak: "break-word" }}>{t.error || t.message}</TableCell>
+                <TableCell sx={{ color: t.error ? "error.main" : "text.secondary", wordBreak: "break-word" }}>{t.error || t.message}
+                  {t.hint && (
+                    <Box component="span" sx={{ display: "block", color: "text.secondary", mt: 0.5 }}>
+                      {t.hint}
+                    </Box>
+                  )}
+                </TableCell>
                 <TableCell>
                   <Tooltip title={new Date(t.timestamp).toLocaleString()}>
                     <span>{relativeTime(t.timestamp)}</span>

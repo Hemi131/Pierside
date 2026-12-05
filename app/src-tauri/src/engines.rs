@@ -11,7 +11,7 @@ use crate::docker::{self, Cli};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Starter {
-    /// "rancher" | "docker-desktop" | "wsl": what the start screen sends back (never a path).
+    /// "rancher" | "docker-desktop" | "wsl" | "pierside": what the start screen sends back (never a path).
     pub id: &'static str,
     pub label: String,
 }
@@ -87,6 +87,7 @@ fn has_desktop_plugin(dk: &Path) -> bool {
 /// What the start screen may offer for this context (or WSL distro).
 pub fn starters(dk: Option<&Cli>, context: &str) -> Vec<Starter> {
     let native = match dk {
+        Some(c) if crate::own_engine::is_own_cli(c) => return vec![starter("pierside", "Pierside's engine")],
         Some(Cli::Wsl { distro, .. }) => return vec![starter("wsl", &format!("Docker in {distro}"))],
         Some(Cli::Native(p)) => Some(p.as_path()),
         None => None,
@@ -107,6 +108,7 @@ pub fn starters(dk: Option<&Cli>, context: &str) -> Vec<Starter> {
 /// start screen's wait notices).
 pub fn start(dk: Option<&Cli>, id: &str) -> Result<(), String> {
     match id {
+        "pierside" => crate::own_engine::start().map_err(|p| format!("{}: {}", p.title, p.detail)),
         "wsl" => {
             let Some(Cli::Wsl { wsl, distro }) = dk else { return Err("no WSL distro is chosen".into()) };
             // As root (wsl -u root asks for no password); systemd's service, else the init script.

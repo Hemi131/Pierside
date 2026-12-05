@@ -1,0 +1,4 @@
+ca-certificates 20261020-r0
+source: https://gitlab.alpinelinux.org/alpine/ca-certificates/-/archive/20261020/ca-certificates-20261020.tar.bz2
+
+(no licence file in its source; the licence named in the list applies, its text is below)

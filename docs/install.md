@@ -5,12 +5,12 @@ Pierside comes three ways. All three are the same Pierside, with the same featur
 | | [Desktop app](desktop-app.md) (recommended) | [Rancher Desktop extension](rancher-desktop.md) | [Docker Desktop extension](docker-desktop.md) |
 |---|---|---|---|
 | **What it is** | A program of its own for Windows and Linux | A **Pierside** tab inside Rancher Desktop, where Pierside started | A **Pierside** tab inside Docker Desktop |
-| **What you need** | Any Docker engine your `docker` command reaches: Rancher Desktop, Docker Desktop, Docker Engine on Linux, or Docker Engine in WSL on Windows (not Podman) | Rancher Desktop 1.23 or newer with **dockerd (moby)**; Windows, macOS or Linux | Docker Desktop with extensions enabled |
+| **What you need** | Any Docker engine your `docker` command reaches: Rancher Desktop, Docker Desktop, Docker Engine on Linux, or Docker Engine in WSL on Windows (not Podman). On Windows without any of them, only WSL 2: Pierside brings [its own engine](desktop-app.md#piersides-own-engine-windows) | Rancher Desktop 1.23 or newer with **dockerd (moby)**; Windows, macOS or Linux | Docker Desktop with extensions enabled |
 | **Install** | Download the installer, AppImage or `.deb` | `rdctl extension install ghcr.io/hemi131/pierside:latest` | `docker extension install ghcr.io/hemi131/pierside-extension:latest` |
 | **Updates** | Updates itself: **Update and restart** in About | Three commands, shown in Pierside when a new version is out | One or two commands, shown in Pierside |
 | **What differs** | Its own window; Compose and the Docker console use your own `docker` command | **Open in separate window** for a second monitor | No system notifications (alerts show in Pierside's window) |
 
-Not sure? Take the **desktop app**. If you already live in Rancher Desktop or Docker Desktop and want Pierside right there, take that extension. Several can be installed together: each keeps its own settings (see [Using the app next to an extension](desktop-app.md#using-the-app-next-to-an-extension)).
+Not sure? Take the **desktop app**; on Windows without Docker, it sets up an engine for you. If you already live in Rancher Desktop or Docker Desktop and want Pierside right there, take that extension. Several can be installed together: each keeps its own settings (see [Using the app next to an extension](desktop-app.md#using-the-app-next-to-an-extension)).
 
 macOS: the Rancher Desktop and Docker Desktop extensions work there; the desktop app isn't available for macOS yet.
 

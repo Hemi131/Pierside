@@ -8,3 +8,5 @@ backend/licenses-allowed.txt text eol=lf
 # docker-desktop/Dockerfile has a heredoc, whose end marker must be the whole line.
 Dockerfile text eol=lf
 *.dockerignore text eol=lf
+# Pierside's own engine: every file goes into the Linux distro as it is (wsl.conf, the start script).
+app/engine/** text eol=lf

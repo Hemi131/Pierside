@@ -2943,8 +2943,11 @@ version = "0.0.0"
 dependencies = [
  "auto-launch",
  "notify-rust",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -2954,6 +2957,8 @@ dependencies = [
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
  "ureq",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]

@@ -54,7 +54,7 @@ async def _db_info(docker: aiodocker.Docker, engine_id: str, refresh: bool = Fal
     cached = _db.get(engine_id)
     if cached and not refresh and time.monotonic() - cached[0] < DB_INFO_TTL_S:
         return cached[1]
-    info = await scanner.db_info(docker)
+    info = await scanner.db_info(docker, engine_id)
     _db[engine_id] = (time.monotonic(), info)
     return info
 
@@ -74,7 +74,7 @@ async def _prepare(docker: aiodocker.Docker, engine_id: str, phase) -> None:
         await scanner.sweep(docker)
         _swept.add(engine_id)
     phase("pulling")
-    await scanner.ensure_scanner(docker)
+    await scanner.ensure_scanner(docker, engine_id)
     if await scanner.ensure_volume(docker):
         _db.pop(engine_id, None)
 
@@ -87,11 +87,11 @@ async def _ensure_db(docker: aiodocker.Docker, engine_id: str, phase, force: boo
         return info, False
     phase("updating-db")
     try:
-        await scanner.update_db(docker, force=force)
+        await scanner.update_db(docker, engine_id, force=force)
         info = await _db_info(docker, engine_id, refresh=True)
     except ScanError as e:
         if info is None:
-            raise ScanError(f"{e}. The first scan on an engine needs it to reach the internet (ghcr.io).") from None
+            raise ScanError(f"{e}. The first scan on an engine needs it to reach {scanner.db_source_name(engine_id)}.") from None
         if force:
             raise
         log.info("using the old vulnerability database: %s", e)
@@ -108,7 +108,7 @@ async def _scan_locked(docker: aiodocker.Docker, engine_id: str, image_id: str, 
     phase("scanning")
     mount = await scanner.supports_image_mount(docker)
     try:
-        report = await scanner.scan(docker, image_id, mount)
+        report = await scanner.scan(docker, engine_id, image_id, mount)
     except ScanError:
         # The database may have gone since its age was read (the volume emptied by another install,
         # or deleted and created again by one): read it again, and once more with a fresh one.
@@ -116,7 +116,7 @@ async def _scan_locked(docker: aiodocker.Docker, engine_id: str, image_id: str, 
             raise
         info, stale = await _ensure_db(docker, engine_id, phase)
         phase("scanning")
-        report = await scanner.scan(docker, image_id, mount)
+        report = await scanner.scan(docker, engine_id, image_id, mount)
     phase("saving")
     parsed = scanner.parse_report(report)
     result = {

@@ -8,7 +8,9 @@ import aiodocker
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from app.services import hostenv
 from app.services.docker_client import query_json
+from app.services.engines import engines
 from app.services.swarm import STACK_LABEL, node_names, normalise_service, normalise_task, pick_advertise_addr, swarm_state
 
 router = APIRouter(prefix="/swarm", tags=["swarm"])
@@ -35,9 +37,18 @@ class InitBody(BaseModel):
     advertiseAddr: str = ""
 
 
+# Swarm's VXLAN port for an engine in WSL2: all WSL2 distros share one network namespace, where UDP 4789
+# is already taken when another engine there has Swarm on (every task then fails with "error creating
+# vxlan interface: file exists", verified next to Rancher Desktop). A single desktop node never has to
+# match other nodes' port.
+WSL_DATA_PATH_PORT = 4790
+
+
 @router.post("/init")
 async def init_swarm(body: InitBody):
-    data = {"ListenAddr": "0.0.0.0:2377", "AdvertiseAddr": body.advertiseAddr}
+    data: dict = {"ListenAddr": "0.0.0.0:2377", "AdvertiseAddr": body.advertiseAddr}
+    if engines.is_local and hostenv.local_engine() in ("pierside", "wsl"):
+        data["DataPathPort"] = WSL_DATA_PATH_PORT
     try:
         await query_json("swarm/init", method="POST", data=data)
     except aiodocker.DockerError as e:

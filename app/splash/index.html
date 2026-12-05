@@ -101,8 +101,9 @@
       <section class="choose" id="choose">
         <h2>Which engine should Pierside use?</h2>
         <p>
-          Pierside runs its backend on the engine you choose: a docker context's, or Docker Engine installed in a WSL distro. The choice is Pierside's own: your docker
+          Pierside runs its backend on the engine you choose: Pierside's own engine (Windows), a docker context's, or Docker Engine installed in a WSL distro. The choice is Pierside's own: your docker
           command keeps its current context. Each engine's backend keeps its own settings.
+          <a href="https://pierside.dev/desktop-app/#which-engine-to-choose" target="_blank">Which engine should I choose?</a>
         </p>
         <p class="note error" id="c-error"></p>
         <ul class="contexts" id="c-list"></ul>
@@ -189,7 +190,8 @@
         cList.appendChild(li);
       }
 
-      // kind: "context" (value = its name, "" = the CLI's current) or "wsl" (value = the distro).
+      // kind: "context" (value = its name, "" = the CLI's current), "wsl" (value = the distro), "own"
+      // (Pierside's own engine) or "none" (a line that can't be chosen).
       function option(value, title, about, checked, bad, kind = "context") {
         const li = document.createElement("li");
         const label = document.createElement("label");
@@ -218,11 +220,62 @@
         cList.appendChild(li);
       }
 
+      // What WSL lacks for Pierside's engine: Microsoft's setup (Windows asks for permission; it may
+      // want a restart, which Pierside leaves to the user) and Microsoft's page about the problem.
+      function wslHelp(own) {
+        const li = document.createElement("li");
+        const box = document.createElement("div");
+        box.className = "buttons";
+        box.style.padding = "0 8px 6px 32px";
+        const note = document.createElement("span");
+        note.className = "note";
+        if (own.canInstallWsl) {
+          const b = document.createElement("button");
+          b.className = "secondary";
+          b.textContent = "Install WSL…";
+          b.onclick = async () => {
+            b.disabled = true;
+            note.className = "note";
+            note.textContent = "Installing WSL… Windows asks for permission first.";
+            try {
+              // Pierside's engine is now the choice: the next start sets it up.
+              const restart = await invoke("install_wsl");
+              if (restart) {
+                note.textContent = "WSL is installed. Restart Windows, then open Pierside again and click Use this engine.";
+              } else {
+                note.textContent = "WSL is installed.";
+                await invoke("use_own_engine");
+                choose.classList.remove("shown");
+                steps.textContent = "";
+                back = null;
+              }
+            } catch (e) {
+              note.className = "note error";
+              note.textContent = "WSL wasn't installed: " + e;
+              b.disabled = false;
+            }
+          };
+          box.appendChild(b);
+        }
+        if (own.link) {
+          const a = document.createElement("a");
+          a.className = "note";
+          a.href = own.link;
+          a.target = "_blank";
+          a.textContent = "Microsoft's help";
+          box.appendChild(a);
+        }
+        box.appendChild(note);
+        li.appendChild(box);
+        cList.appendChild(li);
+      }
+
       async function openChoose() {
         back = [waiting, problem].find((x) => x.classList.contains("shown")) || null;
         waiting.classList.remove("shown");
         problem.classList.remove("shown");
         cList.textContent = "";
+        document.getElementById("c-cancel").hidden = false;
         cError.textContent = "Reading the docker contexts and WSL distros…";
         cError.className = "note";
         choose.classList.add("shown");
@@ -236,23 +289,64 @@
         }
         cError.className = "note error";
         const wslChosen = c.chosenWsl || null;
-        const noCli = c.error && !c.items.length && (c.wsl.length || c.wslError);
+        const noCli = c.noCli;
         cError.textContent = noCli
-          ? ""
+          ? c.own
+            ? "No Docker was found on this computer. Pierside's engine sets one up for you, with nothing else to install."
+            : ""
           : c.error
             ? "docker context ls failed: " + c.error
             : c.dockerHost && !wslChosen
               ? "DOCKER_HOST is set (" + c.dockerHost + "). It wins over every context, so a choice here takes effect only once DOCKER_HOST is unset."
               : "";
-        if (!noCli) {
-          if (c.wsl.length) heading("Docker contexts");
-          const current = c.items.find((x) => x.current);
-          option("", "The docker command's current context" + (current ? " (" + current.name + ")" : ""), "Follows docker context use", !c.chosen && !wslChosen, "");
-          for (const x of c.items) {
-            option(x.name, x.name, [x.description, x.endpoint].filter(Boolean).join(" · "), !wslChosen && c.chosen === x.name, x.error);
+        // The two usual choices first: the docker command's current context (Docker Desktop, Rancher
+        // Desktop, Docker Engine on Linux) and Pierside's own engine (Windows, also with no docker CLI).
+        const own = c.own;
+        if (noCli) cError.className = "note";
+        // The first start: nothing behind the list to go back to.
+        if (c.firstStart && !back) {
+          document.getElementById("c-cancel").hidden = true;
+          if (!cError.textContent) {
+            cError.className = "note";
+            cError.textContent = "Welcome to Pierside. Choose the Docker engine it should use; you can change it later in About → Local engine.";
           }
         }
-        if (c.wsl.length || c.wslError) heading("Docker Engine in WSL");
+        if (!noCli || own) heading("Recommended");
+        if (!noCli) {
+          const current = c.items.find((x) => x.current);
+          option(
+            "",
+            "The docker command's current context" + (current ? " (" + current.name + ")" : ""),
+            "The engine you already use: Docker Desktop, Rancher Desktop or Docker Engine. Follows docker context use.",
+            !c.chosen && !wslChosen && !c.chosenOwn,
+            "",
+          );
+        }
+        if (own) {
+          const about = !own.available
+            ? "A WSL2 distro just for Pierside, with Docker Engine in it."
+            : own.installed
+              ? "Installed" + (own.version ? " (" + own.version + ")" : "") + ". A WSL2 distro just for Pierside; it runs while Pierside runs."
+              : "Downloads " + (own.downloadMb ? "about " + own.downloadMb + " MB" : "Docker Engine") +
+                " and sets up a WSL2 distro just for Pierside. No Docker Desktop or Rancher Desktop needed.";
+          // With no docker CLI it is the one choice that works: selected already, unless another is chosen.
+          const pick = c.chosenOwn || (noCli && own.available && !wslChosen);
+          option("", "Pierside's engine", about, pick, own.problem || "", own.available ? "own" : "none");
+          if (own.canInstallWsl || own.link) wslHelp(own);
+        }
+        // Every context by its name, the current one too: choosing one here pins it, whatever
+        // `docker context use` says later (the first line follows it).
+        const named = noCli ? [] : c.items;
+        if (named.length) {
+          heading("Docker contexts (Pierside stays on the one chosen)");
+          for (const x of named) {
+            const about = [x.current ? "Current now" : "", x.description, x.endpoint].filter(Boolean).join(" · ");
+            option(x.name, x.name, about, !wslChosen && !c.chosenOwn && c.chosen === x.name, x.error);
+          }
+        }
+        // WSL itself failing is already said on Pierside's engine's line.
+        const wslError = own && !own.available ? null : c.wslError;
+        if (c.wsl.length || wslError) heading("Docker Engine in WSL");
         for (const w of c.wsl) {
           const about = !w.running
             ? "Not running, so not checked for Docker Engine. Choosing it starts the distro and checks."
@@ -261,7 +355,7 @@
               : "Docker Engine is installed; it didn't answer (it can be started on the next screen)";
           option(w.distro, w.distro, about, wslChosen !== null && wslChosen.toLowerCase() === w.distro.toLowerCase(), "", "wsl");
         }
-        if (c.wslError) option("", "", "", false, "Reading the WSL distros failed: " + c.wslError, "none");
+        if (wslError) option("", "", "", false, "Reading the WSL distros failed: " + wslError, "none");
         cList.querySelectorAll('input[data-kind="none"]').forEach((x) => (x.disabled = true));
       }
 
@@ -269,7 +363,9 @@
         const picked = cList.querySelector("input:checked");
         if (!picked || picked.dataset.kind === "none") return;
         try {
-          if (picked.dataset.kind === "wsl") {
+          if (picked.dataset.kind === "own") {
+            await invoke("use_own_engine");
+          } else if (picked.dataset.kind === "wsl") {
             cError.className = "note";
             cError.textContent = "Checking the distro…";
             await invoke("use_wsl", { distro: picked.value });
@@ -316,6 +412,8 @@
         } else if (s.type === "ready") {
           steps.querySelectorAll("li.current").forEach((li) => li.classList.remove("current"));
         } else if (s.type === "choose") {
+          // A step before it (removing Pierside's engine) is over.
+          steps.querySelectorAll("li.current").forEach((li) => li.classList.remove("current"));
           void openChoose();
         }
       }

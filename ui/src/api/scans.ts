@@ -251,6 +251,25 @@ export interface DatabaseState {
   published: number | null; // when the newest published one was built; null if the registry didn't answer
   publishedCheckedAt: number | null; // when the backend asked the registry (it keeps the answer 30 min)
   newer: boolean; // that one is clearly newer than the engine's
+  source: string | null; // the user's own database repository; null = Trivy's defaults
+}
+
+/** Where one engine gets the scanner and its database from (null: the defaults), e.g. a company mirror. */
+export interface ScannerSettings {
+  engine: string;
+  engineName: string;
+  dbRepository: string | null;
+  scannerRepository: string | null;
+  insecure: boolean; // don't check TLS for the database download and the newest-database check
+  defaults: { dbRepository: string; scannerRepository: string; scannerTag: string; scannerDigest: string };
+}
+
+export async function getScannerSettings(engine: string): Promise<ScannerSettings> {
+  return api.get<ScannerSettings>(`/scans/settings?engine=${encodeURIComponent(engine)}`);
+}
+
+export async function saveScannerSettings(s: Pick<ScannerSettings, "engine" | "dbRepository" | "scannerRepository" | "insecure">): Promise<ScannerSettings> {
+  return api.put<ScannerSettings>("/scans/settings", s);
 }
 
 /** The engine's database and the newest published one (the backend reads its ~1 KB manifest, cached 30 min). */

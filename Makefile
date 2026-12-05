@@ -10,7 +10,7 @@ DD_CONTEXT ?= desktop-linux
 # Rancher names the compose project rd-extension-<sanitised image id>.
 BACKEND_FILTER = label=com.docker.compose.service=pierside
 
-.PHONY: build install uninstall reinstall dev logs test dd-build dd-install dd-reinstall dd-uninstall dd-dev dd-logs app-sidecar app-dev app-build app-build-docker
+.PHONY: build install uninstall reinstall dev logs test dd-build dd-install dd-reinstall dd-uninstall dd-dev dd-logs app-sidecar app-dev app-build app-build-docker engine-rootfs engine-notices
 
 build:
 	docker build $(if $(VERSION),--build-arg VERSION=$(VERSION)) -t $(REF) .
@@ -143,3 +143,16 @@ app-build: app-sidecar app/node_modules
 # no Rust, Node.js or Visual Studio needed. Installer in app/src-tauri/target/docker/.
 app-build-docker:
 	DOCKER_BUILDKIT=1 docker buildx build -f app/docker/Dockerfile --build-arg SIDECAR_IMAGE=$(SIDECAR_IMAGE) 	  --build-arg VERSION=$(VERSION) --output type=local,dest=app/src-tauri/target/docker .
+
+# Pierside's own engine (Windows, WSL2): the distro's rootfs, its sha256 and licence list in app/engine/out/.
+# Its version is app/engine/'s git tree (an installed engine is updated only when that changes).
+ENGINE_VERSION = $(or $(shell git rev-parse --short=12 HEAD:app/engine 2>/dev/null),dev)$(if $(shell git status --porcelain -- app/engine 2>/dev/null),-dev)
+engine-rootfs:
+	DOCKER_BUILDKIT=1 docker buildx build --target out --build-arg VERSION=$(ENGINE_VERSION) \
+	  --output type=local,dest=app/engine/out app/engine
+
+# After a package change: the packages' licence files and texts (committed), sources/ (gitignored).
+engine-notices:
+	DOCKER_BUILDKIT=1 docker buildx build --target base --load -t pierside-engine-base:notices app/engine
+	docker run --rm -v "$(CURDIR)/app/engine:/e" pierside-engine-base:notices sh -c \
+	  "cp /lib/apk/db/installed /tmp/installed && apk add -q --no-cache curl git tar xz bzip2 zstd && sh /e/notices.sh /tmp/installed /e/licenses-allowed.txt /e"

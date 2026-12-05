@@ -200,7 +200,7 @@ export function ContainerRow({ c, stats, nested, selected, onSelect, pending, sh
           <Link href={href("images", c.image)} underline="hover" color="inherit" onClick={(e) => e.stopPropagation()} noWrap sx={{ display: "block", maxWidth: 240, minWidth: 0 }} title={c.image}>
             {displayImage(c.image)}
           </Link>
-          {showVulns && c.imageId && <SeverityCounts compact summary={scans?.[c.imageId]} />}
+          {showVulns && c.imageId && <SeverityCounts compact summary={scans?.[c.imageId]} onOpen={() => navigate("images", c.imageId, "vulnerabilities")} />}
         </Stack>
       </TableCell>
       <TableCell>

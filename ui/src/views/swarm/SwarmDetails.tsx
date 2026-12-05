@@ -194,6 +194,7 @@ export function ServiceDetail({ id, tab }: { id: string; tab?: string }) {
                     {s.running ?? 0} of {s.desired} replicas running. Latest task failure ({relativeTime(lastFailed.timestamp)}): <b>{lastFailed.error}</b>
                     {lastFailed.exitCode != null ? ` (exit code ${lastFailed.exitCode})` : ""}. Check the Logs tab; if the restart policy gave up, fix the image or command and restart
                     the service.
+                    {lastFailed.hint && <Box sx={{ mt: 1 }}>{lastFailed.hint}</Box>}
                   </Alert>
                 )}
                 <TasksTable tasks={data.tasks} />

@@ -4,8 +4,8 @@ import { Alert, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, Dia
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import { api, openExternal } from "../api/ddclient";
 import { host } from "../host";
-import type { AutostartState } from "../host/types";
-import { copyText } from "../utils/format";
+import type { AutostartState, OwnEngineStatus } from "../host/types";
+import { copyText, formatBytes } from "../utils/format";
 import { MONO, setThemeChoice, ThemeChoice, useThemeChoice } from "../theme";
 import { useFeedback } from "./Feedback";
 import { LicensesDialog } from "./LicensesDialog";
@@ -88,6 +88,62 @@ function AppUpdate({ latest }: { latest: string | null }) {
 
 /** Pierside's app: start at sign-in, and whether that start opens minimized. Read each time About opens,
  *  since the system's own startup settings (Task Manager) can switch it off meanwhile. */
+/** Pierside's own engine, when it is installed: what it is, its disk, its network rules, and Remove. */
+function OwnEngine({ open }: { open: boolean }) {
+  const own = host.ownEngine!;
+  const { toast, confirm } = useFeedback();
+  const [state, setState] = useState<OwnEngineStatus | null>(null);
+  const [removing, setRemoving] = useState(false);
+  useEffect(() => {
+    if (open) void own.status().then(setState, () => setState(null));
+  }, [open, own]);
+  if (!state?.installed) return null;
+  const remove = async () => {
+    const ok = await confirm({
+      title: "Remove Pierside's engine?",
+      message:
+        "This deletes the engine's WSL distro with all its containers, images, volumes and networks. That includes what Pierside keeps on this engine (the volume pierside-app-data): the SSH engines you added and their keys, AI access connections, scan results and other settings. Pierside's backends on other engines keep theirs. You can set the engine up again later from the start screen.",
+      confirmLabel: "Remove",
+      destructive: true,
+    });
+    if (!ok) return;
+    setRemoving(true);
+    try {
+      await own.remove();
+      setState({ ...state, installed: false });
+      toast("success", "Pierside's engine was removed");
+    } catch (e) {
+      toast("error", `Couldn't remove Pierside's engine: ${String((e as Error)?.message ?? e)}`);
+    } finally {
+      setRemoving(false);
+    }
+  };
+  const facts = [state.version && `Version ${state.version}`, state.diskBytes !== null && `${formatBytes(state.diskBytes)} on disk`, state.running ? "running" : "stopped"]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <Box sx={{ mt: 2 }}>
+      <Stack direction="row" alignItems="center" spacing={2}>
+        <Box sx={{ flex: 1, minWidth: 0 }}>
+          <Typography>Pierside's engine</Typography>
+          <Typography variant="body2" color="text.secondary">
+            {facts}. A WSL2 distro just for Pierside; it stops when Pierside quits. Its disk grows with images and volumes and doesn't shrink by itself.
+          </Typography>
+        </Box>
+        <Button size="small" variant="outlined" color="error" disabled={removing} onClick={() => void remove()}>
+          Remove…
+        </Button>
+      </Stack>
+      {state.rulesRestored && (
+        <Alert severity="info" sx={{ mt: 1 }}>
+          Something else on this computer removed the engine's network rules (another WSL distro's firewall, for example); Pierside set them again at{" "}
+          {new Date(state.rulesRestored).toLocaleString()}. Until then its containers couldn't reach the internet.
+        </Alert>
+      )}
+    </Box>
+  );
+}
+
 function SignInStart() {
   const autostart = host.autostart!;
   const { toast } = useFeedback();
@@ -168,7 +224,9 @@ export function VersionFooter() {
     if (open) void host.dockerPrefix?.().then(setPrefix);
   }, [open]);
   const engineText =
-    prefix[0] === "wsl.exe"
+    prefix[0] === "wsl.exe" && prefix[2] === "pierside-engine"
+      ? "Pierside's own engine, chosen in Pierside."
+      : prefix[0] === "wsl.exe"
       ? `Docker Engine in the WSL distro "${prefix[2]}", chosen in Pierside.`
       : prefix[1] === "--context"
         ? `Docker context "${prefix[2]}", chosen in Pierside.`
@@ -263,6 +321,7 @@ export function VersionFooter() {
               </Button>
             </Stack>
           )}
+          {host.ownEngine && <OwnEngine open={open} />}
           <Stack direction="row" alignItems="center" spacing={2} sx={{ mt: 2 }}>
             <Box sx={{ flex: 1, minWidth: 0 }}>
               <Typography>Appearance</Typography>

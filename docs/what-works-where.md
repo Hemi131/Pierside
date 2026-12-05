@@ -34,7 +34,7 @@ The desktop app and an extension are separate installations: each has its own ba
 
 ## Local engine or SSH engine
 
-The local engine is the Docker on your computer: Rancher Desktop's, Docker Desktop's, or Docker Engine on Linux or in WSL (the desktop app on Windows). An SSH engine is Docker on another machine, which Pierside reaches through an SSH connection (see [Remote engines over SSH](remote-engines.md)). Lists, logs, shells, stats, files in containers and volumes, images, networks and Swarm work the same on both. These differ:
+The local engine is the Docker on your computer: Rancher Desktop's, Docker Desktop's, Docker Engine on Linux or in WSL, or Pierside's own engine (the desktop app on Windows). An SSH engine is Docker on another machine, which Pierside reaches through an SSH connection (see [Remote engines over SSH](remote-engines.md)). Lists, logs, shells, stats, files in containers and volumes, images, networks and Swarm work the same on both. These differ:
 
 | Feature | Local engine | SSH engine | Why |
 |---|---|---|---|

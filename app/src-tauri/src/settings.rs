@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::docker::{self, Choice};
-use crate::wsl;
+use crate::{own_engine, wsl};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -17,14 +17,46 @@ pub struct Settings {
     /// The docker inside this WSL distro; wins over `context` (choosing one clears the other).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl: Option<String>,
+    /// Pierside's own engine (own_engine.rs); wins over both (choosing another clears it).
+    #[serde(default, rename = "ownEngine", skip_serializing_if = "std::ops::Not::not")]
+    pub own_engine: bool,
     /// A start at sign-in (autostart.rs) opens the window minimized.
     #[serde(default = "yes", rename = "startMinimized")]
     pub start_minimized: bool,
+    /// A start has reached the backend once. Until then every start opens the list of engines
+    /// first. None: settings from before this was kept (`first_start`).
+    #[serde(default, rename = "startedOnce", skip_serializing_if = "Option::is_none")]
+    pub started_once: Option<bool>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { context: None, wsl: None, start_minimized: true }
+        Settings { context: None, wsl: None, own_engine: false, start_minimized: true, started_once: None }
+    }
+}
+
+/// Whether no start has reached the backend yet (the list of engines comes first). An app from
+/// before `startedOnce` has used its window already (the window-state plugin's file, written when
+/// it closes), so it counts as started; a new one is recorded as not started, once.
+pub fn first_start(config_dir: &Path) -> bool {
+    let mut s = load(config_dir);
+    match s.started_once {
+        Some(done) => !done,
+        None => {
+            let used = config_dir.join(".window-state.json").exists();
+            s.started_once = Some(used);
+            let _ = save(config_dir, &s);
+            !used
+        }
+    }
+}
+
+/// A start reached the backend: from now on the app starts on its engine without asking.
+pub fn mark_started(config_dir: &Path) {
+    let mut s = load(config_dir);
+    if s.started_once != Some(true) {
+        s.started_once = Some(true);
+        let _ = save(config_dir, &s);
     }
 }
 
@@ -34,15 +66,19 @@ fn yes() -> bool {
 
 impl Settings {
     pub fn choice(&self) -> Choice {
+        if self.own_engine {
+            return Choice::Wsl(own_engine::DISTRO.into());
+        }
         match &self.wsl {
             Some(d) if wsl::valid_distro(d) => Choice::Wsl(d.clone()),
             _ => Choice::Context(self.context.clone()),
         }
     }
     pub fn set(&mut self, c: &Choice) {
-        (self.context, self.wsl) = match c {
-            Choice::Context(name) => (name.clone(), None),
-            Choice::Wsl(d) => (None, Some(d.clone())),
+        (self.context, self.wsl, self.own_engine) = match c {
+            c if own_engine::is_own(c) => (None, None, true),
+            Choice::Context(name) => (name.clone(), None, false),
+            Choice::Wsl(d) => (None, Some(d.clone()), false),
         };
     }
 }
@@ -100,30 +136,41 @@ pub struct Contexts {
     pub chosen_wsl: Option<String>,
     /// Reading the WSL distros failed: its words (None also when there is no WSL).
     pub wsl_error: Option<String>,
+    /// Pierside's own engine (Windows only).
+    pub own: Option<own_engine::Offer>,
+    /// The app uses it.
+    pub chosen_own: bool,
+    /// There is no docker CLI on this computer (so no docker context either).
+    pub no_cli: bool,
+    /// No start has reached the backend yet: the list is the first screen, with nothing to cancel to.
+    pub first_start: bool,
 }
 
 pub fn contexts(dk: Option<&Path>) -> Contexts {
-    let (wsl, wsl_error) = std::thread::scope(|s| {
+    // The distros and Pierside's own engine are asked while the contexts are read.
+    let ((wsl, wsl_error), own, (items, error)) = std::thread::scope(|s| {
         let w = s.spawn(|| if wsl::exe().is_some() { wsl::items() } else { Ok(Vec::new()) });
-        // The distros are asked while the contexts are read.
-        let found = w.join().unwrap_or_else(|_| Err("reading the WSL distros failed".into()));
-        match found {
+        let o = s.spawn(own_engine::offer);
+        let listed = match dk {
+            Some(dk) => {
+                let out = docker::run_cli_default(dk, &["context", "ls", "--format", "{{json .}}"], Duration::from_secs(20));
+                (parse_contexts(&out.stdout), (!out.ok()).then(|| out.problem()))
+            }
+            None => (Vec::new(), Some("The docker CLI wasn't found on this computer".into())),
+        };
+        let found = match w.join().unwrap_or_else(|_| Err("reading the WSL distros failed".into())) {
             Ok(v) => (v, None),
             Err(e) => (Vec::new(), Some(e)),
-        }
+        };
+        (found, o.join().ok().flatten(), listed)
     });
-    let (items, error) = match dk {
-        Some(dk) => {
-            let out = docker::run_cli_default(dk, &["context", "ls", "--format", "{{json .}}"], Duration::from_secs(20));
-            (parse_contexts(&out.stdout), (!out.ok()).then(|| out.problem()))
-        }
-        None => (Vec::new(), Some("The docker CLI wasn't found on this computer".into())),
+    let choice = docker::choice();
+    let chosen_own = own_engine::is_own(&choice);
+    let chosen_wsl = match choice {
+        Choice::Wsl(d) if !chosen_own => Some(d),
+        _ => None,
     };
-    let chosen_wsl = match docker::choice() {
-        Choice::Wsl(d) => Some(d),
-        Choice::Context(_) => None,
-    };
-    Contexts { items, chosen: docker::context(), docker_host: docker::docker_host(), error, wsl, chosen_wsl, wsl_error }
+    Contexts { items, chosen: docker::context(), docker_host: docker::docker_host(), error, wsl, chosen_wsl, wsl_error, own, chosen_own, no_cli: dk.is_none(), first_start: false }
 }
 
 /// Docker's own rule for context names; also what host/mcpsetup accepts after `--context`.
@@ -164,7 +211,7 @@ not json"#;
         let dir = std::env::temp_dir().join(format!("pierside-settings-test-{}", std::process::id()));
         assert_eq!(load(&dir).context, None, "missing file");
         assert!(load(&dir).start_minimized, "missing file");
-        save(&dir, &Settings { context: Some("desktop-linux".into()), wsl: None, start_minimized: false }).unwrap();
+        save(&dir, &Settings { context: Some("desktop-linux".into()), wsl: None, own_engine: false, start_minimized: false, started_once: None }).unwrap();
         assert!(!load(&dir).start_minimized);
         assert_eq!(load(&dir).context.as_deref(), Some("desktop-linux"));
         assert_eq!(load(&dir).choice(), Choice::Context(Some("desktop-linux".into())));
@@ -176,12 +223,41 @@ not json"#;
         assert_eq!((l.context.as_deref(), l.choice()), (None, Choice::Wsl("Ubuntu".into())));
         let mut s = l;
         s.set(&Choice::Context(None));
-        assert_eq!((s.choice(), s.wsl), (Choice::Context(None), None));
+        assert_eq!((s.choice(), s.wsl.clone()), (Choice::Context(None), None));
+        // Pierside's own engine: a flag of its own, and choosing another clears it.
+        s.set(&Choice::Wsl(own_engine::DISTRO.into()));
+        assert_eq!((s.own_engine, s.wsl.as_deref(), s.context.as_deref()), (true, None, None));
+        save(&dir, &s).unwrap();
+        assert_eq!(load(&dir).choice(), Choice::Wsl(own_engine::DISTRO.into()));
+        assert!(String::from_utf8(std::fs::read(file(&dir)).unwrap()).unwrap().contains("\"ownEngine\": true"));
+        s.set(&Choice::Wsl("Ubuntu".into()));
+        assert_eq!((s.own_engine, s.choice()), (false, Choice::Wsl("Ubuntu".into())));
         // settings.json from before WSL; a name that isn't one falls back to the context.
         assert_eq!(serde_json::from_str::<Settings>(r#"{"context":"x"}"#).unwrap().choice(), Choice::Context(Some("x".into())));
         assert_eq!(serde_json::from_str::<Settings>(r#"{"wsl":"a b"}"#).unwrap().choice(), Choice::Context(None));
         // settings.json from before the sign-in start: minimized.
         assert!(serde_json::from_str::<Settings>(r#"{"context":"x"}"#).unwrap().start_minimized);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_start_until_one_worked() {
+        let base = std::env::temp_dir().join(format!("pierside-first-test-{}", std::process::id()));
+        // A new install: the list first, also on the next start (its window has closed meanwhile).
+        let new = base.join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        assert!(first_start(&new));
+        std::fs::write(new.join(".window-state.json"), "{}").unwrap();
+        assert!(first_start(&new));
+        mark_started(&new);
+        assert!(!first_start(&new));
+        // An install from before startedOnce: its window was used, settings.json may hold a choice.
+        let old = base.join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(".window-state.json"), "{}").unwrap();
+        std::fs::write(file(&old), r#"{"context":"x"}"#).unwrap();
+        assert!(!first_start(&old));
+        assert_eq!(load(&old).choice(), Choice::Context(Some("x".into())));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

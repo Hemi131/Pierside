@@ -101,6 +101,21 @@ def normalise_service(s: dict) -> dict:
     }
 
 
+# Swarm's default VXLAN port (UDP 4789) taken by another engine in the same network namespace (WSL2's
+# shared one): every task fails like this (verified next to Rancher Desktop's Swarm).
+VXLAN_TAKEN = "error creating vxlan interface: file exists"
+
+
+def task_hint(error: str | None) -> str | None:
+    """A word of explanation for a task error the engine's own words don't explain."""
+    if error and VXLAN_TAKEN in error.lower():
+        return (
+            "Another engine on this computer uses Swarm's network port (UDP 4789); in WSL all engines share one network. "
+            "Leave the Swarm and create it again from Pierside (it picks port 4790 there), or with docker swarm init --data-path-port 4790."
+        )
+    return None
+
+
 def normalise_task(t: dict, nodes: dict[str, str]) -> dict:
     status = t.get("Status") or {}
     cs = status.get("ContainerStatus") or {}
@@ -114,6 +129,7 @@ def normalise_task(t: dict, nodes: dict[str, str]) -> dict:
         "desiredState": t.get("DesiredState"),
         "message": status.get("Message"),
         "error": status.get("Err"),
+        "hint": task_hint(status.get("Err")),
         "timestamp": status.get("Timestamp"),
         "containerId": cs.get("ContainerID"),
         "exitCode": cs.get("ExitCode"),

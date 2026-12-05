@@ -2,7 +2,8 @@
 
   python app/licenses.py prepare [--strict]
       Pierside's LICENSE and NOTICE, the crates' licences (cargo about generate, src-tauri/about.toml
-      and about.hbs) and, on Windows, the WebView2 loader's licence. Without cargo-about a placeholder
+      and about.hbs) and, on Windows, the WebView2 loader's licence and the package list of Pierside's
+      own engine (app/engine/out/engine-licenses.txt, when built). Without cargo-about a placeholder
       says so, unless --strict (CI), which fails instead.
   python app/licenses.py linux-libs <AppImage>
       Lists the libraries the AppImage bundles, with their Ubuntu package, version, source package and
@@ -32,6 +33,13 @@ def prepare(strict: bool) -> None:
         shutil.copyfile(ROOT / name, OUT / name)
     if sys.platform == "win32":
         shutil.copyfile(APP / "licenses-extra" / "webview2.txt", OUT / "webview2.txt")
+        # Pierside's own engine: the Alpine packages of its rootfs (written and checked by its build,
+        # app/engine/licenses.sh). A build that carries the engine's download must carry the list.
+        engine = APP / "engine" / "out" / "engine-licenses.txt"
+        if engine.is_file():
+            shutil.copyfile(engine, OUT / "engine.txt")
+        elif strict and os.environ.get("PIERSIDE_ENGINE_URL"):
+            sys.exit(f"{engine} is missing (make.ps1 engine-rootfs, or the CI's engine job)")
     target = OUT / "app.txt"
     if shutil.which("cargo-about") is None:
         if strict:

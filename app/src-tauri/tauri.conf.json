@@ -28,7 +28,8 @@
     "createUpdaterArtifacts": false,
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "./nsis/hooks.nsh"
       }
     },
     "linux": {

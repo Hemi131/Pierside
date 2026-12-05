@@ -48,8 +48,36 @@ function Box1({ sev, n, faded }: { sev: Severity; n: number; faded: boolean }) {
 /**
  * Severity counts of an image's last scan, like Docker Desktop's: "1C 30H 113M 91L". `compact` shows
  * critical and high only (Containers list). A running scan shows a spinner; never scanned, a dash.
+ * `onOpen` makes it a button (the image's Vulnerabilities tab); the click doesn't reach the row.
  */
-export function SeverityCounts({ summary, job, compact = false }: { summary?: ScanSummary; job?: ScanJob; compact?: boolean }) {
+export function SeverityCounts({ summary, job, compact = false, onOpen }: { summary?: ScanSummary; job?: ScanJob; compact?: boolean; onOpen?: () => void }) {
+  const content = counts(summary, job, compact);
+  if (!content || !onOpen) return content;
+  return (
+    <Box
+      component="span"
+      role="button"
+      tabIndex={0}
+      aria-label="Show vulnerabilities"
+      onClick={(e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        onOpen();
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.stopPropagation();
+        e.preventDefault();
+        onOpen();
+      }}
+      sx={{ display: "inline-flex", cursor: "pointer", borderRadius: 0.5, "&:hover": { filter: "brightness(1.15)" }, "&:focus-visible": { outline: 2, outlineColor: "primary.main", outlineOffset: 1 } }}
+    >
+      {content}
+    </Box>
+  );
+}
+
+function counts(summary: ScanSummary | undefined, job: ScanJob | undefined, compact: boolean) {
   if (job) {
     return (
       <Tooltip title={`${PHASE_LABEL[job.phase]}…`}>

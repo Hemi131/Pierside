@@ -2,9 +2,9 @@
 # Usage: ./make.ps1 <target> [-Suite <part of a test file name>] [-Full] [-Serial] [-DdContext <context>] [-Version X.Y.Z]
 #   Rancher Desktop:  build | install | uninstall | reinstall | dev | logs | test
 #   Docker Desktop:   dd-build | dd-install | dd-uninstall | dd-reinstall | dd-dev | dd-logs
-#   Desktop app:      app-dev | app-build | app-build-docker
+#   Desktop app:      app-dev | app-build | app-build-docker | engine-rootfs | engine-notices
 param(
-    [Parameter(Position = 0)][ValidateSet("build", "install", "uninstall", "reinstall", "dev", "logs", "test", "app-dev", "app-build", "app-build-docker", "dd-build", "dd-install", "dd-reinstall", "dd-uninstall", "dd-dev", "dd-logs")]
+    [Parameter(Position = 0)][ValidateSet("build", "install", "uninstall", "reinstall", "dev", "logs", "test", "app-dev", "app-build", "app-build-docker", "engine-rootfs", "engine-notices", "dd-build", "dd-install", "dd-reinstall", "dd-uninstall", "dd-dev", "dd-logs")]
     [string]$Target = "build",
     [string]$Image = "pierside/extension",
     [string]$Tag = "dev",
@@ -224,8 +224,11 @@ switch ($Target) {
         Use-Cargo
         if (-not (Test-Path app/node_modules)) { Invoke-Checked npm @("--prefix", "app", "install", "--no-audit", "--no-fund") }
         $env:PIERSIDE_IMAGE = $Ref
+        # Pierside's own engine from engine-rootfs, when built (a development build has no download of its own).
+        $rootfs = Get-ChildItem app/engine/out -Filter "pierside-engine-*-x86_64.tar.gz" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($rootfs) { $env:PIERSIDE_ENGINE_ROOTFS = $rootfs.FullName }
         try { Invoke-Checked npm (@("--prefix", "app", "run", "tauri", "dev", "--") + (Get-AppConfigArgs)) }
-        finally { Remove-Item Env:PIERSIDE_IMAGE -ErrorAction SilentlyContinue }
+        finally { Remove-Item Env:PIERSIDE_IMAGE, Env:PIERSIDE_ENGINE_ROOTFS -ErrorAction SilentlyContinue }
     }
     "app-build" {
         Get-Sidecar
@@ -244,6 +247,25 @@ switch ($Target) {
         $env:DOCKER_BUILDKIT = "1"
         Invoke-Checked docker @("buildx", "build", "-f", "app/docker/Dockerfile", "--build-arg", "SIDECAR_IMAGE=$sidecar", "--build-arg", "VERSION=$Version", "--output", "type=local,dest=$out", ".")
         Get-ChildItem $out -Filter *.exe | ForEach-Object { Write-Host "Installer: $($_.FullName)" }
+    }
+    # Pierside's own engine (Windows, WSL2): the distro's rootfs, its sha256 and licence list in app/engine/out/.
+    # Its version is app/engine/'s git tree (an installed engine is updated only when that changes; CI does
+    # the same), with "-dev" for uncommitted changes there.
+    "engine-rootfs" {
+        $env:DOCKER_BUILDKIT = "1"
+        $v = git rev-parse --short=12 HEAD:app/engine 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $v) { $v = "dev" }
+        elseif (git status --porcelain -- app/engine) { $v = "$v-dev" }
+        Invoke-Checked docker @("buildx", "build", "--target", "out", "--build-arg", "VERSION=$v", "--output", "type=local,dest=app/engine/out", "app/engine")
+        Get-ChildItem app/engine/out -Filter "pierside-engine-$v-*" | ForEach-Object { Write-Host "Engine: $($_.FullName)" }
+    }
+    "engine-notices" {
+        # After a package change in app/engine/Dockerfile: the packages' licence files (notices/) and the
+        # licence texts (license-texts/), committed; sources/ is gitignored (CI attaches its own to the release).
+        $env:DOCKER_BUILDKIT = "1"
+        Invoke-Checked docker @("buildx", "build", "--target", "base", "--load", "-t", "pierside-engine-base:notices", "app/engine")
+        Invoke-Checked docker @("run", "--rm", "-v", "$((Resolve-Path app/engine).Path):/e", "pierside-engine-base:notices", "sh", "-c",
+            "cp /lib/apk/db/installed /tmp/installed && apk add -q --no-cache curl git tar xz bzip2 zstd && sh /e/notices.sh /tmp/installed /e/licenses-allowed.txt /e")
     }
     "logs" {
         $id = docker ps -q --filter "label=com.docker.compose.service=pierside" | Select-Object -First 1

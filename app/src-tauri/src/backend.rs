@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::docker::{self, Cli, Output};
-use crate::engines;
+use crate::{engines, own_engine};
 
 pub const CONTAINER: &str = "pierside-app";
 pub const VOLUME: &str = "pierside-app-data";
@@ -351,7 +351,9 @@ fn unreachable(dk: &Cli, place: &str, version: &Output) -> Problem {
     problem(
         &format!("The Docker engine of {place} isn't reachable"),
         version,
-        Some(if denied && dk.wsl_distro().is_some() {
+        Some(if own_engine::is_own_cli(dk) {
+            "Quit Pierside and start it again. If that doesn't help, its log is in the distro: wsl -d pierside-engine cat /var/log/pierside-engine.log"
+        } else if denied && dk.wsl_distro().is_some() {
             "The distro's default user may not use the Docker socket. Add it to the docker group in the distro (sudo usermod -aG docker $USER), run wsl --terminate <distro> in Windows, then try again."
         } else if denied {
             "Your user may not use the Docker socket. Add it to the docker group (sudo usermod -aG docker $USER), log out and in again, then try again."
@@ -369,6 +371,7 @@ fn unreachable(dk: &Cli, place: &str, version: &Output) -> Problem {
 
 fn waiting_hint(dk: &Cli, context: &str, starters: &[engines::Starter]) -> String {
     let start = match starters {
+        _ if own_engine::is_own_cli(dk) => "Start Pierside's engine".to_string(),
         _ if dk.wsl_distro().is_some() => "Start Docker in the WSL distro (sudo systemctl start docker, or sudo service docker start)".to_string(),
         [] if context == "default" && cfg!(target_os = "linux") => "Start the Docker service (sudo systemctl start docker)".to_string(),
         [] => "Start the engine".to_string(),
@@ -412,6 +415,7 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
     });
     // DOCKER_HOST wins over any context: name what is actually used.
     let place = match (dk.wsl_distro(), docker::docker_host()) {
+        (Some(_), _) if own_engine::is_own_cli(dk) => "Pierside's engine".to_string(),
         (Some(d), _) => format!("WSL distro \"{d}\""),
         (None, Some(h)) => format!("DOCKER_HOST {h}"),
         (None, None) => format!("docker context \"{context}\""),

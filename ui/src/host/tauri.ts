@@ -12,7 +12,7 @@
  * The only file that may use window.__TAURI__ (dev/tests/test_host_imports.mjs checks).
  */
 import { browserHost } from "./browser";
-import type { CliHandlers, CliRun, Host, Severity } from "./types";
+import type { CliHandlers, CliRun, Host, OwnEngineStatus, Severity } from "./types";
 
 interface TauriChannel<T> {
   onmessage: (message: T) => void;
@@ -148,6 +148,10 @@ export function tauriHost(): Host {
     setWindowTheme: (mode) => void invoke("plugin:window|set_theme", { label: "main", value: mode }).catch(() => undefined),
     reconnect,
     chooseContext: () => void invoke("choose_context").catch(() => undefined),
+    ownEngine: {
+      status: () => invoke<OwnEngineStatus>("own_engine_status"),
+      remove: () => invoke<void>("own_engine_remove"),
+    },
     dockerPrefix: () => prefix,
     dockerInWsl: () => inWsl,
     canOpenSeparateWindow: false,

@@ -1,6 +1,6 @@
 {
   "name": "pierside",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "Answer Pierside's AI access questions (allow this session, allow or deny an action) right above Claude Code's prompt",
   "author": { "name": "Hemi131" },
   "license": "Apache-2.0",

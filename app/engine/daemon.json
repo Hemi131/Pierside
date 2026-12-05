@@ -1,0 +1,7 @@
+{
+  "iptables": false,
+  "ip6tables": false,
+  "bridge": "pierside0",
+  "labels": ["com.pierside.engine=1"],
+  "shutdown-timeout": 15
+}

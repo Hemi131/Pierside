@@ -437,7 +437,7 @@ export function ImagesView() {
                   </TableCell>
                   <TableCell align="right">{formatBytes(r.size)}</TableCell>
                   <TableCell>
-                    <SeverityCounts summary={scans.data?.[r.id]} job={activeJobFor(scanJobs, r.id)} />
+                    <SeverityCounts summary={scans.data?.[r.id]} job={activeJobFor(scanJobs, r.id)} onOpen={() => navigate("images", r.ref, "vulnerabilities")} />
                   </TableCell>
                   <TableCell>
                     {r.inUse ? (
