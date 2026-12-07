@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from app.services import containers as containers_svc
 from app.services.composereg import registry
 from app.services.engines import engines
+from app.services.notifications import notifications
 
 router = APIRouter(prefix="/compose", tags=["compose"])
 
@@ -49,7 +50,23 @@ async def list_projects():
             }
         )
     meta = engines.active_meta()
-    return {"engine": {"id": meta["id"], "type": meta["type"]}, "projects": sorted(out, key=lambda p: p["name"])}
+    return {"engine": {"id": meta["id"], "type": meta["type"]}, "projects": sorted(out, key=lambda p: p["name"]), "keepRemoved": registry.keep_removed}
+
+
+class ComposeSettings(BaseModel):
+    keepRemoved: bool
+
+
+@router.get("/settings")
+async def get_settings():
+    return {"keepRemoved": registry.keep_removed}
+
+
+@router.put("/settings")
+async def put_settings(body: ComposeSettings):
+    """Turned off, projects without containers are forgotten at the next listing of their engine."""
+    registry.set_keep_removed(body.keepRemoved)
+    return {"keepRemoved": registry.keep_removed}
 
 
 class ProjectUpdate(BaseModel):
@@ -119,6 +136,36 @@ async def _run(job: dict, command: str) -> None:
     finally:
         job["finished"] = time.monotonic()
         job.pop("proc", None)
+        _record(job)  # before any await: the dialog that sees the end finds its entry to mark read
+
+
+def _record(job: dict) -> None:
+    """The run's result in the notification center (unread until the dialog showed it: ref)."""
+    if job["state"] != "done":
+        return
+    sub = next((a for a in job["args"] if a in _SUBCOMMANDS), "")
+    if not sub:  # `config`, `ps` and the like: the dialog's probes, nothing that changed
+        return
+    what = f"docker compose {sub}"
+    link = {"route": ["projects", job["project"]] if job["project"] else ["containers"], "engineId": job["engine"]}
+    if job["code"] == 0:
+        notifications.add("job", "success", "Compose finished", f"{what} ({job['project'] or 'project'}) finished.", engine_id=job["engine"], link=link, ref=f"compose:{job['id']}")
+    else:
+        tail = "\n".join(line["m"] for line in job["lines"][-8:])
+        notifications.add("job", "error", "Compose failed", f"{what} ({job['project'] or 'project'}) exited with code {job['code']}.\n{tail}".strip(),
+                          engine_id=job["engine"], link=link, ref=f"compose:{job['id']}")
+
+
+_SUBCOMMANDS = {"up", "down", "start", "stop", "restart", "pull", "build", "rm", "create", "kill", "pause", "unpause", "push"}
+
+
+def _project_of(args: list[str]) -> str:
+    for i, a in enumerate(args):
+        if a in ("-p", "--project-name") and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith("--project-name="):
+            return a.split("=", 1)[1]
+    return ""
 
 
 @router.post("/run")
@@ -133,7 +180,8 @@ async def run_remote(body: RunCompose):
     if body.cwd.strip():
         command = f"cd {shlex.quote(body.cwd.strip())} && {command}"
     jid = secrets.token_hex(6)
-    job = {"id": jid, "state": "running", "code": None, "lines": [], "offset": 0, "finished": 0.0, "command": command}
+    job = {"id": jid, "state": "running", "code": None, "lines": [], "offset": 0, "finished": 0.0, "command": command,
+           "engine": engines.active_id, "args": body.args, "project": _project_of(body.args)}
     _jobs[jid] = job
     job["task"] = asyncio.create_task(_run(job, command), name=f"compose-{jid}")
     return {"id": jid}

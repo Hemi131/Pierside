@@ -1,13 +1,27 @@
-/** Toasts (in-app snackbars — Rancher's ddClient toasts are OS notifications) and confirm dialogs. */
+/**
+ * Toasts (in-app snackbars — Rancher's ddClient toasts are OS notifications) and confirm dialogs.
+ * Every toast is also kept in the notification center (api/notifications.ts): errors and warnings
+ * unread until closed with ×, the rest read. `keep: false` for the trivial ones ("Copied").
+ */
 import { createContext, Fragment, ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Alert, Button, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, Snackbar } from "@mui/material";
 import { hostInfo } from "../hooks/useHostInfo";
+import { addNotification, markNotifications, NotificationLink } from "../api/notifications";
 
 type Severity = "success" | "info" | "warning" | "error";
 interface Toast {
   id: number;
   severity: Severity;
   message: string;
+  /** Its entry in the notification center, once the backend has it. */
+  entry?: Promise<string | undefined>;
+}
+
+export interface ToastOptions {
+  /** Where the entry in the notification center leads (e.g. the image that was pulled). */
+  link?: NotificationLink;
+  /** false: not kept in the notification center (trivial: "Copied", a filter changed). */
+  keep?: boolean;
 }
 
 interface ConfirmOptions {
@@ -20,7 +34,7 @@ interface ConfirmOptions {
 }
 
 interface FeedbackCtx {
-  toast: (severity: Severity, message: string) => void;
+  toast: (severity: Severity, message: string, options?: ToastOptions) => void;
   confirm: (opts: ConfirmOptions) => Promise<boolean>;
 }
 
@@ -49,8 +63,12 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
   const [dialogs, setDialogs] = useState<(ConfirmOptions & { id: number; resolve: (v: boolean) => void })[]>([]);
   const dialog = dialogs[0] ?? null;
 
-  const toast = useCallback((severity: Severity, message: string) => {
-    setQueue((q) => [...q, { id: nextId.current++, severity, message }]);
+  const toast = useCallback((severity: Severity, message: string, options?: ToastOptions) => {
+    const entry =
+      options?.keep === false
+        ? undefined
+        : addNotification({ source: "toast", severity, text: message, link: options?.link, read: severity !== "error" && severity !== "warning" });
+    setQueue((q) => [...q, { id: nextId.current++, severity, message, entry }]);
     setOpen(true);
   }, []);
 
@@ -96,7 +114,16 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
         sx={{ mb: 4 }}
       >
         {current ? (
-          <Alert severity={current.severity} variant="filled" onClose={() => setOpen(false)} sx={{ maxWidth: 560, wordBreak: "break-word" }}>
+          <Alert
+            severity={current.severity}
+            variant="filled"
+            onClose={() => {
+              setOpen(false);
+              // Closed by hand: it was read, so it needs no attention in the notification center.
+              void current.entry?.then((nid) => nid && markNotifications([nid]));
+            }}
+            sx={{ maxWidth: 560, wordBreak: "break-word" }}
+          >
             {current.message}
           </Alert>
         ) : undefined}

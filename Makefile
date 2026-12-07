@@ -152,7 +152,8 @@ engine-rootfs:
 	  --output type=local,dest=app/engine/out app/engine
 
 # After a package change: the packages' licence files and texts (committed), sources/ (gitignored).
+# --no-cache: apk add takes Alpine's newest revisions now, as CI does (a cached layer keeps old ones).
 engine-notices:
-	DOCKER_BUILDKIT=1 docker buildx build --target base --load -t pierside-engine-base:notices app/engine
+	DOCKER_BUILDKIT=1 docker buildx build --no-cache --target base --load -t pierside-engine-base:notices app/engine
 	docker run --rm -v "$(CURDIR)/app/engine:/e" pierside-engine-base:notices sh -c \
-	  "cp /lib/apk/db/installed /tmp/installed && apk add -q --no-cache curl git tar xz bzip2 zstd && sh /e/notices.sh /tmp/installed /e/licenses-allowed.txt /e"
+	  "cp /lib/apk/db/installed /tmp/installed && apk add -q --no-cache curl git tar xz bzip2 zstd go && sh /e/notices.sh /tmp/installed /e/licenses-allowed.txt /e"

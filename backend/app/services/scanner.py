@@ -9,6 +9,16 @@ No Docker socket is ever given to the scanner. Two kinds of runs, with different
   filesystem; older ones get `docker save` unpacked into the container (an OCI layout) through the
   archive API, and Trivy reads that. Verified: both give the same findings as `trivy image`.
 
+Java archives need Trivy's second database, the Java DB (an index of Maven Central): without it one JAR
+fails the whole scan, so they are skipped unless the user switched Java on for the engine (`java` in the
+settings). Measured 2026-12-07 with Trivy 0.77.0: a 1.01 GB download, `java-db/trivy-java.db` 1.6 GB
+unpacked; the download stages about 1.9 GB in TMPDIR, so an update peaks near 3.4 GB on top of the old
+copy (TMPDIR is put on the volume: the scanner's /tmp tmpfs is 1 GB); Trivy skips it until its NextUpdate
+(3 days after the build), so a refresh goes into a folder of its own and is swapped in. A scan with it
+takes seconds more (Jenkins: 5 s instead of 1, also within 128 MB). A missing Java DB fails the scan
+("Unable to initialize the Java DB"), so such a scan is repeated without Java; a truncated one scans.
+Every scan also counts the image's Java archives (shown when they weren't checked).
+
 So the container that sees an image's content can never reach the network. Every run is created,
 given its input, started, waited for, read (stdout = JSON) and removed by the caller; leftovers carry
 `com.pierside.helper=scan` (not `true`: an engine switch's remove_all_helpers must not kill a scan
@@ -32,7 +42,7 @@ import tarfile
 import time
 from collections.abc import AsyncIterator, Awaitable
 from datetime import datetime
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 from urllib.parse import quote
 
 import aiodocker
@@ -60,10 +70,13 @@ CACHE = "/cache"
 IMAGE_MOUNT_API = (1, 48)
 
 DB_MAX_AGE_S = 24 * 3600  # update the database before a scan when it is older than this
+JAVA_DB_MAX_AGE_S = 7 * 24 * 3600  # the Java DB (1 GB to download): weekly
+JAVA_DB_FORCED_AGE_S = 24 * 3600  # Update database refreshes it only when older (it is built once a day)
 
 API_S = 30  # one Docker API call
 PULL_S = 600  # the scanner image (about 90 MB to download)
 DB_S = 600  # the database download
+JAVA_DB_S = 1800  # the Java DB download (about 1 GB; 90 s on a fast line, much longer on a small server's)
 SCAN_S = 900  # one scan, including an older engine's image transfer
 CONVERT_S = 120  # an SBOM from a stored report
 
@@ -96,17 +109,19 @@ def _docker_message(e: aiodocker.DockerError) -> str:
 # ---- where Trivy comes from (the user's own registry, e.g. a company mirror) ---------------------------
 
 # Per engine (engines reach different registries): /data/scanner.json = {"engines": {<engine id>:
-# {dbRepository, scannerRepository, insecure}}}; an engine not in it uses Trivy's defaults and ghcr.io.
-# The scanner image is always the pinned digest, from whichever repository; the engine pulls it, so the
-# engine itself must trust that registry. `insecure` is for what Pierside and Trivy fetch themselves: the
-# database download (Trivy --insecure) and the check for a newer one. Every function that runs the
-# scanner or reads the database therefore takes the engine's id.
+# {dbRepository, scannerRepository, insecure, java, javaDbRepository}}}; an engine not in it uses Trivy's
+# defaults and ghcr.io, without Java. The scanner image is always the pinned digest, from whichever
+# repository; the engine pulls it, so the engine itself must trust that registry. `insecure` is for what
+# Pierside and Trivy fetch themselves: the database downloads (Trivy --insecure) and the check for a newer
+# one. `java`: also check Java archives, with Trivy's Java DB in the cache volume (see "Java" below).
+# Every function that runs the scanner or reads the database therefore takes the engine's id.
 SETTINGS_FILE = os.path.join(DATA_DIR, "scanner.json")
 DB_TAG = "2"  # the database's schema version, Trivy's own default tag
+JAVA_DB_TAG = "1"  # the Java DB's schema version, Trivy's own default tag
 _HOST = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$")
 _PATH_PART = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$")
 _TAG = re.compile(r"^\w[\w.-]{0,127}$")
-_DEFAULTS = {"dbRepository": None, "scannerRepository": None, "insecure": False}
+_DEFAULTS = {"dbRepository": None, "scannerRepository": None, "insecure": False, "java": False, "javaDbRepository": None}
 _settings: dict[str, dict] | None = None  # engine id -> its settings (only engines with their own)
 
 
@@ -140,13 +155,23 @@ def _clean(raw: dict) -> dict:
     Raises SettingsError."""
     db = str(raw.get("dbRepository") or "").strip() or None
     image = str(raw.get("scannerRepository") or "").strip() or None
+    java_db = str(raw.get("javaDbRepository") or "").strip() or None
     if db:
         host, path, tag = _split_repo(db, "Database repository", True)
         db = f"{host}/{path}:{tag or DB_TAG}"
     if image:
         host, path, _ = _split_repo(image, "Scanner image repository", False)
         image = f"{host}/{path}"
-    return {"dbRepository": db, "scannerRepository": image, "insecure": bool(raw.get("insecure"))}
+    if java_db:
+        host, path, tag = _split_repo(java_db, "Java database repository", True)
+        java_db = f"{host}/{path}:{tag or JAVA_DB_TAG}"
+    return {
+        "dbRepository": db,
+        "scannerRepository": image,
+        "insecure": bool(raw.get("insecure")),
+        "java": bool(raw.get("java")),
+        "javaDbRepository": java_db,
+    }
 
 
 def _load() -> dict[str, dict]:
@@ -212,9 +237,24 @@ def db_source_name(engine_id: str) -> str:
     return db.split("/", 1)[0] if db else "mirror.gcr.io / ghcr.io"
 
 
+def java_db_source_name(engine_id: str) -> str:
+    db = settings(engine_id)["javaDbRepository"]
+    return db.split("/", 1)[0] if db else "mirror.gcr.io / ghcr.io"
+
+
+def java_on(engine_id: str) -> bool:
+    """The user asked for Java archives to be checked on this engine."""
+    return settings(engine_id)["java"]
+
+
 def _db_args(engine_id: str) -> list[str]:
     s = settings(engine_id)
     return [*(["--db-repository", s["dbRepository"]] if s["dbRepository"] else []), *(["--insecure"] if s["insecure"] else [])]
+
+
+def _java_db_args(engine_id: str) -> list[str]:
+    s = settings(engine_id)
+    return [*(["--java-db-repository", s["javaDbRepository"]] if s["javaDbRepository"] else []), *(["--insecure"] if s["insecure"] else [])]
 
 
 # ---- engine facts ------------------------------------------------------------------------------------
@@ -417,8 +457,28 @@ def _ts(value) -> float | None:
         return None
 
 
+def _dates(block) -> dict | None:
+    block = block if isinstance(block, dict) else {}
+    updated = _ts(block.get("UpdatedAt"))
+    return {"updatedAt": updated, "downloadedAt": _ts(block.get("DownloadedAt"))} if updated else None
+
+
+def parse_version(out: bytes) -> dict | None:
+    """`trivy version --format json` -> {updatedAt, downloadedAt, java: {updatedAt, downloadedAt} | None}
+    (epoch seconds), None without a vulnerability database."""
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return None
+    if not isinstance(d, dict):
+        return None
+    info = _dates(d.get("VulnerabilityDB"))
+    return {**info, "java": _dates(d.get("JavaDB"))} if info else None
+
+
 async def db_info(docker: aiodocker.Docker, engine_id: str) -> dict | None:
-    """{updatedAt, downloadedAt} of the database in the cache volume (epoch seconds); None if there is none."""
+    """{updatedAt, downloadedAt, java} of the databases in the cache volume (epoch seconds; `java` the Java
+    DB's, or None); None if there is no vulnerability database."""
     code, out, err = await run(
         docker,
         _base(engine_id, ["version", "--format", "json", "--cache-dir", CACHE], network=False, mounts=[_cache(True)], read_only=True),
@@ -427,16 +487,17 @@ async def db_info(docker: aiodocker.Docker, engine_id: str) -> dict | None:
     )
     if code != 0:
         raise ScanError(f"Can't read the scanner's database: {_trivy_error(err)}")
-    try:
-        db = json.loads(out).get("VulnerabilityDB") or {}
-    except ValueError:
-        return None
-    updated = _ts(db.get("UpdatedAt"))
-    return {"updatedAt": updated, "downloadedAt": _ts(db.get("DownloadedAt"))} if updated else None
+    return parse_version(out)
 
 
 def db_fresh(info: dict | None, now: float | None = None) -> bool:
     return bool(info) and (now or time.time()) - info["updatedAt"] < DB_MAX_AGE_S
+
+
+def java_db_age(info: dict | None, now: float | None = None) -> float | None:
+    """Seconds since the engine's Java DB was built; None when it has none."""
+    java = (info or {}).get("java")
+    return (now or time.time()) - java["updatedAt"] if java else None
 
 
 # Trivy skips the download until the database's own NextUpdate (a day after it was built). Forced: into a
@@ -463,6 +524,44 @@ async def update_db(docker: aiodocker.Docker, engine_id: str, force: bool = Fals
     code, _out, err = await run(docker, config, DB_S, "to download the vulnerability database")
     if code != 0:
         raise ScanError(f"Can't download the vulnerability database: {_trivy_error(err)}")
+
+
+# The Java DB: always into a folder of its own, swapped in only when complete (Trivy itself skips it until
+# its NextUpdate, 3 days after the build). Trivy stages the download in TMPDIR (about 1.9 GB, more than the
+# scanner's /tmp tmpfs), so that goes on the volume too; leftovers of a cancelled run go at the next one.
+JAVA_NEXT = f"{CACHE}/next-java"
+JAVA_TMP = f"{CACHE}/tmp-java"
+
+
+def _java_update(args: list[str]) -> str:
+    return f"""set -e
+rm -rf {JAVA_NEXT} {JAVA_TMP}
+mkdir -p {JAVA_TMP}
+TMPDIR={JAVA_TMP} trivy image --download-java-db-only --quiet --cache-dir {JAVA_NEXT} {" ".join(shlex.quote(a) for a in args)}
+test -s {JAVA_NEXT}/java-db/trivy-java.db
+rm -rf {CACHE}/java-db
+mv {JAVA_NEXT}/java-db {CACHE}/java-db
+rm -rf {JAVA_NEXT} {JAVA_TMP}
+"""
+
+
+async def update_java_db(docker: aiodocker.Docker, engine_id: str) -> None:
+    """Download the newest Java DB into the cache volume (about 1 GB; the engine must reach mirror.gcr.io /
+    ghcr.io, or its configured repository). A failed download keeps the old one."""
+    config = _base(engine_id, [_java_update(_java_db_args(engine_id))], network=True, mounts=[_cache(False)], read_only=True)
+    config["Entrypoint"] = ["sh", "-c"]
+    code, _out, err = await run(docker, config, JAVA_DB_S, "to download the Java database")
+    if code != 0:
+        raise ScanError(f"Can't download the Java database: {_trivy_error(err)}")
+
+
+async def remove_java_db(docker: aiodocker.Docker, engine_id: str) -> None:
+    """Delete the Java DB (and a cancelled download's leftovers) from the cache volume."""
+    config = _base(engine_id, [f"rm -rf {CACHE}/java-db {JAVA_NEXT} {JAVA_TMP}"], network=False, mounts=[_cache(False)], read_only=True)
+    config["Entrypoint"] = ["sh", "-c"]
+    code, _out, err = await run(docker, config, API_S * 4, "to remove the Java database")
+    if code != 0:
+        raise ScanError(f"Can't remove the Java database: {_trivy_error(err)}")
 
 
 # ---- the newest published database (without downloading it) ------------------------------------------
@@ -556,15 +655,15 @@ def newer_published(local: dict | None, published: float | None) -> bool:
 
 # Trivy identifies Java archives through its Java DB; without it, one JAR anywhere in the image fails
 # the whole scan ("--skip-java-db-update cannot be specified on the first run", verified on 0.77.0), so
-# they are skipped (verified for both the image mount and the docker save path).
+# they are skipped unless the scan is given the Java DB (verified for both the image mount and the
+# docker save path).
 JAVA_ARCHIVES = ("jar", "war", "ear", "par", "jpi", "hpi")
 
 _COMMON = [
     "--cache-dir", CACHE,
     "--cache-backend", "memory",
     "--skip-db-update",
-    "--skip-java-db-update",  # the Java DB is a second, large download: Java archives are skipped below
-    *(a for ext in JAVA_ARCHIVES for a in ("--skip-files", f"**/*.{ext}")),
+    "--skip-java-db-update",  # never downloads during a scan (no network): the Java DB is there or not
     "--offline-scan",
     "--scanners", "vuln",
     "--list-all-pkgs",
@@ -572,14 +671,72 @@ _COMMON = [
     "--quiet",
     "--timeout", f"{SCAN_S // 60 - 1}m",
 ]  # fmt: skip
+_SKIP_JAVA = [a for ext in JAVA_ARCHIVES for a in ("--skip-files", f"**/*.{ext}")]
+JAVA_SAMPLE = 5  # paths of Java archives kept with a result
 
 
-async def scan(docker: aiodocker.Docker, engine_id: str, image_id: str, image_mount: bool) -> bytes:
-    """Trivy's JSON report for the image (by id) on this engine."""
+class JavaDbError(ScanError):
+    """The scan failed on the Java DB (missing or unreadable): it can be repeated without Java."""
+
+
+class ScanOutput(NamedTuple):
+    report: bytes
+    java_archives: int | None  # Java archive files in the image; None when they couldn't be counted
+    java_sample: list[str]  # the first few of their paths
+
+
+# Before Trivy, the same container counts the image's Java archive files, so a result can say whether
+# skipping them mattered. Its lines go to stderr (stdout is Trivy's report), each starting with a token
+# made for this run ($M, in the environment): file names come from the image, so they can't forge one.
+_FIND_EXPR = " -o ".join(f"-iname '*.{ext}'" for ext in JAVA_ARCHIVES)
+_EXT_RE = "|".join(JAVA_ARCHIVES)
+
+# The mounted image: one walk, names NUL-separated, a newline inside a name made "?" so one line is one file.
+_COUNT_MOUNTED = rf"""find /img -xdev -type f \( {_FIND_EXPR} \) -print0 2>/dev/null | tr '\n\000' '?\n' > /tmp/.pierside-jars
+echo "$M:jars $(wc -l < /tmp/.pierside-jars)" >&2
+head -n {JAVA_SAMPLE} /tmp/.pierside-jars | sed "s|^/img|$M:jar |" >&2
+rm -f /tmp/.pierside-jars
+"""
+
+# `docker save` (engines before Docker 28): the layers' listings, OCI blobs or older layer.tar files.
+# Approximate: a whiteout removes its path whatever the layers' order, and zstd layers aren't read.
+_COUNT_SAVED = rf"""find /scratch/img -type f \( -path '*/blobs/sha256/*' -o -name layer.tar \) 2>/dev/null | while read -r b; do
+  tar -tzf "$b" 2>/dev/null || tar -tf "$b" 2>/dev/null
+done | awk -v m="$M" '
+{{ p = $0; sub(/^\.\//, "", p) }}
+p ~ /(^|\/)\.wh\./ {{ sub(/\.wh\./, "", p); gone[p] = 1; next }}
+tolower(p) ~ /\.({_EXT_RE})$/ {{ have[p] = 1 }}
+END {{ c = 0; for (k in have) if (!(k in gone)) {{ c++; if (c <= {JAVA_SAMPLE}) print m ":jar /" k }}; print m ":jars " c }}' >&2
+"""
+
+
+def _with_count(count: str, trivy: list[str]) -> str:
+    return f"{count}exec trivy {' '.join(shlex.quote(a) for a in trivy)}\n"
+
+
+def split_markers(err: bytes, token: str) -> tuple[int | None, list[str], bytes]:
+    """stderr -> (Java archives counted or None, their sample paths, the rest of stderr)."""
+    count, sample, rest = None, [], []
+    for line in err.decode("utf-8", "replace").splitlines():
+        if not line.startswith(token + ":"):
+            rest.append(line)
+            continue
+        kind, _, value = line[len(token) + 1 :].partition(" ")
+        if kind == "jars" and value.strip().isdigit():
+            count = int(value.strip())
+        elif kind == "jar" and value and len(sample) < JAVA_SAMPLE:
+            sample.append(value)
+    return count, sample, "\n".join(rest).encode()
+
+
+async def scan(docker: aiodocker.Docker, engine_id: str, image_id: str, image_mount: bool, java: bool = False) -> ScanOutput:
+    """Trivy's JSON report for the image (by id) on this engine, and how many Java archives it has. With
+    `java`, they are scanned with the cache volume's Java DB; JavaDbError when that DB can't be used."""
+    flags = [*_COMMON, *([] if java else _SKIP_JAVA)]
     if image_mount:
         config = _base(
             engine_id,
-            ["rootfs", "/img", *_COMMON],
+            [_with_count(_COUNT_MOUNTED, ["rootfs", "/img", *flags])],
             network=False,
             mounts=[_cache(True), {"Type": "image", "Source": image_id, "Target": "/img", "ReadOnly": True}],
             read_only=True,
@@ -588,7 +745,7 @@ async def scan(docker: aiodocker.Docker, engine_id: str, image_id: str, image_mo
     else:
         # `docker save` is a tar (OCI layout on current engines, also Docker's manifest.json): unpacked
         # into the container's own filesystem by the archive API, which needs it writable.
-        config = _base(engine_id, ["image", "--input", "/scratch/img", *_COMMON], network=False, mounts=[_cache(True)], read_only=False)
+        config = _base(engine_id, [_with_count(_COUNT_SAVED, ["image", "--input", "/scratch/img", *flags])], network=False, mounts=[_cache(True)], read_only=False)
 
         async def saved() -> AsyncIterator[bytes]:
             async with docker._query(f"images/{quote(image_id, safe='')}/get", timeout=STREAM_TIMEOUT) as resp:
@@ -596,10 +753,17 @@ async def scan(docker: aiodocker.Docker, engine_id: str, image_id: str, image_mo
                     yield chunk
 
         uploads = [("/", _dir_tar("scratch/img")), ("/scratch/img", saved())]
+    token = secrets.token_hex(12)
+    config["Entrypoint"] = ["sh", "-c"]
+    config["Env"] = [f"M={token}"]
     code, out, err = await run(docker, config, SCAN_S, "to scan the image", uploads)
+    count, sample, err = split_markers(err, token)
     if code != 0 or not out.strip():
-        raise ScanError(f"The scan failed: {_trivy_error(err)}")
-    return out
+        message = _trivy_error(err)
+        if java and "Java DB" in message:
+            raise JavaDbError(f"The scan failed: {message}")
+        raise ScanError(f"The scan failed: {message}")
+    return ScanOutput(out, count, sample)
 
 
 async def convert(docker: aiodocker.Docker, engine_id: str, report: bytes, fmt: str) -> bytes:

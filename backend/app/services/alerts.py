@@ -86,10 +86,16 @@ class Alerts:
         if not cid or any(k.startswith("com.pierside.") for k in attrs):
             return None  # Pierside's own helpers come and go
         if action == "kill":
+            # Stopped, restarted or killed on purpose: whoever did it is dealing with the container, so
+            # its problem ends here and is counted afresh. A loop that comes back after their fix is
+            # told at once, instead of waiting out QUIET_S or the reminder.
             self._killed[cid] = now
+            self._deaths.pop(cid, None)
+            self._open.pop(f"container:{cid}", None)
         elif action == "destroy":
             self._deaths.pop(cid, None)
             self._killed.pop(cid, None)
+            self._open.pop(f"container:{cid}", None)
         elif action == "oom":
             return self.out_of_memory(cid, name, now)
         elif action == "health_status" and detail == "unhealthy":

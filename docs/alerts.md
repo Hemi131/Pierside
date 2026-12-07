@@ -9,7 +9,7 @@ While Pierside is open it watches the active engine and tells you about problems
 | **Keeps restarting** | A container exited by itself three times within five minutes and Docker started it again each time. |
 | **Swarm task keeps failing** | The same task of a Swarm service failed three times within five minutes, on any node. |
 
-Each one appears as a message at the bottom right of the window.
+Each one appears as a message at the bottom right of the window, and is kept in **Notifications** (see [below](#notifications)).
 
 ## How often
 
@@ -18,14 +18,16 @@ Pierside tells you about a problem once, not about every failure:
 - **While it goes on, it stays quiet.** A container that was reported isn't reported again, for any reason, while it keeps failing: a container in a restart loop also turns unhealthy after each start, and that isn't a second alert. A Swarm service is one alert, however many of its tasks fail.
 - **A reminder every two hours** if it never stops, saying how long it has been going on.
 - **After fifteen minutes without a failure the problem is over.** If it starts again after that, it is reported again.
+- **Stopping, restarting or removing the container yourself ends it too**, in Pierside or with `docker`. If it fails again after you started it, for example because a fix didn't work, you hear about it at once.
 - **Alerts arriving together are one message** ("3 alerts"), not a queue of messages one after another. The message stays while the pointer is on it.
 
 In the message:
 
 - **Mute 1 h** silences what the message is about (that container, by its name, so also when it is recreated; that Swarm service; that engine) for an hour. **Mute these 1 h** does that for every alert in a message with several.
 - **Pause all 15 min** silences every alert for a quarter of an hour, for example while you are fixing the problem.
+- **All notifications** opens the list of everything that happened.
 
-Both also silence the desktop notifications, and last when you switch engines.
+Both also silence the desktop notifications, last when you switch engines, and apply to every Pierside window. A muted alert is still kept in Notifications, as read. To see what is muted, unmute something or pause alerts for longer (1 hour, or until you resume them), open **Alert settings**: the gear in Notifications, or **Muted and paused alerts…** in About.
 
 ## Restart loops
 
@@ -57,7 +59,7 @@ A short spike isn't reported. The same alert comes again after half an hour at t
 
 ## Desktop notifications
 
-Click the version number in the bottom bar and switch on **Desktop notifications for container problems**. Pierside then also shows a notification of your operating system for each alert, at most one every 30 seconds: alerts in between come together in the next one. Switching it on shows a sample, so you can see that it works on your computer.
+Open **Notifications** in the sidebar, click the gear (**Alert settings**; also from **About → Alert settings…**) and switch on **Desktop notifications**. Pierside then also shows a notification of your operating system for each alert, at most one every 30 seconds: alerts in between come together in the next one. Switching it on shows a sample, so you can see that it works on your computer.
 
 - **In the desktop app** it is a notification of your operating system, shown for every alert, also while you are looking at Pierside. On Linux the desktop needs a notification service (GNOME, KDE and most others have one).
 - **In Docker Desktop** there are none: Docker Desktop doesn't let extensions show system notifications, and the sample says so. Alerts still appear in Pierside's window.
@@ -68,4 +70,25 @@ With Pierside open in Rancher Desktop and in the separate window at the same tim
 
 Alerts cover the engine that is active, and every engine you watch in the background (**Engines at a glance**, see [Remote engines](remote-engines.md#watching-an-engine-in-the-background)); an alert about another engine than the active one starts with its name. A watched engine that can't be reached is reported too, and again when it is back.
 
-Notifications need Pierside to be open: the desktop app's window, the Pierside tab shown in Rancher Desktop or Docker Desktop, or the separate window. Watched engines are watched while Pierside's backend runs, even with Pierside closed (the app's backend keeps running after you close its window; an extension's runs while Rancher Desktop or Docker Desktop does); what happened in the meantime is listed under **Recent alerts** on the Engines at a glance page (until the backend restarts). The active engine is watched only while Pierside is open, unless you watch it in the background too.
+Notifications need Pierside to be open: the desktop app's window, the Pierside tab shown in Rancher Desktop or Docker Desktop, or the separate window. Watched engines are watched while Pierside's backend runs, even with Pierside closed (the app's backend keeps running after you close its window; an extension's runs while Rancher Desktop or Docker Desktop does); what happened in the meantime waits for you in **Notifications**, and under **Recent alerts** on the Engines at a glance page. The active engine is watched only while Pierside is open, unless you watch it in the background too.
+
+## Notifications
+
+**Notifications** in the sidebar (above **AI access**) keeps what happened, for a week (at most 200 entries):
+
+- every alert above;
+- the end of longer jobs: an image copied to another engine, a vulnerability scan with what it found (or a failed database update), an image pulled, `docker compose up` / `down` and the other Compose actions;
+- the messages that appear at the bottom left after an action, so an error that went by while you looked elsewhere can still be read in full;
+- a newer version of Pierside;
+- AI access: a question an assistant asked that nobody answered in time, one you denied, and one answered in Claude Code.
+
+The number next to **Notifications** counts only what needs your attention: alerts, errors and warnings, jobs that ended while no Pierside window was showing them, a question nobody answered, a new version. It is red when one of them is an error. Everything else, such as a container started or a pull you watched to its end, is listed as already read. A problem that keeps coming back is one entry with a count (×3), not one per time.
+
+In the list:
+
+- **Click an entry** to go to what it is about: the container's logs, the Swarm service, the project, the image's vulnerabilities, the server's performance or disk page, AI access, or About for a new version. An entry about another engine switches to it first. When the container an alert was about is gone (recreated or removed), the Containers list opens with its name in the search.
+- **All / Unread / Problems / Jobs**, and a choice of engine when there is more than one, filter the list.
+- What was unread is marked read when you close the list; entries keep their unread mark while it is open, so you can still see what was new. On the right of an entry: mark it read or unread, mute alerts about it for an hour, copy its text, remove it.
+- **Mark all as read** (✓✓), and in the ⋮ menu **Clear read** and **Clear all**.
+
+Read and unread is the same in every Pierside window that uses the same backend, such as Rancher Desktop's tab and its separate window, and the list survives restarts.

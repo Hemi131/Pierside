@@ -77,6 +77,16 @@ def _ports(raw: list[dict]) -> list[dict]:
     return out
 
 
+def is_system(name: str, labels: dict) -> bool:
+    """Kubernetes' own containers."""
+    return hostenv.is_kubernetes(labels) or name.startswith("k8s_")
+
+
+def is_extension(labels: dict) -> bool:
+    """An extension's container (Pierside's own backend included) or one of Pierside's helpers."""
+    return hostenv.is_extension_project(labels.get(PROJECT_LABEL)) or hostenv.EXTENSION_LABEL in labels or "com.pierside.helper" in labels
+
+
 def _normalise(c: dict, extra: dict) -> dict:
     labels = c.get("Labels") or {}
     status = c.get("Status") or ""
@@ -104,10 +114,8 @@ def _normalise(c: dict, extra: dict) -> dict:
         "swarmServiceId": labels.get("com.docker.swarm.service.id"),
         "swarmTaskId": labels.get("com.docker.swarm.task.id"),
         # Hidden by default in the UI, like Docker Desktop's "show system/extension containers".
-        "isSystem": hostenv.is_kubernetes(labels) or name.startswith("k8s_"),
-        "isExtension": hostenv.is_extension_project(labels.get(PROJECT_LABEL))
-        or hostenv.EXTENSION_LABEL in labels
-        or "com.pierside.helper" in labels,
+        "isSystem": is_system(name, labels),
+        "isExtension": is_extension(labels),
         "mounts": [
             {"type": m.get("Type"), "name": m.get("Name"), "source": m.get("Source"), "destination": m.get("Destination"), "rw": m.get("RW")}
             for m in c.get("Mounts") or []

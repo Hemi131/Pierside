@@ -6,6 +6,7 @@
  * Every command runs detached (`up -d`): the output is shown while it runs, the logs afterwards.
  */
 import { api } from "./ddclient";
+import { markJobSeen } from "./notifications";
 import { host, type CliRun } from "../host";
 import { hostInfo } from "../hooks/useHostInfo";
 
@@ -44,6 +45,8 @@ export interface ComposeProject {
 export interface ComposeProjects {
   engine: { id: string; type: "local" | "ssh" };
   projects: ComposeProject[];
+  /** Whether projects stay listed (Down) after their containers are gone; global, default true. */
+  keepRemoved?: boolean;
 }
 
 export interface OutputLine {
@@ -148,7 +151,10 @@ function runRemote(args: string[], cwd: string, onLine: (l: OutputLine) => void)
       const r = await api.get<{ state: string; code: number | null; lines: OutputLine[]; next: number }>(`/compose/run/${id}?since=${since}`);
       r.lines.forEach(onLine);
       since = r.next;
-      if (r.state !== "running") return r.state === "cancelled" || stopped ? CANCELLED : (r.code ?? -1);
+      if (r.state !== "running") {
+        markJobSeen(`compose:${id}`); // watched to its end: the notification center's entry is read
+        return r.state === "cancelled" || stopped ? CANCELLED : (r.code ?? -1);
+      }
       await new Promise((res) => setTimeout(res, stopped ? 200 : 500));
     }
   })();
@@ -183,6 +189,10 @@ export async function composeOutput(engine: "local" | "ssh", args: string[], cwd
 
 export function saveOptions(name: string, options: ComposeOptions) {
   return api.put(`/compose/projects/${encodeURIComponent(name)}`, { options });
+}
+
+export function setKeepRemoved(keepRemoved: boolean) {
+  return api.put("/compose/settings", { keepRemoved });
 }
 
 /**

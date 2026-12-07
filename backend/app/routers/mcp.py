@@ -21,7 +21,7 @@ import socket
 import aiodocker
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.services import hostenv, mcp_scripts, mcp_tools  # noqa: F401 (mcp_scripts registers run_script)
 from app.services.engines import LOCAL_ID, LOCAL_URL, engines
@@ -267,12 +267,15 @@ async def list_requests():
 class Decision(BaseModel):
     decision: str  # session: deny | once | day | week | month | always; call: deny | allow
     createdAt: float  # the question the user answered (see Approvals.decide)
+    # Where it was answered when not in Pierside's own window (the Claude Code add-on sends "Claude
+    # Code"): recorded in the notification center. Only a label for the user, never trusted for more.
+    answeredIn: str | None = Field(None, max_length=40)
 
 
 @admin.post("/requests/{rid}")
 async def answer_request(rid: str, body: Decision):
     try:
-        approvals.decide(rid, body.decision, body.createdAt)
+        approvals.decide(rid, body.decision, body.createdAt, body.answeredIn)
     except KeyError:
         raise HTTPException(404, "This request is no longer waiting; the assistant will ask again")
     except StaleQuestion:

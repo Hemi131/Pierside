@@ -150,7 +150,7 @@ function RowMenu({ v, onDelete }: { v: Volume; onDelete: () => void }) {
       <Menu anchorEl={anchor} open={!!anchor} onClose={() => setAnchor(null)} onClick={(e) => e.stopPropagation()}>
         {item("View stored data", <FolderOpenOutlinedIcon fontSize="small" />, () => navigate("volumes", v.name, "data"))}
         {item("View details", <InfoOutlinedIcon fontSize="small" />, () => navigate("volumes", v.name, "containers"))}
-        {item("Copy name", <ContentCopyIcon fontSize="small" />, () => void copyText(v.name).then(() => toast("success", "Name copied")))}
+        {item("Copy name", <ContentCopyIcon fontSize="small" />, () => void copyText(v.name).then(() => toast("success", "Name copied", { keep: false })))}
         {item("Delete", <DeleteOutlineIcon fontSize="small" />, onDelete, { disabled: v.inUse, danger: true })}
       </Menu>
     </>

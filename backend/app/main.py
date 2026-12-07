@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import WS_TOKEN, public_port
 from app.security import DEV_ORIGINS
-from app.routers import commands, compose, glance, hostperf, containers, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, projects, scans, standalone, swarm, system, volumes
+from app.routers import commands, compose, glance, hostperf, containers, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, notifications as notifications_router, projects, scans, standalone, swarm, system, volumes
 from app.services import hostenv, scanjobs, scanner, scanstore
 from app.services.docker_client import close_docker, get_docker
 from app.services.engines import LOCAL_URL, engines
@@ -22,6 +22,7 @@ from app.services.selfport import discover_public_port
 from app.services.helper import remove_all_helpers
 from app.services.mcp_access import clients as mcp_clients
 from app.services.mcp_scripts import remove_sandboxes
+from app.services.notifications import notifications
 from app.services.updates import start_image_cleanup
 from app.services.watch import watch
 from app.ws import events, exec as exec_ws, hostshell, logs, pull, stats
@@ -58,6 +59,7 @@ async def lifespan(_app: FastAPI):
     await remove_all_helpers()
     await remove_sandboxes()
     await _sweep_scans()
+    notifications.flush()
     await close_docker()
 
 
@@ -144,6 +146,7 @@ app.include_router(engines_router.router)
 app.include_router(standalone.router)
 app.include_router(commands.router)
 app.include_router(glance.router)
+app.include_router(notifications_router.router)
 app.include_router(hostperf.router)
 app.include_router(mcp.router)
 app.include_router(mcp.admin)

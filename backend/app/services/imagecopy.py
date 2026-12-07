@@ -18,6 +18,7 @@ from app.services import hostenv
 from app.services.docker_client import STREAM_TIMEOUT, get_docker
 from app.services.engine_client import close_engine, open_engine
 from app.services.engines import LOCAL_ID, EngineError, engines
+from app.services.notifications import notifications
 
 log = logging.getLogger("pierside.imagecopy")
 
@@ -93,8 +94,23 @@ async def _run(job: dict) -> None:
     finally:
         job["_finished"] = time.monotonic()
         job["elapsed"] = round(time.monotonic() - job["_started"], 1)
+        _record(job)  # before any await: a dialog that sees the end finds its entry to mark read
         await close_engine(dst, tunnel)
         _tasks.pop(job["id"], None)
+
+
+def _record(job: dict) -> None:
+    """The result in the notification center (unread until the copy dialog showed it: ref)."""
+    if job["state"] == "done":
+        notifications.add(
+            "job", "success", "Image copied", f'{job["image"]} was copied to {job["targetName"]} in {job["elapsed"]} s.',
+            engine_id=job["target"], link={"route": ["images"], "engineId": job["target"]}, ref=f"imagecopy:{job['id']}",
+        )
+    elif job["state"] == "error":
+        notifications.add(
+            "job", "error", "Image copy failed", f'{job["image"]} to {job["targetName"]}: {job["error"]}',
+            engine_id=job["source"], link={"route": ["images"], "engineId": job["source"]}, ref=f"imagecopy:{job['id']}",
+        )
 
 
 async def start_copy(image: str, target: str) -> dict:
@@ -109,6 +125,7 @@ async def start_copy(image: str, target: str) -> dict:
     job = {
         "id": jid,
         "image": image,
+        "source": engines.active_id,
         "target": target,
         "targetName": target_name,
         "imageArch": f"{info.get('Os')}/{info.get('Architecture')}",

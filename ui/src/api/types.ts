@@ -80,6 +80,10 @@ export interface EngineEvent {
   engineName?: string;
   /** Alerts about a Swarm service. */
   serviceId?: string;
+  /** Alerts: muted or paused (the backend's settings): kept in the notification center, not shown. */
+  muted?: boolean;
+  /** Notification center changes: how many are unread now. */
+  unread?: number;
   /** e.g. "unhealthy" for health_status */
   detail?: string;
   exitCode?: string;

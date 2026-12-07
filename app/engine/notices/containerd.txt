@@ -1,5 +1,5 @@
-containerd 2.4.2-r1
-source: https://github.com/containerd/containerd/archive/v2.4.2.tar.gz
+containerd 2.4.3-r0
+source: https://github.com/containerd/containerd/archive/v2.4.3.tar.gz
 
 --- vendor/github.com/cilium/ebpf/LICENSE
 
@@ -1342,6 +1342,7 @@ third-party archives.
 --- vendor/go.opentelemetry.io/otel/exporters/otlp/otlptrace/LICENSE
 --- vendor/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc/LICENSE
 --- vendor/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/LICENSE
+--- vendor/go.opentelemetry.io/otel/log/LICENSE
 --- vendor/go.opentelemetry.io/otel/metric/LICENSE
 --- vendor/go.opentelemetry.io/otel/sdk/LICENSE
 --- vendor/go.opentelemetry.io/otel/trace/LICENSE

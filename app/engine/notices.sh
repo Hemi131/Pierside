@@ -30,8 +30,9 @@ while read -r id; do
 done <"$allowed"
 
 # Licence files: at the top of the source tree (<dir>/<file>) or in its doc/, in a LICENSES/ folder, and
-# those of vendored Go modules.
-is_notice='^[^/]+/(LICENSES/[^/]+|([^/]+/)*vendor/(.*/)?(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE)[^/]*|(doc/)?(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)[^/]*)$'
+# those of vendored Go modules and Rust crates, also in an archive that is only the vendor tree
+# (vendor/<crate>/LICENSE: libpathrs's vendor archive, and the ones made below for Go modules).
+is_notice='^([^/]+/LICENSES/[^/]+|([^/]+/)*vendor/(.*/)?(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE)[^/]*|[^/]+/(doc/)?(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)[^/]*)$'
 # ... but not folders or source files named so (license.go, notice.c).
 not_text='(/|\.(go|c|h|cc|cpp|py|js|ts|rs|s|sh|java|pl|rb|in|am|m4|json|yaml|yml|html|xml|tmpl))$'
 
@@ -77,6 +78,7 @@ while read -r o v; do
 
 	urls=""
 	: >/tmp/files
+	: >/tmp/archives
 	for s in $(tail -n +2 /tmp/recipe); do
 		case $s in *://*) ;; *) continue ;; esac
 		case $s in *::*) name=${s%%::*} url=${s#*::} ;; *) url=$s name=${s##*/} ;; esac
@@ -87,6 +89,30 @@ while read -r o v; do
 			mv "$dir/$name.part" "$dir/$name"
 		fi
 		case $name in *.tar* | *.tgz | *.tbz2 | *.txz) ;; *) continue ;; esac
+		echo "$name" >>/tmp/archives
+		# A Go module without a vendor tree (docker-cli-compose): the build downloads its modules, which
+		# are then compiled into the binary. Their sources, with their licence files, as a vendor archive
+		# next to it (in the sources tar too), made with the module's own go.sum.
+		case $name in *.vendor.tar.gz) continue ;; esac
+		tar -tf "$dir/$name" >/tmp/names
+		top=$(head -1 /tmp/names | cut -d/ -f1)
+		grep -qx "$top/go.mod" /tmp/names || continue
+		grep -qx "$top/vendor/modules.txt" /tmp/names && continue
+		vendor="${name%%.t*}.vendor.tar.gz"
+		if [ ! -s "$dir/$vendor" ]; then
+			command -v go >/dev/null || { echo "$o: $name needs go to vendor its modules (apk add go)" >&2; exit 1; }
+			rm -rf /tmp/gm && mkdir /tmp/gm
+			# go mod vendor wants the packages too: the whole tree, then only vendor/ is kept.
+			tar -xf "$dir/$name" -C /tmp/gm
+			(cd "/tmp/gm/$top" && GOTOOLCHAIN=local GOFLAGS=-mod=mod go mod vendor </dev/null) ||
+				{ echo "$o: go mod vendor failed for $name" >&2; exit 1; }
+			tar -czf "$dir/$vendor.part" -C "/tmp/gm/$top" vendor && mv "$dir/$vendor.part" "$dir/$vendor"
+			rm -rf /tmp/gm
+		fi
+		echo "$vendor" >>/tmp/archives
+		urls="$urls (and $vendor: its Go modules, made with go mod vendor)"
+	done
+	while read -r name; do
 		tar -tf "$dir/$name" | grep -E -i "$is_notice" | grep -v -E -i "$not_text" >/tmp/list || true
 		[ -s /tmp/list ] || continue
 		rm -rf /tmp/x && mkdir /tmp/x
@@ -94,11 +120,12 @@ while read -r o v; do
 		# Each text once (vendored modules repeat the same licence), headed by every file that has it.
 		(cd /tmp/x && while read -r f; do [ -f "$f" ] && md5sum "$f"; done) </tmp/list | sort >/tmp/sums
 		for h in $(cut -d' ' -f1 /tmp/sums | uniq); do
-			grep "^$h " /tmp/sums | cut -d' ' -f3- | sed 's|^[^/]*/|--- |' >>/tmp/files
+			# The top folder left out, except a vendor archive's (vendor/<module>/LICENSE).
+			grep "^$h " /tmp/sums | cut -d' ' -f3- | sed -e '/^vendor\//s|^|--- |' -e '/^--- /!s|^[^/]*/|--- |' >>/tmp/files
 			first=$(grep -m1 "^$h " /tmp/sums | cut -d' ' -f3-)
 			{ printf '\n'; cat "/tmp/x/$first"; printf '\n'; } >>/tmp/files
 		done
-	done
+	done </tmp/archives
 	{
 		echo "$o $v"
 		echo "source:${urls:- Alpine Linux's own (aports $ref, $o)}"

@@ -20,6 +20,11 @@ const COMPOSE_SCHEMA = `compose-spec.json (Compose file JSON schema, unmodified)
 Source: https://github.com/compose-spec/compose-spec
 License: Apache-2.0 (the full text is in Pierside's LICENSE file)
 `;
+// The icon shapes inside @mui/icons-material (MIT, listed above) are Google's Material Icons.
+const MATERIAL_ICONS = `Material Icons (the icon shapes in @mui/icons-material, unmodified)
+Source: https://github.com/google/material-design-icons
+License: Apache-2.0 (the full text is in Pierside's LICENSE file)
+`;
 
 // The licence text of a package whose tarball has none (licenses/README.md), or the build stops.
 function licenseText(name: string, spdx: string | null, own: string | null): string {
@@ -64,7 +69,7 @@ export default defineConfig({
                       .filter((line, i) => line !== "" || i === 3)
                       .join("\n"),
                   )
-                  .concat(COMPOSE_SCHEMA)
+                  .concat(COMPOSE_SCHEMA, MATERIAL_ICONS)
                   .join(SEPARATOR) +
                 "\n",
             },

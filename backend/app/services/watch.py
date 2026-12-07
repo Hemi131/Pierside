@@ -10,11 +10,11 @@ A watched engine also has its Docker events followed, over a connection of its o
 copy of the alert rules (alerts.py), so its problems are reported while another engine is active.
 The hub then leaves the active engine's alerts to this module when that engine is watched, so
 nothing is reported twice. A watched engine that can't be reached is reported too, and again when
-it is back. Every alert, from here or from the hub, goes through emit(): it is recorded for the
-page's recent alerts and pushed to the UI.
+it is back. Every alert, from here or from the hub, goes through emit(): it is recorded in the
+notification center (services/notifications.py, also the page's recent alerts) and pushed to the UI.
 
 Alerts are shown by the UI (toast / desktop notification), so only while a Pierside page is open;
-the recent alerts keep what happened in between.
+the notification center keeps what happened in between, across restarts too.
 """
 
 import asyncio
@@ -23,13 +23,13 @@ import logging
 import os
 import re
 import time
-from collections import deque
 
 import aiodocker
 
 from app.services import docker_client
 from app.services.alerts import Alerts, ServerRules, _timestamp, confirm
 from app.services.engines import DATA_DIR, engines
+from app.services.notifications import notifications
 from app.services.mcp_access import EngineClients
 from app.services.store import write_json
 
@@ -137,7 +137,6 @@ class Watch:
         self.server_alerts: list[str] = []  # SSH engines whose server is checked for memory / swap / load / disk
         self._server_checks: dict[str, asyncio.Task] = {}
         self.snaps: dict[str, dict] = {}
-        self.recent: deque[dict] = deque(maxlen=100)
         self._viewed = 0.0
         self._last_poll: dict[str, float] = {}
         self._polling: set[str] = set()
@@ -251,7 +250,7 @@ class Watch:
                     "down": e["id"] in self._down,
                 }
             )
-        return {"interval": self.interval, "intervals": list(INTERVALS), "engines": out, "recent": list(self.recent)[::-1]}
+        return {"interval": self.interval, "intervals": list(INTERVALS), "engines": out, "recent": notifications.recent_alerts()}
 
     def emit(self, engine_id: str, problem: dict) -> None:
         """One alert about an engine: recorded, and pushed to the UI."""
@@ -259,7 +258,7 @@ class Watch:
 
         name = next((e["name"] for e in engines.list() if e["id"] == engine_id), engine_id)
         log.info("alert (%s): %s", name, problem["message"])
-        self.recent.append({**problem, "engineId": engine_id, "engineName": name})
+        entry = notifications.add_alert(engine_id, problem, name)
         hub.broadcast(
             {
                 "type": "event",
@@ -272,6 +271,8 @@ class Watch:
                     "detail": problem["message"],
                     "engineId": engine_id,
                     "engineName": name,
+                    "notificationId": entry["id"],
+                    "muted": notifications.muted(entry["alert"]["muteKey"]),
                     **({"serviceId": problem["serviceId"]} if problem.get("serviceId") else {}),
                 },
             }

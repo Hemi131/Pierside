@@ -452,6 +452,29 @@ def _notify(action: str) -> None:
     hub.broadcast({"type": "event", "event": {"type": "mcp", "action": action, "id": "", "name": ""}})
 
 
+def _record_question(req: dict, what: str, answered_in: str | None = None) -> None:
+    """An approval question in the notification center: one nobody answered in time (unread), one the
+    user denied, or one answered somewhere else than in Pierside (both read)."""
+    from app.services.notifications import notifications  # late: keeps this module importable alone
+
+    about = {
+        "session": f"start a session (code {req.get('code')})",
+        "access": "get more access",
+        "script": "run a script",
+        "plan": "make the changes a script planned",
+    }.get(req["kind"]) or f"call {req['tool']}" + (f" on {req['target']}" if req.get("target") else "")
+    who = f'"{req["profile"]}"' + (f" (via {req['via']})" if req.get("via") else "")
+    try:
+        if what == "expired":
+            notifications.add("ai", "warning", "AI request went unanswered", f"{who} asked to {about}; nobody answered in time.", link={"route": ["access"]})
+        elif what == "denied":
+            notifications.add("ai", "info", "AI request denied", f"{who} asked to {about}; denied.", link={"route": ["access"]}, read=True)
+        else:
+            notifications.add("ai", "info", f"Answered in {answered_in}", f"{who} asked to {about}; answered: {req.get('decision')}.", link={"route": ["access"]}, read=True)
+    except Exception as e:  # never fail an answer over its record
+        log.debug("cannot record the approval question: %s", e)
+
+
 class StaleQuestion(Exception):
     """The question was replaced (or isn't the one answered): nothing was decided."""
 
@@ -516,7 +539,7 @@ class Approvals:
         # assistant tries again. A question about one call ends with that call (see ask()).
         now = time.time()
         for key in [k for k, r in self._pending.items() if r["kind"] in ("session", "access") and now - r["createdAt"] > SESSION_QUESTION_S]:
-            del self._pending[key]
+            _record_question(self._pending.pop(key), "expired")
 
     def _answer(self, req: dict, decision: str) -> None:
         req["decision"] = decision
@@ -524,7 +547,7 @@ class Approvals:
         self._pending.pop(req["id"], None)
         _notify("answered")
 
-    def decide(self, rid: str, decision: str, created_at: float | None = None) -> None:
+    def decide(self, rid: str, decision: str, created_at: float | None = None, answered_in: str | None = None) -> None:
         """Answer a question. `created_at` names the question the user saw: a session's access question
         can be replaced by a newer one under the same id, and an answer must never apply to a question
         the user hasn't seen (StaleQuestion)."""
@@ -568,6 +591,10 @@ class Approvals:
                 profile.trust(decision)
                 profiles.save()
         self._answer(req, decision)
+        if decision in ("deny", "deny_pause"):
+            _record_question(req, "denied")
+        elif answered_in:
+            _record_question(req, "answered", answered_in)
 
     async def ask(
         self,
@@ -622,6 +649,7 @@ class Approvals:
             # Timed out, or the waiting call was cancelled: a late "allow" must not run anything.
             if req["decision"] is None and kind not in ("session", "access") and self._pending.pop(key, None) is not None:
                 _notify("expired")
+                _record_question(req, "expired")
         return req["decision"] or "timeout"
 
 

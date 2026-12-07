@@ -11,8 +11,10 @@
  *     one after another for minutes;
  *   - desktop notifications at most every DESKTOP_GAP_MS, the ones in between summed up in the next;
  *   - the same problem from two engines (two managers of one Swarm) only once within SAME_MS;
- *   - "Mute 1 h" (what the notification is about) and "Pause all 15 min", kept in the prefs, so they
- *     last across the reload of an engine switch. Both silence the desktop notifications too.
+ *   - "Mute 1 h" (what the notification is about) and "Pause all 15 min", kept by the backend with the
+ *     notification center (api/notifications.ts), so every window agrees and they last across the reload
+ *     of an engine switch. Both silence the desktop notifications too. Every alert is also kept in the
+ *     notification center (a muted one as read); "All notifications" opens it.
  *
  * How a desktop notification is shown depends on where Pierside runs:
  *   - inside Rancher Desktop: through Rancher's own toast call (host.notify), which its
@@ -26,14 +28,13 @@ import { Alert, Box, Button, Snackbar, Stack, Typography } from "@mui/material";
 import type { EngineEvent } from "../api/types";
 import { useEngine } from "../hooks/useEngine";
 import { navigate } from "../hooks/useRoute";
-import { readPref, writePref } from "../api/prefs";
+import { readPref } from "../api/prefs";
+import { muteAlerts, mutedUntil, openNotifications, pauseAlerts } from "../api/notifications";
 import { host } from "../host";
 import { useFeedback } from "./Feedback";
 
 /** The setting (About dialog): desktop notifications for these problems. */
 export const DESKTOP_ALERTS_PREF = "alerts.desktop";
-const MUTES_PREF = "alerts.mutes"; // alert key -> muted until (ms)
-const PAUSE_PREF = "alerts.pausedUntil"; // ms
 const MUTE_MS = 60 * 60 * 1000;
 const PAUSE_MS = 15 * 60 * 1000;
 const DESKTOP_GAP_MS = 30 * 1000;
@@ -118,19 +119,6 @@ function alertKey(e: EngineEvent): string {
   return `${e.engineId}:container:${e.name ?? e.id}`; // by name: a recreated container keeps it
 }
 
-function mutedUntil(key: string, now: number): number {
-  const paused = readPref<number>(PAUSE_PREF) ?? 0;
-  const muted = readPref<Record<string, number>>(MUTES_PREF)?.[key] ?? 0;
-  return Math.max(paused > now ? paused : 0, muted > now ? muted : 0);
-}
-
-function mute(keys: string[], until: number): void {
-  const now = Date.now();
-  const kept = Object.fromEntries(Object.entries(readPref<Record<string, number>>(MUTES_PREF) ?? {}).filter(([, t]) => t > now));
-  for (const k of keys) kept[k] = until;
-  writePref(MUTES_PREF, kept);
-}
-
 const at = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const worst = (items: Item[]): Severity => (items.some((i) => i.severity === "error") ? "error" : items.some((i) => i.severity === "warning") ? "warning" : "success");
 
@@ -152,7 +140,7 @@ export function EngineAlerts() {
     desktop.current.last = now;
     const [first] = live;
     if (live.length === 1) showDesktopAlert(first.title, first.text, first.open, first.severity);
-    else showDesktopAlert(`${host.notify ? "Pierside: " : ""}${live.length} alerts`, `${first.text} And ${live.length - 1} more.`, () => navigate("glance"), worst(live));
+    else showDesktopAlert(`${host.notify ? "Pierside: " : ""}${live.length} alerts`, `${first.text} And ${live.length - 1} more.`, openNotifications, worst(live));
   };
 
   useEffect(
@@ -161,7 +149,7 @@ export function EngineAlerts() {
         if (e.type !== "alert" || !e.detail) return;
         const now = Date.now();
         const key = alertKey(e);
-        if (mutedUntil(key, now)) return;
+        if (e.muted || mutedUntil(key, now)) return; // kept in the notification center, as read
         if ((seen.current.get(key) ?? 0) > now - SAME_MS && !e.action.startsWith("engine-")) return; // the same problem, reported by another engine
         seen.current.set(key, now);
         const elsewhere = !!e.engineId && e.engineId !== activeId;
@@ -223,20 +211,30 @@ export function EngineAlerts() {
     setItems([]);
     setHovered(false);
   };
+  const failed = (e: unknown) => toast("error", `Couldn't save: ${(e as Error).message}`);
   const muteShown = () => {
     const until = Date.now() + MUTE_MS;
-    mute(
-      items.map((i) => i.key),
-      until,
-    );
+    const shown = items;
     close();
-    toast("success", items.length === 1 ? `Alerts about ${items[0].subject} are muted until ${at(until)}.` : `Alerts about these ${items.length} are muted until ${at(until)}.`);
+    muteAlerts(
+      shown.map((i) => i.key),
+      until,
+    )
+      .then(() =>
+        toast(
+          "success",
+          shown.length === 1 ? `Alerts about ${shown[0].subject} are muted until ${at(until)}.` : `Alerts about these ${shown.length} are muted until ${at(until)}.`,
+          { keep: false },
+        ),
+      )
+      .catch(failed);
   };
   const pauseAll = () => {
     const until = Date.now() + PAUSE_MS;
-    writePref(PAUSE_PREF, until);
     close();
-    toast("success", `All alerts are paused until ${at(until)}.`);
+    pauseAlerts(until)
+      .then(() => toast("success", `All alerts are paused until ${at(until)}.`, { keep: false }))
+      .catch(failed);
   };
 
   const listed = items.slice(-LISTED).reverse();
@@ -270,8 +268,13 @@ export function EngineAlerts() {
             </Stack>
           )}
           <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1, mt: 1 }}>
-            <Button size="small" color="inherit" variant="outlined" onClick={() => (items.length === 1 ? items[0].open() : navigate("glance"), close())}>
-              {items.length === 1 ? "Show" : "Engines at a glance"}
+            {items.length === 1 && (
+              <Button size="small" color="inherit" variant="outlined" onClick={() => (items[0].open(), close())}>
+                Show
+              </Button>
+            )}
+            <Button size="small" color="inherit" variant="outlined" onClick={() => (openNotifications(), close())}>
+              All notifications
             </Button>
             <Button size="small" color="inherit" variant="outlined" onClick={muteShown}>
               {items.length === 1 ? "Mute 1 h" : "Mute these 1 h"}

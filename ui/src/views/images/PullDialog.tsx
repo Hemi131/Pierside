@@ -51,7 +51,7 @@ export function PullDialog({ open, onClose, initialRef = "" }: { open: boolean; 
         } else if (m.type === "done") {
           finished = true;
           setRunning(false);
-          toast("success", `Pulled ${r}`);
+          toast("success", `Pulled ${r}`, { keep: false });
           onClose();
         } else if (m.type === "error") {
           finished = true;

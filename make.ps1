@@ -263,9 +263,10 @@ switch ($Target) {
         # After a package change in app/engine/Dockerfile: the packages' licence files (notices/) and the
         # licence texts (license-texts/), committed; sources/ is gitignored (CI attaches its own to the release).
         $env:DOCKER_BUILDKIT = "1"
-        Invoke-Checked docker @("buildx", "build", "--target", "base", "--load", "-t", "pierside-engine-base:notices", "app/engine")
+        # --no-cache: apk add takes Alpine's newest revisions now, as CI does (a cached layer keeps old ones).
+        Invoke-Checked docker @("buildx", "build", "--no-cache", "--target", "base", "--load", "-t", "pierside-engine-base:notices", "app/engine")
         Invoke-Checked docker @("run", "--rm", "-v", "$((Resolve-Path app/engine).Path):/e", "pierside-engine-base:notices", "sh", "-c",
-            "cp /lib/apk/db/installed /tmp/installed && apk add -q --no-cache curl git tar xz bzip2 zstd && sh /e/notices.sh /tmp/installed /e/licenses-allowed.txt /e")
+            "cp /lib/apk/db/installed /tmp/installed && apk add -q --no-cache curl git tar xz bzip2 zstd go && sh /e/notices.sh /tmp/installed /e/licenses-allowed.txt /e")
     }
     "logs" {
         $id = docker ps -q --filter "label=com.docker.compose.service=pierside" | Select-Object -First 1

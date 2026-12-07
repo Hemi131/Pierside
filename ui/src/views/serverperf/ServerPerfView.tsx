@@ -739,7 +739,7 @@ export function ServerPerfView() {
           onClick={() => {
             const cmd = menu?.p.cmd ?? "";
             closeMenu();
-            void copyText(cmd).then(() => toast("success", "Command line copied"));
+            void copyText(cmd).then(() => toast("success", "Command line copied", { keep: false }));
           }}
         >
           <ListItemIcon>

@@ -9,8 +9,7 @@ import { copyText, formatBytes } from "../utils/format";
 import { MONO, setThemeChoice, ThemeChoice, useThemeChoice } from "../theme";
 import { useFeedback } from "./Feedback";
 import { LicensesDialog } from "./LicensesDialog";
-import { usePersistentState } from "../hooks/usePersistentState";
-import { allowDesktopAlerts, DESKTOP_ALERTS_PREF, desktopAlertsSupported, tryDesktopAlert } from "./EngineAlerts";
+import { openAlertSettings } from "./NotificationCenter";
 
 interface VersionInfo {
   version: string;
@@ -194,18 +193,14 @@ export function VersionFooter() {
   const [info, setInfo] = useState<VersionInfo | null>(null);
   const [open, setOpen] = useState(false);
   const [licensesOpen, setLicensesOpen] = useState(false);
-  const [desktopAlerts, setDesktopAlerts] = usePersistentState(DESKTOP_ALERTS_PREF, false);
   const themeChoice = useThemeChoice();
-  const switchDesktopAlerts = async (on: boolean) => {
-    if (!on) return setDesktopAlerts(false);
-    if (!(await allowDesktopAlerts())) {
-      toast("warning", "Notifications are blocked for Pierside here. Allow them in the browser's or system's settings and try again.");
-      return;
-    }
-    setDesktopAlerts(true);
-    const why = await tryDesktopAlert("Pierside", "This is how a container problem will be announced.");
-    if (why) toast("warning", why);
-  };
+
+  // The notification center's "Update available" opens this dialog.
+  useEffect(() => {
+    const show = () => setOpen(true);
+    window.addEventListener("pierside:open-about", show);
+    return () => window.removeEventListener("pierside:open-about", show);
+  }, []);
 
   useEffect(() => {
     const load = () =>
@@ -274,7 +269,7 @@ export function VersionFooter() {
                       {commands}
                     </Box>
                     <Tooltip title="Copy">
-                      <IconButton size="small" onClick={() => void copyText(commands).then(() => toast("success", "Commands copied"))} aria-label="Copy update commands">
+                      <IconButton size="small" onClick={() => void copyText(commands).then(() => toast("success", "Commands copied", { keep: false }))} aria-label="Copy update commands">
                         <ContentCopyIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>
@@ -344,21 +339,19 @@ export function VersionFooter() {
             </ToggleButtonGroup>
           </Stack>
           {host.autostart && <SignInStart />}
-          {desktopAlertsSupported() && (
-            <FormControlLabel
-              sx={{ mt: 2, alignItems: "flex-start" }}
-              control={<Switch size="small" checked={desktopAlerts} onChange={(e) => void switchDesktopAlerts(e.target.checked)} sx={{ mt: 0.25 }} />}
-              label={
-                <>
-                  <Typography>Desktop notifications for container problems</Typography>
-                  <Typography variant="body2" color="text.secondary">
-                    When a container runs out of memory, turns unhealthy or keeps restarting, or a Swarm task keeps failing, and Pierside is open but not in front. It watches the engine
-                    that is active, and the engines you watch in the background (Engines at a glance), which also report when they can't be reached.
-                  </Typography>
-                </>
-              }
-            />
-          )}
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
+            Desktop notifications, muted and paused alerts:{" "}
+            <Link
+              component="button"
+              onClick={() => {
+                setOpen(false);
+                openAlertSettings();
+              }}
+              sx={{ verticalAlign: "baseline" }}
+            >
+              Alert settings…
+            </Link>
+          </Typography>
           <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
             <Link component="button" onClick={() => openExternal("https://pierside.dev")} sx={{ verticalAlign: "baseline" }}>
               pierside.dev

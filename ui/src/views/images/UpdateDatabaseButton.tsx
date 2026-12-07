@@ -4,7 +4,7 @@ import UpdateIcon from "@mui/icons-material/Update";
 import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import { ScannerSourceDialog } from "./ScannerSourceDialog";
 import { api } from "../../api/ddclient";
-import { activeDatabaseJob, cancelScans, getDatabaseState, PHASE_LABEL, updateDatabase, useScanJobs, type DatabaseState, type ScannerState } from "../../api/scans";
+import { activeDatabaseJob, cancelScans, getDatabaseState, JAVA_DB_SIZE, PHASE_LABEL, updateDatabase, useScanJobs, type DatabaseState, type ScannerState } from "../../api/scans";
 import { useFeedback } from "../../components/Feedback";
 import { useEngine } from "../../hooks/useEngine";
 import { relativeTime } from "../../utils/format";
@@ -36,8 +36,8 @@ export function UpdateDatabaseButton() {
 
   const sourceButton = (
     <>
-      <Tooltip title={`Scanner source: where ${where} gets Trivy and its database from (e.g. a company mirror)`}>
-        <IconButton onClick={() => setSourceOpen(true)} aria-label="Scanner source">
+      <Tooltip title={`Scanner settings of ${where}: Java archives, and where it gets Trivy and its databases from (e.g. a company mirror)`}>
+        <IconButton onClick={() => setSourceOpen(true)} aria-label="Scanner settings">
           <SettingsOutlinedIcon fontSize="small" />
         </IconButton>
       </Tooltip>
@@ -60,6 +60,7 @@ export function UpdateDatabaseButton() {
         const downloads = [
           !st.scannerPresent && `the scanner (${st.image}, about 70 MB)`,
           !st.databasePresent && "its vulnerability database (about 2 GB on disk, in the volume pierside-scan-cache)",
+          st.java && !st.javaDbPresent && `the Java database (${JAVA_DB_SIZE})`,
         ].filter(Boolean);
         const ok = await confirm({
           title: "Download the vulnerability database?",
@@ -97,12 +98,18 @@ export function UpdateDatabaseButton() {
         : newer
           ? `A newer one is out: built ${relativeTime(state.published)}.`
           : `It is the newest ${state.source ? `on ${state.source}` : "published one"} (checked ${relativeTime(state.publishedCheckedAt)}).`;
-  const tip = !state
+  const java = state?.java;
+  const javaTip = !java?.on
+    ? ""
+    : java.database
+      ? ` Java archives are checked too: the Java database was built ${relativeTime(java.database.updatedAt)}; it is refreshed once a week, and by this button when over a day old.`
+      : " Java archives are checked too, but the Java database isn't on the engine yet: this downloads it (about 1 GB).";
+  const tip = (!state
     ? `Download the newest vulnerability database to ${where} now.`
     : info
     ? `The vulnerability database on ${where} was built ${relativeTime(info.updatedAt)}${info.downloadedAt ? ` and downloaded ${relativeTime(info.downloadedAt)}` : ""}. ${published} ` +
       "It is refreshed by itself before a scan once it is a day old; this downloads the newest published one now."
-    : `${where} has no vulnerability database yet. This downloads it now; a first scan does too.`;
+    : `${where} has no vulnerability database yet. This downloads it now; a first scan does too.`) + javaTip;
   return (
     <>
       <Tooltip title={tip}>

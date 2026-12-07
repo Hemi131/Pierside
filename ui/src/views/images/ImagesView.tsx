@@ -170,8 +170,8 @@ function RowMenu({ r, onDelete, onPull, onCopy, onScan }: { r: ImageRow; onDelet
       <Menu anchorEl={anchor} open={!!anchor} onClose={() => setAnchor(null)} onClick={(e) => e.stopPropagation()}>
         {item("View details", <InfoOutlinedIcon fontSize="small" />, () => navigate("images", r.ref))}
         {item("Pull latest", <SyncIcon fontSize="small" />, onPull, { disabled: r.dangling })}
-        {item("Copy name", <ContentCopyIcon fontSize="small" />, () => void copyText(r.ref).then(() => toast("success", "Copied")), { disabled: r.dangling })}
-        {item("Copy image ID", <ContentCopyIcon fontSize="small" />, () => void copyText(r.id).then(() => toast("success", "Copied")))}
+        {item("Copy name", <ContentCopyIcon fontSize="small" />, () => void copyText(r.ref).then(() => toast("success", "Copied", { keep: false })), { disabled: r.dangling })}
+        {item("Copy image ID", <ContentCopyIcon fontSize="small" />, () => void copyText(r.id).then(() => toast("success", "Copied", { keep: false })))}
         {item("Copy to another engine…", <MoveUpOutlinedIcon fontSize="small" />, onCopy)}
         {item("Scan for vulnerabilities", <GppMaybeOutlinedIcon fontSize="small" />, onScan)}
         {item("Delete", <DeleteOutlineIcon fontSize="small" />, onDelete, { danger: true })}
@@ -247,7 +247,7 @@ export function ImagesView() {
   const scanAll = () => {
     const todo = [...unique.values()].filter((r) => !activeJobFor(scanJobs, r.id) && (!scans.data?.[r.id] || scans.data[r.id].outdated));
     if (!todo.length) {
-      toast("info", "Every image has an up-to-date scan. Use an image's menu to scan it again.");
+      toast("info", "Every image has an up-to-date scan. Use an image's menu to scan it again.", { keep: false });
       return;
     }
     void startScan(scanRefs(todo));

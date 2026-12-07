@@ -283,7 +283,7 @@ function CopyBlock({ text, label, onCopy }: { text: string; label: string; onCop
         {text}
       </Box>
       <Tooltip title="Copy">
-        <IconButton size="small" onClick={() => void copyText(text).then(() => (toast("success", `${label} copied`), onCopy?.()))} aria-label={`Copy ${label}`}>
+        <IconButton size="small" onClick={() => void copyText(text).then(() => (toast("success", `${label} copied`, { keep: false }), onCopy?.()))} aria-label={`Copy ${label}`}>
           <ContentCopyIcon fontSize="small" />
         </IconButton>
       </Tooltip>

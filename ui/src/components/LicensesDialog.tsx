@@ -19,12 +19,14 @@ interface Entry {
 const APP_TITLES: Record<string, string> = {
   "app.txt": "Rust crates compiled into the app",
   "webview2.txt": "Microsoft Edge WebView2 loader",
-  "linux-libraries.txt": "Libraries bundled in the AppImage",
+  "linux-libraries.txt": "Libraries and tools bundled in the AppImage",
   "engine.txt": "Pierside's own engine (Alpine packages)",
+  "go.txt": "Setup helper: Go standard library and runtime",
   LICENSE: "Pierside (Apache-2.0)",
   NOTICE: "Pierside NOTICE",
+  "THIRD_PARTY_NOTICES.md": "Overview of third-party components",
 };
-const APP_ORDER = ["app.txt", "webview2.txt", "linux-libraries.txt", "engine.txt", "LICENSE", "NOTICE"];
+const APP_ORDER = ["app.txt", "webview2.txt", "linux-libraries.txt", "engine.txt", "go.txt", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"];
 
 export function LicensesDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { toast } = useFeedback();
@@ -115,7 +117,7 @@ export function LicensesDialog({ open, onClose }: { open: boolean; onClose: () =
                       {text}
                     </Box>
                     <Tooltip title="Copy">
-                      <IconButton size="small" onClick={() => void copyText(text).then(() => toast("success", "Copied"))} sx={{ position: "absolute", top: 6, right: 18 }} aria-label="Copy licence text">
+                      <IconButton size="small" onClick={() => void copyText(text).then(() => toast("success", "Copied", { keep: false }))} sx={{ position: "absolute", top: 6, right: 18 }} aria-label="Copy licence text">
                         <ContentCopyIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>

@@ -3105,8 +3105,8 @@ def _remembered_project(cx: Ctx, name: str) -> dict | None:
     """A Compose project Pierside remembers on this engine (composereg: its working folder and files,
     also while it is down), if it is in this connection's scope."""
     entry = composereg.projects(cx.engine).get(name) if name else None
-    if entry is None or hostenv.is_extension_project(name):
-        return None
+    if entry is None or hostenv.is_extension_project(name) or not composereg.kept(entry):
+        return None  # not kept: the user switched off keeping removed projects (not pruned yet on an inactive engine)
     return entry if cx.profile.all_containers() or name_allowed(name, cx.profile.projects) else None
 
 
@@ -3499,6 +3499,8 @@ async def _image_for_scan(cx: Ctx, args: dict) -> tuple[str, str]:
         packages=_null(_I),
         counts=_null(_COUNTS),
         fixable=_null(_I),
+        javaArchives=_null(_I),
+        javaChecked=_null(_B),
         matching=_I,
         vulnerabilities=_arr(_obj(id=_S, severity=_enum(*_SEVERITIES), package=_S, installed=_S, fixed=_null(_S), status=_null(_S), title=_null(_S), url=_null(_S), target=_S)),
         note=_null(_S),
@@ -3515,7 +3517,7 @@ async def image_vulnerabilities(cx: Ctx, args: dict) -> Out:
     result = await asyncio.to_thread(scanstore.load, image_id)
     data: dict = {"image": shown, "id": image_id.removeprefix("sha256:")[:12], "scanned": result is not None}
     if result is None:
-        data.update(scannedAt=None, databaseFrom=None, outdated=None, os=None, packages=None, counts=None, fixable=None, matching=0, vulnerabilities=[])
+        data.update(scannedAt=None, databaseFrom=None, outdated=None, os=None, packages=None, counts=None, fixable=None, javaArchives=None, javaChecked=None, matching=0, vulnerabilities=[])
         data["note"] = "Not scanned yet: scan_image scans it (if this connection may), or the user can scan it in Pierside's Images list."
         return Out(data, data["note"])
     keep = _SEVERITIES[: _SEVERITIES.index(worst) + 1]
@@ -3531,7 +3533,9 @@ async def image_vulnerabilities(cx: Ctx, args: dict) -> Out:
         notes.append("The engine couldn't download a newer database for this scan.")
     if result.get("eosl"):
         notes.append(f"{result.get('os') or 'The OS'} no longer gets security updates.")
-    notes.append("Java archives (JAR) aren't looked into.")
+    java_note = _java_note(result)
+    if java_note:
+        notes.append(java_note)
     data.update(
         scannedAt=_utc(result["scannedAt"]),
         databaseFrom=_utc(result["dbUpdatedAt"]) if result.get("dbUpdatedAt") else None,
@@ -3540,6 +3544,8 @@ async def image_vulnerabilities(cx: Ctx, args: dict) -> Out:
         packages=result.get("packages"),
         counts=result["counts"],
         fixable=result.get("fixable"),
+        javaArchives=result.get("javaArchives"),
+        javaChecked=not result.get("javaSkipped", True),
         matching=len(rows),
         note=" ".join(notes),
     )
@@ -3549,12 +3555,29 @@ async def image_vulnerabilities(cx: Ctx, args: dict) -> Out:
     return _whole_out(data, _past_end(args, len(rows), "vulnerabilities"))
 
 
+def _java_note(result: dict) -> str | None:
+    """What the result says about Java archives (JAR, WAR, …), if anything is worth saying."""
+    n = result.get("javaArchives")
+    if not result.get("javaSkipped", True):
+        return f"Java archives ({n}) were checked too." if n else None
+    if n == 0:
+        return None
+    if n is None:
+        return "Java archives (JAR) weren't looked into, and this scan didn't count them."
+    why = {
+        "missing": "the engine has no Java database (its download failed)",
+        "failed": "the engine's Java database couldn't be read",
+    }.get(result.get("javaNote") or "", "Java scanning is off for the engine (the user can switch it on in Pierside's scanner settings)")
+    return f"{n} Java archive{'s' if n != 1 else ''} (JAR, WAR, …) {'were' if n != 1 else 'was'}n't looked into: {why}."
+
+
 @tool(
     "scan_image",
     "scan",
     "change",
     "Scan an image on the engine for known vulnerabilities with Trivy, the same scan as Pierside's Images list (the result is shared). "
     "The first scan on an engine downloads the scanner and its vulnerability database there. "
+    "Libraries inside Java archives are checked only where the user switched Java scanning on for the engine. "
     f"Waits up to {SCAN_WAIT_S} seconds; a longer scan goes on, and image_vulnerabilities reads the result once it is done.",
     {"image": {"type": "string", "description": "Name:tag or id"}},
     ("image",),
@@ -4184,12 +4207,12 @@ async def _project_meta(cx: Ctx, ref) -> dict:
         labels = members[0].get("Labels") or {}
         meta = {"name": name, "workingDir": labels.get(WORKDIR_LABEL) or "", "configFiles": [f for f in (labels.get(CONFIG_FILES_LABEL) or "").split(",") if f]}
         known = composereg.projects(cx.engine).get(name) or {}
-        if meta["configFiles"] and (known.get("configFiles") != meta["configFiles"] or known.get("workingDir") != meta["workingDir"]):
+        if composereg.keep_removed and meta["configFiles"] and (known.get("configFiles") != meta["configFiles"] or known.get("workingDir") != meta["workingDir"]):
             # Remember it, so the project can be brought up again after `down` removed its containers.
             composereg.upsert(cx.engine, name, meta["configFiles"], meta["workingDir"], None)
         return meta
-    entry = composereg.projects(cx.engine).get(name)
-    if entry and (cx.profile.all_containers() or name_allowed(name, cx.profile.projects)):
+    entry = _remembered_project(cx, name)
+    if entry:
         return {"name": name, "workingDir": entry.get("workingDir") or "", "configFiles": list(entry.get("configFiles") or [])}
     raise ToolError(f"No Compose project named {name!r} is shared with this connection (see list_projects)")
 

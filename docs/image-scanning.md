@@ -27,14 +27,17 @@ The first scan on an engine downloads two things there. Pierside asks before it 
 
 **Update database**, above the Images list and in an image's Vulnerabilities tab, downloads the newest published database to the engine you're on now, whatever the age of the one there. Hover over it to see when that one was built and whether a newer one is out; when one is, the button says **New database out**. To know that, Pierside reads the database's description from where Trivy downloads it (Google's mirror, mirror.gcr.io, which picks up a new database a little after ghcr.io; about 1 KB, nothing is downloaded), at most every 30 minutes and only while the Images list or a Vulnerabilities tab is open. On an engine with no database yet, the button asks before the first download, as a first scan does. Until the new one is complete, the old one stays. Then use **Scan again** (or **Scan all**, which rescans outdated results) for results that use it. Trivy publishes a new database every few hours, so an update right after the last one may bring nothing new.
 
+With [Java archives checked](#java-archives) on an engine, the same volume also holds Trivy's Java database.
+
 The volume is hidden with the extension volumes, kept by **Prune**, and never shared with AI assistants. To free the space, show the extension volumes (Volumes → Filters) and delete it; the next scan downloads the database again.
 
 ## Your own registry (a company mirror)
 
-If your engines can't reach ghcr.io and mirror.gcr.io, or shouldn't, point Pierside at a registry that mirrors them, such as Nexus, Artifactory or Harbor. Click the gear button next to **Update database** (**Scanner source**). Leave a field empty to keep the default. Each engine has its own setting: it applies to the engine you're on, so an engine at work can use the company mirror while another keeps the defaults.
+If your engines can't reach ghcr.io and mirror.gcr.io, or shouldn't, point Pierside at a registry that mirrors them, such as Nexus, Artifactory or Harbor. Click the gear button next to **Update database** (**Scanner settings**). Leave a field empty to keep the default. Each engine has its own setting: it applies to the engine you're on, so an engine at work can use the company mirror while another keeps the defaults.
 
 - **Database repository:** where the vulnerability database comes from, e.g. `nexus.example.com:8443/aquasec/trivy-db`. Without a tag, `:2` is used (the database's current format). The engine downloads from there, and Pierside checks there whether a newer database is out.
 - **Scanner image repository:** where the scanner image comes from, e.g. `nexus.example.com:8443/aquasecurity/trivy`, without a tag. The engine pulls the exact version Pierside was tested with, by its digest, so the mirror has to serve that image (a proxy of `ghcr.io/aquasecurity/trivy` does). The engine itself pulls it, so it must trust the registry's certificate (or list the registry under `insecure-registries` in its daemon settings).
+- **Java database repository** (shown when Java archives are checked): where the Java database comes from, e.g. `nexus.example.com:8443/aquasec/trivy-java-db`. Without a tag, `:1` is used.
 - **Skip TLS verification for the database:** for a registry with a company certificate. Trivy's container doesn't know your company's certificate authority; with this on, the database download (Trivy's `--insecure`) and Pierside's check for a newer database don't verify the certificate, and plain HTTP is allowed too. A registry at `localhost` or a private IP address may use plain HTTP even without it.
 
 The registry must allow pulling without a login.
@@ -50,8 +53,23 @@ Each scan runs in a short-lived container that has no network access and sees th
 
 - **Offline engines:** the first scan on an engine needs it to reach ghcr.io (and Google's mirror of Trivy's database), or [your own registry](#your-own-registry-a-company-mirror). Later, if the engine can't download a newer database, the scan uses the one it has and says so.
 - **Outdated results:** new vulnerabilities are published every day. Counts grey out once the database a scan used is more than a week old (counted from when that database was built, not from the scan); scan again to see what's known now.
-- **Java:** Java archives (`.jar`, `.war`, `.ear`, `.par`, and Jenkins' `.jpi` / `.hpi`) are skipped, so libraries inside them aren't checked; the rest of the image is scanned as usual. A JAR often doesn't say which library and version it holds (shaded or renamed JARs lack Maven's metadata). Trivy recognises those through a second database, an index of Maven Central, which would be another large download on every engine you scan on. Without it, Trivy can't scan an image that has a JAR in it at all, so Pierside leaves them out. To check a Java application's libraries, scan its build (`pom.xml`, Gradle lock files) with your usual tools.
+- **Java:** libraries inside Java archives are checked only where you switch it on; see [Java archives](#java-archives).
 - **What is found:** packages installed by a package manager (the OS's, pip, npm, gem, Composer, NuGet), and Go and Rust binaries that record their libraries. Software copied into an image by hand isn't recognised.
+
+## Java archives
+
+Libraries inside Java archives (`.jar`, `.war`, `.ear`, `.par`, and Jenkins' `.jpi` / `.hpi`) can only be recognised through a second database, Trivy's Java database, an index of Maven Central. It is large, so Pierside leaves Java archives out unless you switch it on for an engine.
+
+Every scan counts the image's Java archives anyway. When an image has some that weren't checked, its Vulnerabilities tab says how many (and the counts' tooltip in the Images list), with a link to switch Java scanning on for the engine you're on.
+
+To switch it on, use that link, or **Also check Java archives** in the scanner settings (the gear next to **Update database**). Pierside asks first, then the engine downloads the Java database into the volume `pierside-scan-cache`:
+
+- about 1 GB to download and 1.6 GB on disk; while it is updated, the old copy stays until the new one is complete, so it briefly takes up to about 5 GB;
+- it is refreshed once a week, before a scan; **Update database** also refreshes it when it is more than a day old.
+
+On a small server, mind its disk and traffic. Scan again after switching it on: results from before still say the Java archives weren't checked. If the engine can't download the Java database, or can't read it, scans go on without Java archives and say so. Switching it off asks whether to remove the Java database from the engine too.
+
+On engines older than Docker Engine 28 the count of Java archives is approximate.
 
 ## SBOM
 

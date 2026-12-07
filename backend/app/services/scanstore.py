@@ -42,7 +42,8 @@ def _path(image_id: str, kind: str = "") -> str:
 
 
 def _summary(result: dict) -> dict:
-    return {k: result.get(k) for k in ("counts", "scannedAt", "dbUpdatedAt", "staleDb", "fixable", "eosl")}
+    # javaArchives None: not counted (a result from before Pierside counted them, or the count failed)
+    return {k: result.get(k) for k in ("counts", "scannedAt", "dbUpdatedAt", "staleDb", "fixable", "eosl", "javaSkipped", "javaArchives")}
 
 
 def _load_index() -> dict[str, dict]:

@@ -170,7 +170,7 @@ export function ProjectDetail({ name }: { name: string }) {
               <Typography
                 variant="body2"
                 color="text.secondary"
-                onClick={() => void copyText(workingDir).then(() => toast("success", "Path copied"))}
+                onClick={() => void copyText(workingDir).then(() => toast("success", "Path copied", { keep: false }))}
                 sx={{ fontFamily: "monospace", cursor: "pointer", mt: 0.5, display: "inline-flex", alignItems: "center", gap: 0.5, "&:hover": { color: "text.primary" } }}
               >
                 {workingDir}

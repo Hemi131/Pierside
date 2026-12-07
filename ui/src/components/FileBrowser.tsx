@@ -533,7 +533,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
   const download = (p: string) => {
     const name = p.split("/").pop() || "download";
     call(() => downloadFromBackend(fs.download(p), name))
-      .then(() => toast("success", `Downloading ${name}`))
+      .then(() => toast("success", `Downloading ${name}`, { keep: false }))
       .catch((e) => toast("error", (e as Error).message));
   };
 
@@ -665,7 +665,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
             </>
           )}
           <Tooltip title="Copy path">
-            <IconButton onClick={() => void copyText(path).then(() => toast("success", "Path copied"))} aria-label="Copy path">
+            <IconButton onClick={() => void copyText(path).then(() => toast("success", "Path copied", { keep: false }))} aria-label="Copy path">
               <ContentCopyIcon fontSize="small" />
             </IconButton>
           </Tooltip>

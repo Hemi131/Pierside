@@ -40,11 +40,17 @@ async def scanner_state():
         scanner.supports_image_mount(docker),
         return_exceptions=True,
     )
+    java = scanner.java_on(engine_id)
+    java_present = False
+    if java and present is True and volume is True:
+        java_present = ((await scanjobs.database_info(docker, engine_id)) or {}).get("java") is not None
     return {
         "image": f"{scanner.scanner_repo(engine_id)}:{scanner.SCANNER_TAG}",
         "scannerPresent": present is True,
         "databasePresent": volume is True,
         "imageMount": mount is True,
+        "java": java,  # Java archives are checked on this engine
+        "javaDbPresent": java_present,
     }
 
 
@@ -98,8 +104,10 @@ async def database():
 
     info, published = await asyncio.gather(local(), scanner.published_db(engine_id))
     built, checked = published or (None, None)
+    java = (info or {}).get("java")
     return {
-        "database": info,
+        "database": {k: v for k, v in info.items() if k != "java"} if info else None,
+        "java": {"on": scanner.java_on(engine_id), "database": java},  # the Java DB's dates, null when it has none
         "published": built,
         "publishedCheckedAt": checked,
         "newer": scanner.newer_published(info, built),
@@ -108,10 +116,14 @@ async def database():
 
 
 class ScannerSettings(BaseModel):
+    """What is given changes; what is left out stays."""
+
     engine: str  # named, so a switch meanwhile can't put them on another engine
     dbRepository: str | None = None
     scannerRepository: str | None = None
     insecure: bool = False
+    java: bool = False
+    javaDbRepository: str | None = None
 
 
 def _known(engine_id: str) -> str:
@@ -130,6 +142,7 @@ def _settings_out(engine_id: str, s: dict) -> dict:
             "scannerRepository": scanner.SCANNER_REPO,
             "scannerTag": scanner.SCANNER_TAG,
             "scannerDigest": scanner.SCANNER_DIGEST,
+            "javaDbRepository": "mirror.gcr.io/aquasec/trivy-java-db:1, then ghcr.io/aquasecurity/trivy-java-db:1",
         },
     }
 
@@ -145,8 +158,9 @@ async def get_settings(engine: str | None = None):
 @router.put("/settings")
 async def put_settings(body: ScannerSettings):
     engine_id = _known(body.engine)
+    merged = {**scanner.settings(engine_id), **body.model_dump(exclude_unset=True, exclude={"engine"})}
     try:
-        return _settings_out(engine_id, await asyncio.to_thread(scanner.save_settings, engine_id, body.model_dump(exclude={"engine"})))
+        return _settings_out(engine_id, await asyncio.to_thread(scanner.save_settings, engine_id, merged))
     except scanner.SettingsError as e:
         raise HTTPException(400, str(e)) from None
 
@@ -156,6 +170,31 @@ async def update_database():
     """Download the newest published vulnerability database to the active engine now (a job, like a scan)."""
     engine_id = engines.active_id
     return scanjobs.update_database(engine_id, scanjobs.engine_name(engine_id))
+
+
+class JavaDatabase(BaseModel):
+    engine: str
+
+
+def _active(engine_id: str) -> str:
+    """Jobs run on the active engine: one named by an older window is refused once another is active."""
+    if _known(engine_id) != engines.active_id:
+        raise HTTPException(409, "Another engine is active now")
+    return engine_id
+
+
+@router.post("/database/java")
+async def add_java_database(body: JavaDatabase):
+    """Java scanning was switched on: download the Java DB to the engine now (about 1 GB), a job."""
+    engine_id = _active(body.engine)
+    return scanjobs.java_database(engine_id, scanjobs.engine_name(engine_id), True)
+
+
+@router.delete("/database/java")
+async def remove_java_database(engine: str):
+    """Remove the Java DB from the engine (1.6 GB), a job."""
+    engine_id = _active(engine)
+    return scanjobs.java_database(engine_id, scanjobs.engine_name(engine_id), False)
 
 
 @router.delete("/jobs")

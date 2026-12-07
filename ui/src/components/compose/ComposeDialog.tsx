@@ -45,6 +45,7 @@ import {
 import { copyText } from "../../utils/format";
 import { MONO } from "../../theme";
 import { useFeedback } from "../Feedback";
+import { addNotification } from "../../api/notifications";
 
 export type ComposeMode = "up" | "down" | "pull" | "config";
 export interface ComposeRequest {
@@ -104,6 +105,7 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
   const [output, setOutput] = useState<OutputLine[]>([]);
   const [exitCode, setExitCode] = useState<number | null>(null);
   const run = useRef<Run | null>(null);
+  const lines = useRef<string[]>([]); // the last few output lines, for the notification center
   const started = useRef(false);
   const outBox = useRef<HTMLDivElement>(null);
 
@@ -136,14 +138,30 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
       const savedUp = mode === "pull" ? { ...keep, pull: p.options.up?.pull } : keep;
       void saveOptions(p.name, { up: savedUp, down }).catch(() => undefined);
     }
-    const r = runCompose(engine, args, cwd, (l) => setOutput((o) => (o.length >= MAX_OUTPUT ? [...o.slice(o.length - MAX_OUTPUT + 1), l] : [...o, l])));
+    lines.current = [];
+    const r = runCompose(engine, args, cwd, (l) => {
+      lines.current = [...lines.current.slice(-7), l.m];
+      setOutput((o) => (o.length >= MAX_OUTPUT ? [...o.slice(o.length - MAX_OUTPUT + 1), l] : [...o, l]));
+    });
     run.current = r;
     r.done
       .then((code) => {
         setExitCode(code);
         setPhase("done");
+        // On an SSH engine the backend keeps the result in the notification center; a local run only
+        // this window sees. Read: the dialog shows it (it can't be closed while a command runs).
+        if (engine === "local" && mode !== "config" && code !== CANCELLED) {
+          void addNotification({
+            source: "job",
+            severity: code === 0 ? "success" : "error",
+            title: code === 0 ? `${TITLES[mode]} finished` : `${TITLES[mode]} failed`,
+            text: code === 0 ? `${p.name}: done.` : `${p.name}: exited with code ${code}.\n${lines.current.slice(-8).join("\n")}`.trim(),
+            link: { route: ["projects", p.name] },
+            read: true,
+          });
+        }
         if (code === 0 && req.direct) {
-          toast("success", `${TITLES[mode]}: ${p.name} done`);
+          toast("success", `${TITLES[mode]}: ${p.name} done`, { keep: false });
           closeCompose();
         }
         req.onDone?.();
@@ -276,7 +294,7 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
           <Stack direction="row" alignItems="flex-start" spacing={1} sx={{ mt: 2, p: 1, borderRadius: 1, bgcolor: "action.hover" }}>
             <Typography sx={{ fontFamily: MONO, fontSize: 12, flex: 1, wordBreak: "break-all" }}>{commandLine(args)}</Typography>
             <Tooltip title="Copy command">
-              <IconButton size="small" onClick={() => void copyText(commandLine(args)).then(() => toast("success", "Command copied"))} aria-label="Copy command">
+              <IconButton size="small" onClick={() => void copyText(commandLine(args)).then(() => toast("success", "Command copied", { keep: false }))} aria-label="Copy command">
                 <ContentCopyIcon fontSize="small" />
               </IconButton>
             </Tooltip>

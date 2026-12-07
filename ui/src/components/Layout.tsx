@@ -1,4 +1,4 @@
-import { ReactNode, useState } from "react";
+import { ReactNode, useEffect, useState } from "react";
 import { Box, Button, CircularProgress, Divider, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack, Tooltip, Typography } from "@mui/material";
 import CloseIcon from "@mui/icons-material/Close";
 import ComputerIcon from "@mui/icons-material/Computer";
@@ -35,6 +35,10 @@ import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
 import FolderOpenOutlinedIcon from "@mui/icons-material/FolderOpenOutlined";
 import DonutLargeOutlinedIcon from "@mui/icons-material/DonutLargeOutlined";
 import SpeedOutlinedIcon from "@mui/icons-material/SpeedOutlined";
+import NotificationsOutlinedIcon from "@mui/icons-material/NotificationsOutlined";
+import NotificationsActiveOutlinedIcon from "@mui/icons-material/NotificationsActiveOutlined";
+import { AlertSettingsDialog, NotificationPanel, NotificationsSync, useNotificationBadge } from "./NotificationCenter";
+import { onOpenNotifications } from "../api/notifications";
 
 const SECTIONS = [
   { key: "containers", label: "Containers", icon: <ViewInArOutlinedIcon fontSize="small" /> },
@@ -169,14 +173,24 @@ function Sidebar({ route }: { route: string[] }) {
   const { containers } = useEngine();
   // Containers needing attention: unhealthy, or stuck restarting.
   const troubled = (containers ?? []).filter((c) => !c.isSystem && !c.isExtension && (c.health === "unhealthy" || c.state === "restarting"));
-  const badges: Record<string, string> = troubled.length
-    ? { containers: `${troubled.length} container${troubled.length > 1 ? "s" : ""} unhealthy or restarting: ${troubled.map((c) => c.name).join(", ")}` }
-    : {};
-  const item = (key: string, label: string, icon: ReactNode, onClick: () => void, selected = false) => (
-    <Tooltip key={key} title={collapsed ? (badges[key] ? `${label}: ${badges[key]}` : label) : ""} placement="right">
+  const notes = useNotificationBadge();
+  const [notesAnchor, setNotesAnchor] = useState<HTMLElement | null>(null);
+  // "All notifications" in the alert snackbar opens the panel from its item.
+  useEffect(() => onOpenNotifications(() => setNotesAnchor(document.querySelector<HTMLElement>('[data-nav="notifications"]'))), []);
+  const badges: Record<string, { tip: string; count: number; color: "error" | "primary" }> = {};
+  if (troubled.length)
+    badges.containers = {
+      tip: `${troubled.length} container${troubled.length > 1 ? "s" : ""} unhealthy or restarting: ${troubled.map((c) => c.name).join(", ")}`,
+      count: troubled.length,
+      color: "error",
+    };
+  if (notes.count) badges.notifications = { tip: `${notes.count} unread`, count: notes.count, color: notes.error ? "error" : "primary" };
+  const item = (key: string, label: string, icon: ReactNode, onClick: (el: HTMLElement) => void, selected = false) => (
+    <Tooltip key={key} title={collapsed ? (badges[key] ? `${label}: ${badges[key].tip}` : label) : ""} placement="right">
       <ListItemButton
         selected={selected}
-        onClick={onClick}
+        onClick={(e) => onClick(e.currentTarget)}
+        data-nav={key}
         aria-label={label}
         sx={{
           mx: 1,
@@ -189,13 +203,27 @@ function Sidebar({ route }: { route: string[] }) {
       >
         <ListItemIcon sx={{ minWidth: collapsed ? 0 : 32, position: "relative" }}>
           {icon}
-          {badges[key] && collapsed && <Box sx={{ position: "absolute", top: -2, right: -4, width: 8, height: 8, borderRadius: "50%", bgcolor: "error.main" }} />}
+          {badges[key] && collapsed && <Box sx={{ position: "absolute", top: -2, right: -4, width: 8, height: 8, borderRadius: "50%", bgcolor: `${badges[key].color}.main` }} />}
         </ListItemIcon>
         {!collapsed && <ListItemText primary={label} primaryTypographyProps={{ fontWeight: selected ? 600 : 500, fontSize: 13, noWrap: true }} />}
         {!collapsed && badges[key] && (
-          <Tooltip title={badges[key]}>
-            <Box sx={{ minWidth: 18, height: 18, px: 0.5, borderRadius: 9, bgcolor: "error.main", color: "error.contrastText", fontSize: 11, fontWeight: 600, display: "flex", alignItems: "center", justifyContent: "center" }}>
-              {troubled.length}
+          <Tooltip title={badges[key].tip}>
+            <Box
+              sx={{
+                minWidth: 18,
+                height: 18,
+                px: 0.5,
+                borderRadius: 9,
+                bgcolor: `${badges[key].color}.main`,
+                color: `${badges[key].color}.contrastText`,
+                fontSize: 11,
+                fontWeight: 600,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              {badges[key].count > 99 ? "99+" : badges[key].count}
             </Box>
           </Tooltip>
         )}
@@ -224,6 +252,13 @@ function Sidebar({ route }: { route: string[] }) {
       </List>
       <Box sx={{ flex: 1 }} />
       <List dense disablePadding sx={{ pb: 1 }}>
+        {item(
+          "notifications",
+          "Notifications",
+          notes.count ? <NotificationsActiveOutlinedIcon fontSize="small" /> : <NotificationsOutlinedIcon fontSize="small" />,
+          (el) => setNotesAnchor(el),
+          !!notesAnchor,
+        )}
         {item("access", "AI access", <SmartToyOutlinedIcon fontSize="small" />, () => navigate("access"), active === "access")}
         {host.canOpenSeparateWindow && item("window", "Open in separate window", <OpenInNewIcon fontSize="small" />, () => void openSeparateWindow())}
         {item(
@@ -233,6 +268,7 @@ function Sidebar({ route }: { route: string[] }) {
           () => setCollapsed(!collapsed),
         )}
       </List>
+      <NotificationPanel anchor={notesAnchor} onClose={() => setNotesAnchor(null)} />
     </Box>
   );
 }
@@ -329,6 +365,8 @@ export function Layout({ route, children }: { route: string[]; children: ReactNo
   return (
     <EngineFrame>
       <EngineAlerts />
+      <NotificationsSync />
+      <AlertSettingsDialog />
       <ComposeDialogHost />
       <ForwardDialogHost />
       <AccessPrompt />

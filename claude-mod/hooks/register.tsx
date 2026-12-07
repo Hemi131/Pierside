@@ -220,7 +220,7 @@ async function answer($: EngineInterface, q: Question, a: Answer): Promise<void>
   if (a.allows && (await $.clock.now()) - (seenAt.get(k) ?? Infinity) < ARM_MS) return
   const s = servers.find((x) => x.profileId === q.profileId)
   if (!s) return
-  const r = await call($, s, `/mcp-access/requests/${encodeURIComponent(q.id)}`, { decision: a.decision, createdAt: q.createdAt })
+  const r = await call($, s, `/mcp-access/requests/${encodeURIComponent(q.id)}`, { decision: a.decision, createdAt: q.createdAt, answeredIn: 'Claude Code' })
   if (r?.ok) {
     answered.add(k)
     $.ui.toast(a.allows ? `Pierside: ${a.label.toLowerCase()} (${q.code})` : `Pierside: denied (${q.code})`)

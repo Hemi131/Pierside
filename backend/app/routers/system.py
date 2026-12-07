@@ -7,6 +7,8 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from app.routers.images import is_system as is_system_image
+from app.routers.images import split_ref
 from app.services import containers as containers_svc
 from app.services import hostenv, updates
 from app.services.docker_client import query_json
@@ -28,6 +30,22 @@ def _image_name(i: dict) -> str:
     if digests:
         return digests[0].split("@", 1)[0] + ":<none>"
     return i["Id"].removeprefix("sha256:")[:12]
+
+
+def _hidden_container(c: dict) -> bool:
+    labels = c.get("Labels") or {}
+    return containers_svc.is_system(_name(c), labels) or containers_svc.is_extension(labels)
+
+
+def _hidden_image(i: dict) -> bool:
+    """As the Images list: hidden when every tag is a system image's (an untagged image never is)."""
+    labels = i.get("Labels") or {}
+    tags = [t for t in i.get("RepoTags") or [] if t != "<none>:<none>"]
+    return bool(tags) and all(is_system_image(split_ref(t)[0], labels) for t in tags)
+
+
+def _hidden_volume(v: dict) -> bool:
+    return hostenv.is_extension_project((v.get("Labels") or {}).get(containers_svc.PROJECT_LABEL)) or hostenv.is_extension_name(v.get("Name"))
 
 
 def _size(v) -> int:
@@ -71,6 +89,9 @@ _LICENSE_TITLES = {
     "THIRD_PARTY_NOTICES.md": "Overview of third-party components",
     "ui.txt": "Web UI: bundled libraries",
     "backend.txt": "Backend: Python packages",
+    "backend-native.txt": "Backend: libraries compiled into the Python packages",
+    "python.txt": "Backend: the Python interpreter",
+    "debian.txt": "Backend: Debian packages of the base image",
     "go.txt": "Setup helper: Go standard library and runtime",
 }
 
@@ -106,7 +127,10 @@ async def disk_usage():
 
 
 def summarise_df(df: dict) -> dict:
-    """`GET /system/df` -> per category: count, active, size, reclaimable (as `docker system df`) and the largest items."""
+    """`GET /system/df` -> per category: count, active, size, reclaimable (as `docker system df`) and the largest items.
+
+    Totals are the whole engine's; the largest items leave out what the lists hide by default (system and
+    extension containers, Pierside's own included; system images; extension volumes)."""
     images = df.get("Images") or []
     containers = df.get("Containers") or []
     volumes = df.get("Volumes") or []
@@ -135,7 +159,7 @@ def summarise_df(df: dict) -> dict:
             ),
             "top": [
                 {"id": i["Id"], "name": _image_name(i), "size": _size(i.get("Size")), "inUse": bool(i.get("Containers"))}
-                for i in sorted(images, key=lambda i: _size(i.get("Size")), reverse=True)[:TOP]
+                for i in sorted((i for i in images if not _hidden_image(i)), key=lambda i: _size(i.get("Size")), reverse=True)[:TOP]
             ],
         },
         "containers": {
@@ -151,7 +175,7 @@ def summarise_df(df: dict) -> dict:
             ),
             "top": [
                 {"id": c["Id"], "name": _name(c), "size": _size(c.get("SizeRw")), "inUse": c.get("State") == "running", "state": c.get("State")}
-                for c in sorted(containers, key=lambda c: _size(c.get("SizeRw")), reverse=True)[:TOP]
+                for c in sorted((c for c in containers if not _hidden_container(c)), key=lambda c: _size(c.get("SizeRw")), reverse=True)[:TOP]
             ],
         },
         "volumes": {
@@ -167,7 +191,7 @@ def summarise_df(df: dict) -> dict:
             ),
             "top": [
                 {"id": v["Name"], "name": v["Name"], "size": vol_size(v), "inUse": bool(vol_refs(v))}
-                for v in sorted(volumes, key=vol_size, reverse=True)[:TOP]
+                for v in sorted((v for v in volumes if not _hidden_volume(v)), key=vol_size, reverse=True)[:TOP]
             ],
         },
         "buildCache": {

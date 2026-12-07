@@ -94,7 +94,7 @@ function JoinDialog({ state, open, onClose }: { state: SwarmState; open: boolean
             <Typography variant="h5" sx={{ textTransform: "capitalize", mb: 0.5 }}>
               {role}
             </Typography>
-            <Paper variant="outlined" sx={{ p: 1, fontFamily: MONO, fontSize: 12, wordBreak: "break-all", cursor: "pointer" }} onClick={() => void copyText(line(role)).then(() => toast("success", "Copied"))}>
+            <Paper variant="outlined" sx={{ p: 1, fontFamily: MONO, fontSize: 12, wordBreak: "break-all", cursor: "pointer" }} onClick={() => void copyText(line(role)).then(() => toast("success", "Copied", { keep: false }))}>
               {line(role)}
             </Paper>
           </Box>

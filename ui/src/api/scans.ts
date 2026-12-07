@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { api } from "./ddclient";
+import { markJobSeen } from "./notifications";
 import { useEngine } from "../hooks/useEngine";
 import { useFeedback } from "../components/Feedback";
 import { relativeTime } from "../utils/format";
@@ -18,6 +19,8 @@ export interface ScanSummary {
   fixable: number;
   eosl: boolean;
   outdated: boolean;
+  javaSkipped?: boolean; // Java archives weren't checked (results before Java scanning: absent = skipped)
+  javaArchives?: number | null; // Java archive files in the image; null / absent = not counted
 }
 
 export interface Vulnerability {
@@ -40,20 +43,27 @@ export interface ScanResult extends ScanSummary {
   os: string | null;
   trivyVersion: string | null;
   method: "image-mount" | "image-save";
-  javaSkipped: boolean;
+  javaSample?: string[]; // the first few Java archives' paths
+  javaDbUpdatedAt?: number | null; // when the Java DB used was built (Java checked)
+  javaNote?: "off" | "missing" | "failed" | null; // why not checked: switched off, no Java DB on the engine, it couldn't be read
+  javaStale?: boolean; // the engine couldn't download a newer Java DB
   vulns: Vulnerability[];
 }
 
-export type ScanPhase = "queued" | "connecting" | "pulling" | "updating-db" | "scanning" | "saving";
+export type ScanPhase = "queued" | "connecting" | "pulling" | "updating-db" | "updating-java-db" | "removing" | "scanning" | "saving";
 
 export interface DatabaseInfo {
   updatedAt: number; // when Trivy's database was built (epoch seconds)
   downloadedAt: number | null;
+  java?: { updatedAt: number; downloadedAt: number | null } | null; // in jobs' results: the Java DB's
 }
+
+/** What Java scanning costs an engine, for the questions before it. */
+export const JAVA_DB_SIZE = "about 1 GB to download, 1.6 GB on disk (up to 5 GB while it is updated), refreshed once a week";
 
 export interface ScanJob {
   id: string;
-  kind: "scan" | "database"; // database: a new vulnerability database, no image
+  kind: "scan" | "database" | "java-db" | "java-db-remove"; // database: a new vulnerability database; java-db: the Java DB (or its removal); no image
   imageId: string | null;
   ref: string;
   engine: string;
@@ -70,6 +80,8 @@ export const PHASE_LABEL: Record<ScanPhase, string> = {
   connecting: "Connecting to the engine",
   pulling: "Getting the scanner",
   "updating-db": "Downloading the vulnerability database (about 2 GB on disk)",
+  "updating-java-db": "Downloading the Java database (about 1 GB)",
+  removing: "Removing the Java database",
   scanning: "Scanning",
   saving: "Saving the result",
 };
@@ -94,6 +106,7 @@ async function poll() {
     for (const j of next) {
       const was = before.get(j.id);
       if (was && isActive(was) && !isActive(j)) {
+        markJobSeen(`scan:${j.id}`); // its end showed on this page: the notification center's entry is read
         finishListeners.forEach((l) => l(j));
         reloadSummaries();
       }
@@ -140,13 +153,23 @@ export function useScanFailureToasts() {
   const { toast } = useFeedback();
   useEffect(() => {
     const l = (j: ScanJob) => {
+      if (j.kind === "java-db") {
+        if (j.state === "error") toast("error", `Downloading the Java database failed: ${j.error}`, { keep: false }); // kept by the backend
+        else if (j.state === "done") toast("success", `Java database ready on ${j.engineName}. Scan again to check Java archives.`);
+        return;
+      }
+      if (j.kind === "java-db-remove") {
+        if (j.state === "error") toast("error", `Removing the Java database failed: ${j.error}`, { keep: false });
+        else if (j.state === "done") toast("success", `Java database removed from ${j.engineName}`);
+        return;
+      }
       if (j.kind === "database") {
-        if (j.state === "error") toast("error", `Updating the vulnerability database failed: ${j.error}`);
+        if (j.state === "error") toast("error", `Updating the vulnerability database failed: ${j.error}`, { keep: false });
         else if (j.state === "done" && j.database)
           toast("success", `Vulnerability database updated on ${j.engineName}: the newest one, built ${relativeTime(j.database.updatedAt)}. Scan again to use it.`);
         return;
       }
-      if (j.state === "error") toast("error", `Scan of ${j.ref} failed: ${j.error}`);
+      if (j.state === "error") toast("error", `Scan of ${j.ref} failed: ${j.error}`, { keep: false });
     };
     finishListeners.add(l);
     return () => void finishListeners.delete(l);
@@ -205,6 +228,8 @@ export interface ScannerState {
   scannerPresent: boolean;
   databasePresent: boolean;
   imageMount: boolean;
+  java: boolean; // Java archives are checked on this engine
+  javaDbPresent: boolean;
 }
 
 /** Start scans of images (refs or ids) on the active engine; asks first when the engine would download the scanner or its database. */
@@ -219,6 +244,7 @@ export function useStartScan() {
           const downloads = [
             !st.scannerPresent && `the scanner (${st.image}, about 70 MB)`,
             !st.databasePresent && "its vulnerability database (about 2 GB on disk, in the volume pierside-scan-cache; refreshed once a day)",
+            !st.databasePresent && st.java && `the Java database (${JAVA_DB_SIZE})`,
           ].filter(Boolean);
           const ok = await confirm({
             title: "Scan for vulnerabilities?",
@@ -241,13 +267,14 @@ export function useStartScan() {
   );
 }
 
-/** The database update running or waiting on that engine (any engine when not given). */
+/** The database update (or Java database download / removal) running or waiting on that engine (any engine when not given). */
 export function activeDatabaseJob(list: ScanJob[], engineId?: string): ScanJob | undefined {
-  return list.find((j) => j.kind === "database" && isActive(j) && (!engineId || j.engine === engineId));
+  return list.find((j) => j.kind !== "scan" && isActive(j) && (!engineId || j.engine === engineId));
 }
 
 export interface DatabaseState {
   database: DatabaseInfo | null; // the engine's, null when it has none (or it can't be read now)
+  java: { on: boolean; database: { updatedAt: number; downloadedAt: number | null } | null }; // Java scanning on the engine, its Java DB
   published: number | null; // when the newest published one was built; null if the registry didn't answer
   publishedCheckedAt: number | null; // when the backend asked the registry (it keeps the answer 30 min)
   newer: boolean; // that one is clearly newer than the engine's
@@ -261,15 +288,51 @@ export interface ScannerSettings {
   dbRepository: string | null;
   scannerRepository: string | null;
   insecure: boolean; // don't check TLS for the database download and the newest-database check
-  defaults: { dbRepository: string; scannerRepository: string; scannerTag: string; scannerDigest: string };
+  java: boolean; // also check Java archives (with the Java DB)
+  javaDbRepository: string | null;
+  defaults: { dbRepository: string; scannerRepository: string; scannerTag: string; scannerDigest: string; javaDbRepository: string };
 }
 
 export async function getScannerSettings(engine: string): Promise<ScannerSettings> {
   return api.get<ScannerSettings>(`/scans/settings?engine=${encodeURIComponent(engine)}`);
 }
 
-export async function saveScannerSettings(s: Pick<ScannerSettings, "engine" | "dbRepository" | "scannerRepository" | "insecure">): Promise<ScannerSettings> {
+/** What is left out stays as it is. */
+export async function saveScannerSettings(s: Pick<ScannerSettings, "engine"> & Partial<Pick<ScannerSettings, "dbRepository" | "scannerRepository" | "insecure" | "java" | "javaDbRepository">>): Promise<ScannerSettings> {
   return api.put<ScannerSettings>("/scans/settings", s);
+}
+
+/** Bring in the Java DB on an engine now (Java switched on), or remove it from there (switched off). */
+export async function javaDatabase(engine: string, on: boolean): Promise<ScanJob> {
+  const job = on
+    ? await api.post<ScanJob>("/scans/database/java", { engine })
+    : await api.del<ScanJob>(`/scans/database/java?engine=${encodeURIComponent(engine)}`);
+  refreshScanJobs();
+  return job;
+}
+
+/** Switch Java scanning on for an engine, after asking (the download's size); true when switched on. */
+export function useEnableJava() {
+  const { toast, confirm } = useFeedback();
+  return useCallback(
+    async (engine: string, engineName: string): Promise<boolean> => {
+      const ok = await confirm({
+        title: "Check Java archives?",
+        message: `Libraries inside JAR, WAR and other Java archives are recognised through Trivy's Java database, an index of Maven Central. ${engineName} downloads it into the volume pierside-scan-cache: ${JAVA_DB_SIZE}. On a small server, mind its disk and traffic.`,
+        confirmLabel: "Download and check",
+      });
+      if (!ok) return false;
+      try {
+        await saveScannerSettings({ engine, java: true });
+        await javaDatabase(engine, true);
+        return true;
+      } catch (e) {
+        toast("error", (e as Error).message);
+        return false;
+      }
+    },
+    [toast, confirm],
+  );
 }
 
 /** The engine's database and the newest published one (the backend reads its ~1 KB manifest, cached 30 min). */

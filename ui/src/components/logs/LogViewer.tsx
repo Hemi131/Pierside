@@ -170,7 +170,7 @@ export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filte
       interactive: false,
       onCopy: (text) => {
         const n = text.replace(/\n+$/, "").split("\n").length;
-        toast("success", `Copied ${n.toLocaleString()} line${n === 1 ? "" : "s"}`);
+        toast("success", `Copied ${n.toLocaleString()} line${n === 1 ? "" : "s"}`, { keep: false });
       },
     });
     // Hide the cursor entirely: this is a read-only view.
@@ -289,12 +289,12 @@ export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filte
     const sel = term.current?.getSelection();
     if (sel) {
       await copyText(sel);
-      toast("success", "Selection copied");
+      toast("success", "Selection copied", { keep: false });
       return;
     }
     const lines = buf.current.filter(passes);
     await copyText(lines.map(plain).join("\n"));
-    toast("success", `${lines.length.toLocaleString()} lines copied`);
+    toast("success", `${lines.length.toLocaleString()} lines copied`, { keep: false });
   };
 
   /** Selected lines as a Markdown snippet: source, time range, and each line with its timestamp. */
@@ -303,14 +303,14 @@ export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filte
     if (!t) return;
     const entries = selectedEntries(t, buf.current.filter(passes));
     if (!entries?.length) {
-      toast("info", "Select some log lines first");
+      toast("info", "Select some log lines first", { keep: false });
       return;
     }
     const lines = entries.map((l) => `${fmtTs(l)} ${plainPrefix ? plainPrefix(l) : ""}${stripAnsi(l.m)}`);
     const withTs = entries.filter((l) => l.k);
     const md = markdownSnippet(downloadName, lines, withTs.length ? fmtTs(withTs[0]) : undefined, withTs.length ? fmtTs(withTs[withTs.length - 1]) : undefined);
     await copyText(md);
-    toast("success", `${entries.length.toLocaleString()} line${entries.length === 1 ? "" : "s"} copied as Markdown`);
+    toast("success", `${entries.length.toLocaleString()} line${entries.length === 1 ? "" : "s"} copied as Markdown`, { keep: false });
   };
 
   const download = () => {

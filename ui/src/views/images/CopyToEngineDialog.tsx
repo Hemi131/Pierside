@@ -4,6 +4,7 @@ import { Alert, Box, Button, CircularProgress, Dialog, DialogActions, DialogCont
 import ComputerIcon from "@mui/icons-material/Computer";
 import CloudOutlinedIcon from "@mui/icons-material/CloudOutlined";
 import { api } from "../../api/ddclient";
+import { markJobSeen } from "../../api/notifications";
 import { useFeedback } from "../../components/Feedback";
 import { navigate } from "../../hooks/useRoute";
 import { formatBytes } from "../../utils/format";
@@ -66,10 +67,10 @@ export function CopyToEngineDialog({ image, open, onClose }: { image: string | n
         if (stop) return;
         setJob(j);
         if (j.state !== "running") {
-          if (!openRef.current) {
-            if (j.state === "done") toast("success", `${j.image} copied to ${j.targetName}`);
-            else if (j.state === "error") toast("error", `Copying ${j.image} to ${j.targetName} failed: ${j.error}`);
-          }
+          // The backend kept the result in the notification center: read when the dialog showed it.
+          if (openRef.current) markJobSeen(`imagecopy:${j.id}`);
+          else if (j.state === "done") toast("success", `${j.image} copied to ${j.targetName}`, { keep: false });
+          else if (j.state === "error") toast("error", `Copying ${j.image} to ${j.targetName} failed: ${j.error}`, { keep: false });
           return;
         }
       } catch (e) {

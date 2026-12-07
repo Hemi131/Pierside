@@ -120,7 +120,18 @@ async def version_info() -> dict:
         me = await _own_container()
         repo, tag = split_ref((me or {}).get("Config", {}).get("Image") or "ghcr.io/hemi131/pierside:latest")
         info["commands"] = hostenv.update_commands(repo, tag, _latest["version"], versioned=bool(parse_version(tag)))
+        _announce(_latest["version"])
     return info
+
+
+def _announce(version: str) -> None:
+    """Once per newer release: an entry in the notification center (again after a week, when the
+    first one was pruned and Pierside still isn't updated)."""
+    from app.services.notifications import notifications
+
+    key = f"update:{version}"
+    if not notifications.has_key(key):
+        notifications.add("update", "info", "Update available", f"Pierside {version} is out (you have {VERSION}).", link={"route": ["about"]}, key=key)
 
 
 # ---- old images -------------------------------------------------------------------------------------

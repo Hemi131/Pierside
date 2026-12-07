@@ -101,14 +101,49 @@ async def _ensure_db(docker: aiodocker.Docker, engine_id: str, phase, force: boo
     return info, False
 
 
+async def _ensure_java_db(docker: aiodocker.Docker, engine_id: str, phase, info: dict, force: bool = False) -> tuple[dict, bool]:
+    """(database info, Java DB stale) once the engine's Java DB is as the setting wants it: with Java on,
+    downloaded when missing or older than JAVA_DB_MAX_AGE_S, or when `force`d and older than a day (it is
+    built daily: pressing Update database twice doesn't download 1 GB twice). A failed download keeps an
+    old one (stale); with none, the scan goes on without Java. A forced one raises."""
+    if not scanner.java_on(engine_id):
+        return info, False
+    age = scanner.java_db_age(info)
+    due = scanner.JAVA_DB_FORCED_AGE_S if force else scanner.JAVA_DB_MAX_AGE_S
+    if age is not None and age < due:
+        return info, False
+    phase("updating-java-db")
+    try:
+        await scanner.update_java_db(docker, engine_id)
+        info = await _db_info(docker, engine_id, refresh=True) or info
+    except ScanError as e:
+        if force:
+            raise
+        log.info("Java database not updated: %s", e)
+        return info, age is not None
+    return info, False
+
+
 async def _scan_locked(docker: aiodocker.Docker, engine_id: str, image_id: str, ref: str, job: dict | None) -> dict:
     phase = _phaser(job)
     await _prepare(docker, engine_id, phase)
     info, stale = await _ensure_db(docker, engine_id, phase)
+    info, java_stale = await _ensure_java_db(docker, engine_id, phase, info)
     phase("scanning")
     mount = await scanner.supports_image_mount(docker)
+
+    async def scan(info: dict) -> tuple[scanner.ScanOutput, bool, str | None]:
+        """(output, Java checked, why not when Java is on)."""
+        java = scanner.java_on(engine_id) and info.get("java") is not None
+        why = None if java else ("missing" if scanner.java_on(engine_id) else "off")
+        try:
+            return await scanner.scan(docker, engine_id, image_id, mount, java), java, why
+        except scanner.JavaDbError as e:
+            log.warning("scanning %s without Java: %s", ref, e)
+            return await scanner.scan(docker, engine_id, image_id, mount, False), False, "failed"
+
     try:
-        report = await scanner.scan(docker, engine_id, image_id, mount)
+        output, java, why = await scan(info)
     except ScanError:
         # The database may have gone since its age was read (the volume emptied by another install,
         # or deleted and created again by one): read it again, and once more with a fresh one.
@@ -116,20 +151,25 @@ async def _scan_locked(docker: aiodocker.Docker, engine_id: str, image_id: str, 
             raise
         info, stale = await _ensure_db(docker, engine_id, phase)
         phase("scanning")
-        report = await scanner.scan(docker, engine_id, image_id, mount)
+        output, java, why = await scan(info)
     phase("saving")
-    parsed = scanner.parse_report(report)
+    parsed = scanner.parse_report(output.report)
     result = {
         "imageId": image_id,
         "ref": ref,
         "scannedAt": time.time(),
         "dbUpdatedAt": info["updatedAt"],
         "staleDb": stale,
-        "javaSkipped": True,
+        "javaSkipped": not java,
+        "javaArchives": output.java_archives,
+        "javaSample": output.java_sample,
+        "javaDbUpdatedAt": info["java"]["updatedAt"] if java else None,
+        "javaNote": why,
+        "javaStale": java and java_stale,
         "method": "image-mount" if mount else "image-save",
         **parsed,
     }
-    await asyncio.to_thread(scanstore.save, image_id, result, scanner.name_report(report, ref))
+    await asyncio.to_thread(scanstore.save, image_id, result, scanner.name_report(output.report, ref))
     _announce(image_id)
     return result
 
@@ -145,7 +185,27 @@ async def _update_locked(docker: aiodocker.Docker, engine_id: str, job: dict | N
     phase = _phaser(job)
     await _prepare(docker, engine_id, phase)
     info, _stale = await _ensure_db(docker, engine_id, phase, force=True)
+    info, _stale = await _ensure_java_db(docker, engine_id, phase, info, force=True)
     return info
+
+
+async def _java_locked(docker: aiodocker.Docker, engine_id: str, job: dict | None) -> dict | None:
+    """Java just switched on: the Java DB now, unless the engine has a current one (the main database
+    too when the engine has none yet, since Trivy's version check reads them together)."""
+    phase = _phaser(job)
+    await _prepare(docker, engine_id, phase)
+    info, _stale = await _ensure_db(docker, engine_id, phase)
+    info, _stale = await _ensure_java_db(docker, engine_id, phase, info, force=True)
+    return info
+
+
+async def _remove_java_locked(docker: aiodocker.Docker, engine_id: str, job: dict | None) -> dict | None:
+    phase = _phaser(job)
+    await _prepare(docker, engine_id, phase)
+    phase("removing")
+    await scanner.remove_java_db(docker, engine_id)
+    _db.pop(engine_id, None)
+    return await _db_info(docker, engine_id, refresh=True)
 
 
 async def _run(job: dict) -> None:
@@ -157,6 +217,10 @@ async def _run(job: dict) -> None:
             docker, tunnel = await open_engine(job["engine"], f"scan-{job['id']}")
             if job["kind"] == "database":
                 job["database"] = await _update_locked(docker, job["engine"], job)
+            elif job["kind"] == "java-db":
+                job["database"] = await _java_locked(docker, job["engine"], job)
+            elif job["kind"] == "java-db-remove":
+                job["database"] = await _remove_java_locked(docker, job["engine"], job)
             else:
                 result = await _scan_locked(docker, job["engine"], job["imageId"], job["ref"], job)
                 job["summary"] = {k: result[k] for k in ("counts", "fixable", "staleDb")}
@@ -174,13 +238,42 @@ async def _run(job: dict) -> None:
     finally:
         job["_finished"] = time.monotonic()
         job["elapsed"] = round(time.monotonic() - job["_started"], 1)
+        _record(job)  # before any await: the page that sees the end finds its entry to mark read
         await asyncio.shield(close_engine(docker, tunnel))
         _tasks.pop(job["id"], None)
 
 
+_SEVERITY_ORDER = ("critical", "high", "medium", "low", "unknown")
+_DB_KINDS = {"database": "Vulnerability database update", "java-db": "Java database download", "java-db-remove": "Java database removal"}
+
+
+def _record(job: dict) -> None:
+    """The result in the notification center: every scan, and database jobs that failed. Unread until
+    a page showed its end (ref "scan:<job id>")."""
+    from app.services.notifications import notifications  # late: keeps this module importable alone
+
+    ref, engine = f"scan:{job['id']}", job["engine"]
+    if job["kind"] in _DB_KINDS:
+        if job["state"] == "error":
+            notifications.add("job", "error", f"{_DB_KINDS[job['kind']]} failed", f"{job['engineName']}: {job['error']}", engine_id=engine,
+                              engine_name_=job["engineName"], link={"route": ["images"], "engineId": engine}, ref=ref)
+        return
+    link = {"route": ["images", job["imageId"] or "", "vulnerabilities"], "engineId": engine}
+    if job["state"] == "error":
+        notifications.add("job", "error", "Scan failed", f"{job['ref']}: {job['error']}", engine_id=engine, engine_name_=job["engineName"], link=link, ref=ref)
+    elif job["state"] == "done":
+        counts = (job.get("summary") or {}).get("counts") or {}
+        found = [f"{counts[k]} {k}" for k in _SEVERITY_ORDER if counts.get(k)]
+        text = f"{job['ref']}: " + (", ".join(found) if found else "no known vulnerabilities") + "."
+        severity = "warning" if counts.get("critical") or counts.get("high") else "success"
+        notifications.add("job", severity, "Scan finished", text, engine_id=engine, engine_name_=job["engineName"], link=link, ref=ref,
+                          key=f"scan:{engine}:{job['imageId']}")  # a rescan replaces the image's entry
+
+
 def start(engine_id: str, engine_name: str, image_id: str | None, ref: str, kind: str = "scan") -> dict:
     """A job for the image on the engine (kind "scan"), or for a new vulnerability database ("database",
-    image_id None); or the same one already queued / running."""
+    image_id None), the Java DB ("java-db") or its removal ("java-db-remove"); or the same one already
+    queued / running."""
     _prune()
     for job in _jobs.values():
         if job["engine"] == engine_id and job["kind"] == kind and job["imageId"] == image_id and job["state"] in ("queued", "running"):
@@ -219,6 +312,13 @@ async def database_info(docker: aiodocker.Docker, engine_id: str) -> dict | None
 def update_database(engine_id: str, engine_name: str) -> dict:
     """Download the newest published vulnerability database to the engine now, whatever the age of its own."""
     return start(engine_id, engine_name, None, "vulnerability database", kind="database")
+
+
+def java_database(engine_id: str, engine_name: str, on: bool) -> dict:
+    """Java scanning switched on: bring in the Java DB now; switched off: remove it from the engine."""
+    if on:
+        return start(engine_id, engine_name, None, "Java database", kind="java-db")
+    return start(engine_id, engine_name, None, "Java database", kind="java-db-remove")
 
 
 def engine_name(engine_id: str) -> str:

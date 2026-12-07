@@ -114,7 +114,7 @@ export function JsonTree({ data, defaultDepth = 2 }: { data: unknown; defaultDep
         <Button
           variant="outlined"
           startIcon={<ContentCopyIcon />}
-          onClick={() => void copyText(text).then(() => toast("success", "JSON copied to clipboard"))}
+          onClick={() => void copyText(text).then(() => toast("success", "JSON copied to clipboard", { keep: false }))}
         >
           Copy
         </Button>

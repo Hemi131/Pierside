@@ -34,7 +34,9 @@ import {
   useScanFailureToasts,
   useScanJobs,
   useScanSummaries,
+  useEnableJava,
   useStartScan,
+  type ScannerSettings,
   type ScanResult,
   type Severity,
 } from "../../api/scans";
@@ -91,6 +93,62 @@ function SbomMenu({ imageId, name }: { imageId: string; name: string }) {
   );
 }
 
+/**
+ * What the result says about the image's Java archives: nothing when it has none or they were checked;
+ * otherwise how many weren't checked, and why, with the way to switch Java scanning on (on the active
+ * engine: results are shared across engines, the setting isn't).
+ */
+function JavaNotice({ r, engineId, engineName, javaOn, onEnabled, jobRunning }: {
+  r: ScanResult;
+  engineId: string | undefined;
+  engineName: string;
+  javaOn: boolean | undefined;
+  onEnabled: () => void;
+  jobRunning: boolean;
+}) {
+  const enableJava = useEnableJava();
+  const skipped = r.javaSkipped ?? true;
+  const n = r.javaArchives;
+  if (!skipped) {
+    return r.javaStale ? (
+      <Alert severity="warning" sx={{ mb: 1 }}>
+        The engine couldn't download a newer Java database, so an older one was used for the Java archives.
+      </Alert>
+    ) : null;
+  }
+  if (n === 0) return null;
+  if (n == null) {
+    return (
+      <Alert severity="info" sx={{ mb: 1 }}>
+        Java archives (JAR, WAR, …) weren't checked, and this scan is from before Pierside counted them. Scan again to see whether the image has any.
+      </Alert>
+    );
+  }
+  const sample = r.javaSample ?? [];
+  const what = `This image has ${n} Java archive${n === 1 ? "" : "s"}${sample.length ? ` (${sample.slice(0, 3).join(", ")}${n > 3 ? ", …" : ""})` : ""} whose libraries weren't checked`;
+  if (r.javaNote === "missing" || r.javaNote === "failed") {
+    return (
+      <Alert severity="warning" sx={{ mb: 1 }}>
+        {what}: {r.javaNote === "missing" ? "the engine couldn't download the Java database" : "the engine's Java database couldn't be read"}. Update the database, then scan again.
+      </Alert>
+    );
+  }
+  return (
+    <Alert severity="info" sx={{ mb: 1 }}>
+      {what}.{" "}
+      {javaOn ? (
+        <>Java scanning is on for {engineName} now{jobRunning ? " (its database is being downloaded)" : ""}: scan again to check them.</>
+      ) : (
+        engineId && (
+          <Link component="button" onClick={() => void enableJava(engineId, engineName).then((on) => on && onEnabled())} sx={{ verticalAlign: "baseline" }}>
+            Check Java archives on {engineName}…
+          </Link>
+        )
+      )}
+    </Alert>
+  );
+}
+
 /** The image's last scan: findings with filters, rescan, SBOM download. */
 export function VulnerabilitiesTab({ imageId, imageRef }: { imageId: string; imageRef: string }) {
   const summaries = useScanSummaries();
@@ -98,8 +156,10 @@ export function VulnerabilitiesTab({ imageId, imageRef }: { imageId: string; ima
   const result = useResource<ScanResult>(scanned ? `/scans/${imageId}` : null, ["scan"]);
   const jobs = useScanJobs();
   const job = activeJobFor(jobs, imageId);
-  const engineId = useEngine().engine?.engine?.id;
+  const activeEngine = useEngine().engine?.engine;
+  const engineId = activeEngine?.id;
   const dbJob = activeDatabaseJob(jobs, engineId);
+  const settings = useResource<ScannerSettings>(engineId ? `/scans/settings?engine=${encodeURIComponent(engineId)}` : null, ["scan"]);
   const failed = [...jobs].reverse().find((j) => j.imageId === imageId && j.state === "error");
   const startScan = useStartScan();
   useScanFailureToasts();
@@ -134,8 +194,9 @@ export function VulnerabilitiesTab({ imageId, imageRef }: { imageId: string; ima
   const running = job ?? dbJob;
   const progress = running && (
     <Alert severity="info" icon={<CircularProgress size={18} />} sx={{ mb: 1.5 }}>
-      {running.kind === "database" && !job ? "Updating the vulnerability database: " : ""}
+      {!job && running.kind === "database" ? "Updating the vulnerability database: " : ""}
       {PHASE_LABEL[running.phase]}… {running.phase === "updating-db" && job && "(once a day; the first time can take a few minutes)"}
+      {running.phase === "updating-java-db" && "(once a week; can take a few minutes)"}
     </Alert>
   );
 
@@ -190,6 +251,7 @@ export function VulnerabilitiesTab({ imageId, imageRef }: { imageId: string; ima
         <Typography variant="body2" color="text.secondary" sx={{ flex: 1, minWidth: 260 }}>
           Scanned {relativeTime(r.scannedAt)} with Trivy {r.trivyVersion ?? ""}
           {r.dbUpdatedAt ? ` · database from ${relativeTime(r.dbUpdatedAt)}` : ""} · {r.packages} packages{r.os ? ` · ${r.os}` : ""}
+          {r.javaSkipped === false ? ` · Java archives checked${r.javaDbUpdatedAt ? ` (Java database from ${relativeTime(r.javaDbUpdatedAt)})` : ""}` : ""}
         </Typography>
         {scanButton}
         <UpdateDatabaseButton />
@@ -205,6 +267,14 @@ export function VulnerabilitiesTab({ imageId, imageRef }: { imageId: string; ima
           The engine couldn't download a newer vulnerability database, so an older one was used.
         </Alert>
       )}
+      <JavaNotice
+        r={r}
+        engineId={engineId}
+        engineName={activeEngine?.name ?? "this engine"}
+        javaOn={settings.data?.java}
+        onEnabled={() => void settings.reload()}
+        jobRunning={dbJob?.kind === "java-db"}
+      />
       {r.eosl && (
         <Alert severity="warning" sx={{ mb: 1 }}>
           {r.os ?? "The image's OS"} no longer gets security updates: vulnerabilities found later won't be fixed in it.
@@ -213,7 +283,7 @@ export function VulnerabilitiesTab({ imageId, imageRef }: { imageId: string; ima
       {total === 0 ? (
         <EmptyState icon={<GppGoodOutlinedIcon sx={{ fontSize: 48, color: "success.main" }} />} title="No known vulnerabilities">
           <Typography>
-            None of the {r.packages} packages found has a known vulnerability. Java archives (JAR, WAR, …) are skipped.
+            None of the {r.packages} packages found has a known vulnerability.
           </Typography>
         </EmptyState>
       ) : (
@@ -319,7 +389,7 @@ export function VulnerabilitiesTab({ imageId, imageRef }: { imageId: string; ima
             )}
           </Paper>
           <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-            {rows.length} of {total} shown · Java archives (JAR, WAR, …) are skipped.
+            {rows.length} of {total} shown
           </Typography>
         </>
       )}

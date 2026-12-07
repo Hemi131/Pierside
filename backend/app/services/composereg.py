@@ -4,6 +4,10 @@ Compose labels every container with its project's config files and working direc
 labels vanish with the containers (`docker compose down`). This registry records them while the
 project exists, so Pierside can bring a project back up later, and keeps the Up/Down options the
 user chose. Stored in the extension's data volume next to the engine registry.
+
+The user can switch off keeping projects whose containers are gone (`keepRemoved`, compose-settings.json):
+then `observe` forgets a project once a listing shows none of its containers, except one that was never
+seen with containers (`lastSeen` 0: added with Open compose file and not up yet).
 """
 
 import json
@@ -17,12 +21,42 @@ from app.services.store import keep_unreadable, write_json
 log = logging.getLogger("pierside.compose")
 
 REGISTRY = os.path.join(DATA_DIR, "compose.json")
+SETTINGS = os.path.join(DATA_DIR, "compose-settings.json")  # apart: compose.json's keys are engine ids
 
 
 class ComposeRegistry:
     def __init__(self) -> None:
         self.data: dict[str, dict[str, dict]] = {}  # engine id -> project name -> entry
         self._loaded = False
+        self._settings: dict | None = None
+
+    def _load_settings(self) -> dict:
+        if self._settings is None:
+            self._settings = {}
+            try:
+                with open(SETTINGS, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    self._settings = loaded
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                keep_unreadable(SETTINGS, e)
+        return self._settings
+
+    @property
+    def keep_removed(self) -> bool:
+        """Whether projects stay remembered (listed as down) after their containers are gone."""
+        return self._load_settings().get("keepRemoved", True) is not False
+
+    def set_keep_removed(self, on: bool) -> None:
+        settings = self._load_settings()
+        settings["keepRemoved"] = bool(on)
+        write_json(SETTINGS, settings)
+
+    def kept(self, entry: dict) -> bool:
+        """Whether a remembered project that is down should still be offered."""
+        return self.keep_removed or not entry.get("lastSeen")
 
     def _load(self) -> None:
         if self._loaded:
@@ -61,6 +95,11 @@ class ComposeRegistry:
                     entry["configFiles"], entry["workingDir"] = config_files, working_dir
                     changed = True
                 entry["lastSeen"] = now
+        if not self.keep_removed:
+            live = {c.get("project") for c in containers if c.get("project")}
+            for name in [n for n, e in projects.items() if n not in live and e.get("lastSeen")]:
+                del projects[name]
+                changed = True
         if changed:
             self._save()
 

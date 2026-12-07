@@ -1,5 +1,5 @@
-libseccomp 2.6.1-r0
-source: https://github.com/seccomp/libseccomp/releases/download/v2.6.1/libseccomp-2.6.1.tar.gz
+libseccomp 2.6.2-r0
+source: https://github.com/seccomp/libseccomp/releases/download/v2.6.2/libseccomp-2.6.2.tar.gz
 
 --- LICENSE
 

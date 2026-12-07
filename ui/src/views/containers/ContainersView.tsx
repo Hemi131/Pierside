@@ -33,11 +33,13 @@ import { buildRows, isActive, isSwarmHistory, matches, Sort, SortKey } from "./m
 import { COLS, ContainerRow, ProjectRow } from "./Rows";
 import { DownProjectRow, OpenComposeButton } from "./ComposeRows";
 import { useResource } from "../../hooks/useResource";
-import type { ComposeProjects } from "../../api/compose";
+import { setKeepRemoved, type ComposeProjects } from "../../api/compose";
+import { useFeedback } from "../../components/Feedback";
 import { UsageCards } from "./UsageCards";
 import { useColumnLayout } from "../../components/table/useColumnLayout";
 import { inInteractiveTerminal } from "../../utils/keys";
 import { host } from "../../host";
+import { onContainerSearch, takeContainerSearch } from "./containerSearch";
 
 const HEADERS: { key?: SortKey; label: string; align?: "right"; width?: number | string }[] = [
   { key: "name", label: "Name" },
@@ -54,7 +56,8 @@ export function ContainersView() {
   const pending = usePending();
   const { bulkAction, deleteContainers } = useActions();
 
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(() => takeContainerSearch() ?? "");
+  useEffect(() => onContainerSearch(setSearch), []);
   const [onlyRunning, setOnlyRunning] = usePersistentState("containers.onlyRunning", false);
   const [showSystem, setShowSystem] = usePersistentState("containers.showSystem", false);
   const [showExtension, setShowExtension] = usePersistentState("containers.showExtension", false);
@@ -79,6 +82,8 @@ export function ContainersView() {
   const compose = useResource<ComposeProjects>("/compose/projects", ["container"], 800);
   const composeByName = useMemo(() => new Map((compose.data?.projects ?? []).map((p) => [p.name, p])), [compose.data]);
   const engineType = compose.data?.engine.type ?? "local";
+  const keepRemoved = compose.data?.keepRemoved ?? true;
+  const { toast, confirm } = useFeedback();
 
   const all = containers ?? [];
   const visible = useMemo(
@@ -136,6 +141,30 @@ export function ContainersView() {
   const searching = search.trim().length > 0;
   const hiddenCount = all.filter((c) => (!showSystem && c.isSystem) || (!showExtension && c.isExtension) || (!showSwarmHistory && isSwarmHistory(c))).length;
 
+  const toggleKeepRemoved = async () => {
+    setFilterAnchor(null);
+    const on = !keepRemoved;
+    if (!on) {
+      // Projects that were up before and are down now go at the next listing; ones opened but never up stay.
+      const live = new Set(all.map((c) => c.project).filter(Boolean));
+      const forgotten = (compose.data?.projects ?? []).filter((p) => !live.has(p.name) && p.lastSeen).length;
+      if (forgotten > 0) {
+        const ok = await confirm({
+          title: "Stop keeping removed Compose projects?",
+          message: `Pierside forgets ${forgotten === 1 ? "1 project that is" : `${forgotten} projects that are`} down (compose file locations and saved options), and from now on forgets a project once its containers are gone. Nothing is deleted.`,
+          confirmLabel: "Forget",
+        });
+        if (!ok) return;
+      }
+    }
+    try {
+      await setKeepRemoved(on);
+      await compose.reload();
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
   const setSortKey = (key: SortKey) =>
     setSort((s) => (s.key === key ? { key, dir: s.dir === "asc" ? "desc" : "asc" } : { key, dir: key === "cpu" || key === "started" ? "desc" : "asc" }));
 
@@ -152,7 +181,7 @@ export function ContainersView() {
       <Stack direction="row" alignItems="center" flexWrap="wrap" useFlexGap columnGap={2} rowGap={1} sx={{ mb: 1.5, minHeight: 40 }}>
         <SearchField value={search} onChange={setSearch} />
         <Tooltip title="Filters">
-          <IconButton onClick={(e) => setFilterAnchor(e.currentTarget)} color={showSystem || showExtension || showSwarmHistory || !showVulns ? "primary" : "default"}>
+          <IconButton onClick={(e) => setFilterAnchor(e.currentTarget)} color={showSystem || showExtension || showSwarmHistory || !showVulns || !keepRemoved ? "primary" : "default"}>
             <FilterListIcon fontSize="small" />
           </IconButton>
         </Tooltip>
@@ -173,6 +202,12 @@ export function ContainersView() {
             <Checkbox size="small" checked={showVulns} sx={{ p: 0, mr: 1 }} />
             Show vulnerability counts of images
           </MenuItem>
+          <Tooltip placement="right" title="Keep listing a Compose project as Down after its containers are removed, so it can be brought up again. Applies to all engines.">
+            <MenuItem onClick={() => void toggleKeepRemoved()}>
+              <Checkbox size="small" checked={keepRemoved} sx={{ p: 0, mr: 1 }} />
+              Keep Compose projects after their containers are removed
+            </MenuItem>
+          </Tooltip>
         </Menu>
         {layout.columnsButton}
         <FormControlLabel

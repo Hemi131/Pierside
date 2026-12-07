@@ -43,7 +43,7 @@ Switch on **Watch in the background** on an engine's card to keep an eye on it w
 - its [alerts](alerts.md) (restart loops, out of memory, unhealthy, failing Swarm services) are shown like the active engine's, with the engine's name;
 - you are told when it can't be reached, and again when it is back.
 
-Pierside keeps a connection to each watched engine open for this. The alerts of every engine are listed under **Recent alerts** on the page, also those that came while no Pierside window was open (until Pierside's backend restarts).
+Pierside keeps a connection to each watched engine open for this. The alerts of every engine are listed under **Recent alerts** on the page and in **Notifications** in the sidebar, also those that came while no Pierside window was open (kept for a week).
 
 ## Server performance
 

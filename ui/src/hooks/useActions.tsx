@@ -192,7 +192,7 @@ export function useActions() {
       try {
         const { command } = await api.get<{ command: string }>(`/containers/${c.id}/run-command`);
         await copyText(command);
-        toast("success", "docker run command copied to clipboard");
+        toast("success", "docker run command copied to clipboard", { keep: false });
       } catch (e) {
         toast("error", (e as Error).message);
       }

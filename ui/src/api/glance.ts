@@ -53,6 +53,8 @@ export interface GlanceAlert {
   at: number;
   engineId: string;
   engineName: string;
+  /** Repeats folded into this entry (the notification center's). */
+  count?: number;
 }
 
 export interface Glance {

@@ -21,7 +21,45 @@ RUN CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -
     done; cp pierside-mcp-setup.sh /out/$os/pierside-mcp-setup; done \
  && chmod 755 /out/darwin/* /out/linux/*
 
-FROM ${PYTHON_IMAGE}
+# The backend's dependencies, apart from its own code (a code change doesn't reinstall them).
+FROM ${PYTHON_IMAGE} AS backend-deps
+WORKDIR /backend
+COPY backend/pyproject.toml ./
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" > /tmp/requirements.txt \
+ && pip install -r /tmp/requirements.txt && rm /tmp/requirements.txt
+
+# What the Python packages have compiled in besides their own code (backend/native.py): every package
+# with compiled code must be in backend/native-packages.txt; the sdists of those with Rust crates.
+FROM backend-deps AS native-sources
+RUN --mount=type=bind,source=backend,target=/tmp/lic \
+    python /tmp/lic/native.py check && python /tmp/lic/native.py sdists /sdists
+
+# The licences of those Rust crates, from each sdist's Cargo.lock (cargo about, as for the desktop app).
+FROM --platform=$BUILDPLATFORM rust:1-slim AS native-licenses
+ARG BUILDARCH
+ARG CARGO_ABOUT=0.9.3
+RUN case "$BUILDARCH" in \
+      amd64) a=x86_64; sum=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 ;; \
+      arm64) a=aarch64; sum=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e ;; \
+      *) echo "no cargo-about for $BUILDARCH" >&2; exit 1 ;; \
+    esac \
+ && apt-get update -q && apt-get install -y -q --no-install-recommends wget && rm -rf /var/lib/apt/lists/* \
+ && f="cargo-about-$CARGO_ABOUT-$a-unknown-linux-musl.tar.gz" \
+ && wget -q "https://github.com/EmbarkStudios/cargo-about/releases/download/$CARGO_ABOUT/$f" \
+ && echo "$sum  $f" | sha256sum -c - \
+ && tar -xzf "$f" --strip-components=1 -C /usr/local/bin "cargo-about-$CARGO_ABOUT-$a-unknown-linux-musl/cargo-about" \
+ && rm "$f"
+COPY --from=native-sources /sdists /sdists
+COPY backend/about.toml backend/about.hbs /cfg/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    mkdir -p /out && while read -r name version file; do \
+      mkdir -p "/src/$name" && tar -xzf "/sdists/$file" -C "/src/$name" --strip-components=1 \
+      && cargo about generate --fail --workspace -c /cfg/about.toml -m "/src/$name/Cargo.toml" /cfg/about.hbs -o "/out/$name-$version.txt" \
+      || exit 1; \
+    done < /sdists/list
+
+FROM backend-deps
 # Release number (CI passes the git tag); shown in the UI and used by the update notice.
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="Pierside" \
@@ -41,13 +79,13 @@ LABEL org.opencontainers.image.title="Pierside" \
       com.docker.extension.screenshots='[{"alt":"Containers grouped by Compose project","url":"https://raw.githubusercontent.com/Hemi131/Pierside/main/docs/images/containers.png"},{"alt":"Merged logs of a Compose project","url":"https://raw.githubusercontent.com/Hemi131/Pierside/main/docs/images/compose-logs.png"},{"alt":"Files of a container in the editor","url":"https://raw.githubusercontent.com/Hemi131/Pierside/main/docs/images/files-editor.png"},{"alt":"Engines at a glance: the local engine and a server over SSH","url":"https://raw.githubusercontent.com/Hemi131/Pierside/main/docs/images/engines-glance.png"},{"alt":"AI access: Pierside asks before an assistant changes something","url":"https://raw.githubusercontent.com/Hemi131/Pierside/main/docs/images/ai-approval.png"}]' \
       com.docker.extension.changelog="<p>What's new in this version: see the <a href='https://github.com/Hemi131/Pierside/blob/main/CHANGELOG.md'>changelog</a>.</p>"
 
-WORKDIR /backend
-COPY backend/pyproject.toml ./
 COPY backend/app ./app
 RUN --mount=type=cache,target=/root/.cache/pip pip install .
-# Licence texts of the Python packages (/licenses/backend.txt); fails on a licence not allowed.
+# Licence texts of the Python packages (/licenses/backend.txt, and backend-native.txt for what they have
+# compiled in); fails on a licence not allowed.
 RUN --mount=type=cache,target=/root/.cache/pip --mount=type=bind,source=backend,target=/tmp/lic \
-    sh /tmp/lic/licenses.sh
+    --mount=type=bind,from=native-licenses,source=/out,target=/tmp/rust \
+    sh /tmp/lic/licenses.sh /tmp/rust
 
 COPY metadata.json icon.svg LICENSE NOTICE THIRD_PARTY_NOTICES.md /
 # Rancher copies the compose file's whole directory out of the image, so keep it in its own dir.

@@ -1,0 +1,20 @@
+# Python packages in the image with compiled code, and what that code contains besides their own:
+#   own        only the package's own code (its licence is in backend.txt)
+#   vendored   C libraries whose licences the wheel ships in dist-info/licenses/<folder>/
+#   rust       Rust crates: their licences come from the package's sdist (Cargo.lock) through cargo about
+#   <name>     a C library compiled in without its licence in the wheel: licenses-native/<name>.txt
+# The image build (native.py check) fails on a package with compiled code that isn't listed here, and on
+# a "vendored" package that ships no such licence: find out what its wheel contains, then add it.
+aiohttp       vendored
+cffi          libffi
+cryptography  openssl rust
+frozenlist    own
+httptools     vendored
+multidict     own
+propcache     own
+pydantic_core rust
+pyyaml        libyaml
+uvloop        libuv
+watchfiles    rust
+websockets    own
+yarl          own

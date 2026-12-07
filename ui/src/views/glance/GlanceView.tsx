@@ -215,6 +215,7 @@ function RecentAlerts({ alerts, now, engines }: { alerts: GlanceAlert[]; now: nu
               <Typography variant="body1">{a.message}</Typography>
               <Typography variant="body2" color="text.secondary">
                 {a.engineName} · {ago(a.at, now)}
+                {(a.count ?? 1) > 1 && ` · ×${a.count}`}
               </Typography>
             </Box>
             {a.containerId && a.engineId === activeId && (

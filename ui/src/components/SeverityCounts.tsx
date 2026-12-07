@@ -110,6 +110,9 @@ function counts(summary: ScanSummary | undefined, job: ScanJob | undefined, comp
     summary.outdated ? "The vulnerability database it used is over a week old: scan again" : null,
     summary.staleDb ? "Scanned with an old database (the engine couldn't download a new one)" : null,
     summary.eosl ? "The image's OS no longer gets security updates" : null,
+    (summary.javaSkipped ?? true) && summary.javaArchives
+      ? `${summary.javaArchives} Java archive${summary.javaArchives === 1 ? "" : "s"} not checked`
+      : null,
   ]
     .filter(Boolean)
     .join(" · ");
