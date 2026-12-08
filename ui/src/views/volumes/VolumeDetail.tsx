@@ -1,7 +1,8 @@
-import { useMemo } from "react";
-import { Alert, Box, Button, CircularProgress, IconButton, Link, Paper, Stack, Tab, Table, TableBody, TableCell, TableHead, TableRow, Tabs, Tooltip, Typography } from "@mui/material";
+import { useMemo, useState } from "react";
+import { Alert, Box, Button, CircularProgress, IconButton, Link, ListItemIcon, ListItemText, Menu, MenuItem, Paper, Stack, Tab, Table, TableBody, TableCell, TableHead, TableRow, Tabs, Tooltip, Typography } from "@mui/material";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
+import MoreVertIcon from "@mui/icons-material/MoreVert";
 import StorageOutlinedIcon from "@mui/icons-material/StorageOutlined";
 import SearchOffIcon from "@mui/icons-material/SearchOff";
 import { useResource } from "../../hooks/useResource";
@@ -14,6 +15,7 @@ import { formatBytes, relativeTime } from "../../utils/format";
 import type { ContainerState } from "../../api/types";
 import type { Volume } from "./types";
 import { useVolumeActions } from "./VolumesView";
+import { TRANSFER_ITEMS, useVolumeTransfers } from "./VolumeTransferDialogs";
 
 const TABS = [
   { key: "data", label: "Stored data" },
@@ -25,6 +27,11 @@ export function VolumeDetail({ name, tab }: { name: string; tab?: string }) {
   const { data, error, reload } = useResource<{ volume: Volume; inspect: unknown }>(`/volumes/${encodeURIComponent(name)}`, ["volume", "container"]);
   const sizes = useResource<Record<string, number>>("/volumes/sizes", []);
   const { remove } = useVolumeActions(() => void reload());
+  const transfers = useVolumeTransfers(() => {
+    void reload();
+    void sizes.reload();
+  });
+  const [menu, setMenu] = useState<HTMLElement | null>(null);
   const fs = useMemo(() => volumeFsApi(name), [name]);
   const active = TABS.some((t) => t.key === tab) ? tab! : "data";
 
@@ -74,6 +81,24 @@ export function VolumeDetail({ name, tab }: { name: string; tab?: string }) {
             </Typography>
           </Stack>
         </Box>
+        <IconButton aria-label="More actions" onClick={(e) => setMenu(e.currentTarget)} sx={{ border: 1, borderColor: "divider", borderRadius: 1 }}>
+          <MoreVertIcon fontSize="small" />
+        </IconButton>
+        <Menu anchorEl={menu} open={!!menu} onClose={() => setMenu(null)}>
+          {TRANSFER_ITEMS.map((t) => (
+            <MenuItem
+              key={t.kind}
+              disabled={v.protected}
+              onClick={() => {
+                setMenu(null);
+                transfers.open(t.kind, v.name, size);
+              }}
+            >
+              <ListItemIcon>{t.icon}</ListItemIcon>
+              <ListItemText>{t.label}</ListItemText>
+            </MenuItem>
+          ))}
+        </Menu>
         <Tooltip title={v.inUse ? "In use by a container" : "Delete volume"}>
           <span>
             <IconButton
@@ -147,6 +172,7 @@ export function VolumeDetail({ name, tab }: { name: string; tab?: string }) {
           inspect: () => <JsonTree data={data.inspect} />,
         }}
       />
+      {transfers.dialogs}
     </Box>
   );
 }

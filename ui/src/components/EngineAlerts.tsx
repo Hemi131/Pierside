@@ -97,6 +97,7 @@ const TITLES: Record<string, string> = {
   "server-load": "Server under high load",
   "server-disk": "Server disk almost full",
   "engine-up": "Engine is back",
+  "image-update": "Newer image available",
 };
 
 type Severity = "success" | "warning" | "error";
@@ -116,6 +117,7 @@ function alertKey(e: EngineEvent): string {
   if (e.serviceId) return `service:${e.serviceId}`; // the same service whichever manager reports it
   if (e.action.startsWith("engine-")) return `${e.engineId}:engine`;
   if (e.action.startsWith("server-")) return `${e.engineId}:${e.action}`;
+  if (e.action === "image-update") return `${e.engineId}:image:${e.name}`; // per image, every container using it
   return `${e.engineId}:container:${e.name ?? e.id}`; // by name: a recreated container keeps it
 }
 
@@ -167,6 +169,8 @@ export function EngineAlerts() {
           open: () =>
             server && !elsewhere
               ? navigate(e.action === "server-disk" ? "server-disk" : "server-perf")
+              : e.action === "image-update" && !elsewhere
+                ? navigate("containers")
               : elsewhere || (!e.id && !e.serviceId)
                 ? navigate("glance")
                 : e.serviceId

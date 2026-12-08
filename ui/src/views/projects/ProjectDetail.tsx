@@ -25,6 +25,10 @@ import { useResource } from "../../hooks/useResource";
 import type { ComposeProjects } from "../../api/compose";
 import { composeMenu } from "../containers/ComposeRows";
 import { KebabMenu } from "../containers/Rows";
+import type { ComposeProject } from "../../api/compose";
+import { ImageUpdateStatus, useImageUpdates } from "../../api/imageUpdates";
+import { UpdateBadge } from "../../components/UpdateBadge";
+import { updateUnavailable, useUpdateContainer } from "../../components/ContainerUpdate";
 
 /** Same labelling as the backend: service, or service-N when a service has replicas. */
 function serviceLabels(cs: Container[]): Map<string, string> {
@@ -44,8 +48,19 @@ function aggregate(cs: Container[]) {
   return { running, state: state as "running" | "partial" | "paused" | "exited" };
 }
 
-function ServiceRow({ c, label, color, visible, onVisible, cpu }: { c: Container; label: string; color: string; visible: boolean; onVisible: (v: boolean) => void; cpu?: number }) {
+function ServiceRow({ c, label, color, visible, onVisible, cpu, update, compose, engine }: {
+  c: Container;
+  label: string;
+  color: string;
+  visible: boolean;
+  onVisible: (v: boolean) => void;
+  cpu?: number;
+  update?: ImageUpdateStatus;
+  compose?: ComposeProject;
+  engine: "local" | "ssh";
+}) {
   const { containerAction } = useActions();
+  const updateContainer = useUpdateContainer();
   const pending = usePending().get(c.id);
   const active = isActive(c.state);
   return (
@@ -61,9 +76,12 @@ function ServiceRow({ c, label, color, visible, onVisible, cpu }: { c: Container
       </Tooltip>
       <StatusDot state={c.state} health={c.health} size={8} />
       <Box sx={{ flex: 1, minWidth: 0 }}>
-        <Link href={href("containers", c.id)} underline="hover" sx={{ fontWeight: 500, display: "block" }} noWrap>
-          {label}
-        </Link>
+        <Stack direction="row" spacing={0.75} alignItems="center" sx={{ minWidth: 0 }}>
+          <Link href={href("containers", c.id)} underline="hover" sx={{ fontWeight: 500, display: "block", minWidth: 0 }} noWrap>
+            {label}
+          </Link>
+          {!updateUnavailable(c, update, compose, engine) && <UpdateBadge status={update} onClick={() => void updateContainer(c, compose, engine, update)} />}
+        </Stack>
         <Typography variant="body2" color="text.secondary" noWrap>
           {statusLabel(c)}
           {c.state === "running" && cpu != null ? ` · ${formatPercent(cpu)}` : ""}
@@ -100,6 +118,7 @@ export function ProjectDetail({ name }: { name: string }) {
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const compose = useResource<ComposeProjects>("/compose/projects", ["container"], 800);
   const composeProject = compose.data?.projects.find((p) => p.name === name);
+  const imageUpdates = useImageUpdates();
 
   const colors = useMemo(() => serviceColors(labels.values()), [labels]);
   const maxLen = useMemo(() => Math.max(4, ...[...labels.values()].map((l) => l.length)), [labels]);
@@ -208,7 +227,20 @@ export function ProjectDetail({ name }: { name: string }) {
           <Box sx={{ overflow: "auto", flex: 1 }}>
             {cs.map((c) => {
               const label = labels.get(c.id) ?? c.name;
-              return <ServiceRow key={c.id} c={c} label={label} color={colors.get(label) ?? "#8c959f"} visible={!hidden.has(label)} onVisible={(v) => setVisible(label, v)} cpu={stats[c.id]?.cpu} />;
+              return (
+                <ServiceRow
+                  key={c.id}
+                  c={c}
+                  label={label}
+                  color={colors.get(label) ?? "#8c959f"}
+                  visible={!hidden.has(label)}
+                  onVisible={(v) => setVisible(label, v)}
+                  cpu={stats[c.id]?.cpu}
+                  update={imageUpdates?.containers[c.id]}
+                  compose={composeProject}
+                  engine={compose.data?.engine.type ?? "local"}
+                />
+              );
             })}
           </Box>
         </Paper>

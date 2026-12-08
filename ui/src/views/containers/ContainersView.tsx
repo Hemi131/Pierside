@@ -21,6 +21,7 @@ import {
   Typography,
 } from "@mui/material";
 import FilterListIcon from "@mui/icons-material/FilterList";
+import RefreshIcon from "@mui/icons-material/Refresh";
 import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 import StopIcon from "@mui/icons-material/Stop";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
@@ -33,6 +34,7 @@ import { buildRows, isActive, isSwarmHistory, matches, Sort, SortKey } from "./m
 import { COLS, ContainerRow, ProjectRow } from "./Rows";
 import { DownProjectRow, OpenComposeButton } from "./ComposeRows";
 import { useResource } from "../../hooks/useResource";
+import { checkImageUpdatesNow, hasUpdate, useImageUpdates } from "../../api/imageUpdates";
 import { setKeepRemoved, type ComposeProjects } from "../../api/compose";
 import { useFeedback } from "../../components/Feedback";
 import { UsageCards } from "./UsageCards";
@@ -63,6 +65,9 @@ export function ContainersView() {
   const [showExtension, setShowExtension] = usePersistentState("containers.showExtension", false);
   const [showSwarmHistory, setShowSwarmHistory] = usePersistentState("containers.showSwarmHistory", false);
   const [showVulns, setShowVulns] = usePersistentState("containers.showVulns", true);
+  const [showUpdates, setShowUpdates] = usePersistentState("containers.showUpdates", true);
+  const imageUpdates = useImageUpdates();
+  const updates = imageUpdates?.containers ?? {};
   const [expanded, setExpanded] = usePersistentState<Record<string, boolean>>("containers.expanded", {});
   const [sort, setSort] = usePersistentState<Sort>("containers.sort", { key: "name", dir: "asc" });
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -181,7 +186,7 @@ export function ContainersView() {
       <Stack direction="row" alignItems="center" flexWrap="wrap" useFlexGap columnGap={2} rowGap={1} sx={{ mb: 1.5, minHeight: 40 }}>
         <SearchField value={search} onChange={setSearch} />
         <Tooltip title="Filters">
-          <IconButton onClick={(e) => setFilterAnchor(e.currentTarget)} color={showSystem || showExtension || showSwarmHistory || !showVulns || !keepRemoved ? "primary" : "default"}>
+          <IconButton onClick={(e) => setFilterAnchor(e.currentTarget)} color={showSystem || showExtension || showSwarmHistory || !showVulns || !showUpdates || !keepRemoved ? "primary" : "default"}>
             <FilterListIcon fontSize="small" />
           </IconButton>
         </Tooltip>
@@ -202,6 +207,31 @@ export function ContainersView() {
             <Checkbox size="small" checked={showVulns} sx={{ p: 0, mr: 1 }} />
             Show vulnerability counts of images
           </MenuItem>
+          {imageUpdates?.enabled && (
+            <MenuItem onClick={() => setShowUpdates(!showUpdates)}>
+              <Checkbox size="small" checked={showUpdates} sx={{ p: 0, mr: 1 }} />
+              Show when a newer image is out
+            </MenuItem>
+          )}
+          {imageUpdates?.enabled && (
+            <Tooltip placement="right" title="Pierside asks the registries every few hours by itself. Switch the checks off in About.">
+              <MenuItem
+                onClick={() => {
+                  setFilterAnchor(null);
+                  checkImageUpdatesNow().then(
+                    (r) => {
+                      const n = Object.values(r.containers).filter(hasUpdate).length;
+                      toast("info", n ? `${n} container${n === 1 ? " has" : "s have"} a newer image` : "Every checked container runs the newest image of its tag", { keep: false });
+                    },
+                    (e) => toast("error", (e as Error).message),
+                  );
+                }}
+              >
+                <RefreshIcon fontSize="small" sx={{ mr: 1, color: "text.secondary" }} />
+                Check for newer images now
+              </MenuItem>
+            </Tooltip>
+          )}
           <Tooltip placement="right" title="Keep listing a Compose project as Down after its containers are removed, so it can be brought up again. Applies to all engines.">
             <MenuItem onClick={() => void toggleKeepRemoved()}>
               <Checkbox size="small" checked={keepRemoved} sx={{ p: 0, mr: 1 }} />
@@ -301,6 +331,9 @@ export function ContainersView() {
                       onSelect={(on) => toggle([r.c.id], on)}
                       pending={pending.get(r.c.id)}
                       showVulns={showVulns}
+                      update={updates[r.c.id]}
+                      showUpdates={showUpdates}
+                      engineType={engineType}
                     />
                   );
                 }
@@ -321,6 +354,7 @@ export function ContainersView() {
                       pending={pending.get(projectKey(r.name))}
                       compose={r.source === "compose" ? composeByName.get(r.name) : undefined}
                       engineType={engineType}
+                      updates={showUpdates ? r.containers.filter((c) => hasUpdate(updates[c.id])).length : 0}
                     />
                     {isOpen &&
                       r.containers.map((c) => (
@@ -333,6 +367,10 @@ export function ContainersView() {
                           onSelect={(on) => toggle([c.id], on)}
                           pending={pending.get(c.id) ?? pending.get(projectKey(r.name))}
                           showVulns={showVulns}
+                          update={updates[c.id]}
+                          showUpdates={showUpdates}
+                          compose={r.source === "compose" ? composeByName.get(r.name) : undefined}
+                          engineType={engineType}
                         />
                       ))}
                   </Fragment>

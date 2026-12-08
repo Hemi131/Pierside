@@ -227,6 +227,69 @@ def _path_regex(pattern: str) -> re.Pattern:
     return re.compile(out)
 
 
+def _tokens(pattern: str) -> list[str]:
+    """A path pattern as _path_regex reads it: "**", "*", "?" or one literal character ("[" stays literal)."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**", i):
+            out, i = out + ["**"], i + 2
+        else:
+            out, i = out + [pattern[i]], i + 1
+    return out
+
+
+def _covers(p: list[str], q: list[str]) -> bool:
+    """True only if every path token list `q` matches is matched by `p` too (may say no in odd cases).
+    A literal "*" or "?" in `q` is passed as "\\*" / "\\?" by the caller (see _literal)."""
+
+    # A table filled from the end, not recursion: the path is one token per character, so a long
+    # folder would pass Python's recursion limit. go[i][j] reads only go[i+1][j], go[i][j+1], go[i+1][j+1].
+    n, m = len(p), len(q)
+    go = [[False] * (m + 1) for _ in range(n + 1)]
+    for i in range(n, -1, -1):
+        row, below = go[i], go[i + 1] if i < n else None
+        for j in range(m, -1, -1):
+            if j == m:
+                row[j] = i == n or (p[i] in ("*", "**") and below[j])
+                continue
+            if i == n:
+                continue  # False
+            a, b = p[i], q[j]
+            if a in ("*", "**") and below[j]:  # p's star matches nothing here
+                row[j] = True
+            elif b == "**":
+                row[j] = a == "**" and (row[j + 1] or below[j + 1])
+            elif b == "*":
+                row[j] = a in ("*", "**") and (row[j + 1] or below[j + 1])
+            elif b == "?":
+                row[j] = (a == "?" and below[j + 1]) or (a in ("*", "**") and row[j + 1])
+            else:
+                c = b[1:] if len(b) == 2 else b  # one literal character (a "*" / "?" in the path comes escaped)
+                if a == "**" or (a == "*" and c != "/"):
+                    row[j] = row[j + 1]
+                elif a == "?":
+                    row[j] = c != "/" and below[j + 1]
+                else:
+                    row[j] = a == c and below[j + 1]
+    return go[0][0]
+
+
+def _literal(path: str) -> list[str]:
+    return ["\\" + ch if ch in "*?" else ch for ch in path]
+
+
+def children_allowed(folder: str, patterns: list[str]) -> bool:
+    """Some pattern allows every name directly inside `folder` (listing it)."""
+    q = _literal(folder.rstrip("/") + "/") + ["?", "*"]
+    return any(_covers(_tokens(p), q) for p in patterns)
+
+
+def tree_allowed(folder: str, patterns: list[str]) -> bool:
+    """Some pattern allows every path at any depth below `folder` (deleting it, chmod -R)."""
+    q = _literal(folder.rstrip("/") + "/") + ["?", "**"]
+    return any(_covers(_tokens(p), q) for p in patterns)
+
+
 def _has_glob(pattern: str) -> bool:
     return any(ch in pattern for ch in "*?[")
 
@@ -310,7 +373,11 @@ class ProfileStore:
         if "showEnv" in data:
             p.showEnv = bool(data["showEnv"])
         if "maxLogLines" in data:
-            p.maxLogLines = max(10, min(MAX_LOG_LINES, int(data["maxLogLines"] or 500)))
+            try:
+                lines = int(data["maxLogLines"] or 500)
+            except (TypeError, ValueError):
+                raise ValueError("maxLogLines must be a number") from None
+            p.maxLogLines = max(10, min(MAX_LOG_LINES, lines))
         if "auth" in data:
             if data["auth"] not in AUTH_MODES:
                 raise ValueError("auth must be approval or token")
@@ -357,8 +424,12 @@ class ProfileStore:
         p = self.get(pid)
         if p is None:
             raise KeyError(pid)
-        self._apply(p, data)
-        token = self._sync_token(p)
+        # Built on a copy: _apply sets one field at a time and may refuse a later one, which must not
+        # leave the earlier ones (god, actions, …) in effect. The stored object keeps its identity.
+        draft = replace(p)
+        self._apply(draft, data)
+        token = self._sync_token(draft)
+        vars(p).update(vars(draft))
         self._save()
         return p, token
 
@@ -682,12 +753,31 @@ class GuardedDocker(aiodocker.Docker):
         return super()._canonicalize_url(path, versioned_api=versioned_api)
 
 
+@dataclass(eq=False)
+class _Conn:
+    """One engine connection of a pool: its client, its tunnel (None for the local engine), when it was
+    last used, and how much work still runs on it (holds)."""
+
+    engine_id: str
+    docker: aiodocker.Docker
+    tunnel: Tunnel | None
+    used: float
+    holds: int = 0
+    retired: bool = False  # replaced (dropped) while held: closed when the last hold ends
+
+
 class EngineClients:
     """Docker clients per engine, independent of the engine the UI has active: for MCP calls, and
-    (a second pool, never closed for idleness) for watching engines in the background (watch.py)."""
+    (a second pool, never closed for idleness) for watching engines in the background (watch.py).
+
+    Work that still runs on a client (a call, a pull or Compose run left going in the background) holds
+    it (`hold` / `release`): a drop after another call's failure then only retires it (the next `get`
+    connects anew; the held one is closed when its last hold ends), and idleness never closes it.
+    `close` (engine removed) and `shutdown` close regardless."""
 
     def __init__(self, purpose: str = "mcp", idle_close_s: float | None = IDLE_CLOSE_S) -> None:
-        self._open: dict[str, tuple[aiodocker.Docker, Tunnel | None, float]] = {}
+        self._open: dict[str, _Conn] = {}
+        self._retired: list[_Conn] = []
         # One lock per engine: connecting to an unreachable server (seconds) mustn't hold up the others.
         self._locks: dict[str, asyncio.Lock] = {}
         self._purpose = purpose
@@ -696,13 +786,37 @@ class EngineClients:
     def _lock(self, engine_id: str) -> asyncio.Lock:
         return self._locks.setdefault(engine_id, asyncio.Lock())
 
+    def hold(self, docker: aiodocker.Docker | None) -> _Conn | None:
+        """Keep the connection of this client open while work runs on it (no await: nothing can close it
+        in between). Give the result to release() when the work ends. None if the client isn't open
+        any more (the work then fails on its own)."""
+        conn = self._conn_of(docker)
+        if conn is not None:
+            conn.holds += 1
+        return conn
+
+    def _conn_of(self, docker: aiodocker.Docker | None) -> _Conn | None:
+        """The open or retired connection of this client; None once it is closed."""
+        if docker is None:
+            return None
+        return next((c for c in (*self._open.values(), *self._retired) if c.docker is docker), None)
+
+    async def release(self, conn: _Conn | None) -> None:
+        if conn is None or conn.holds <= 0:
+            return
+        conn.holds -= 1
+        conn.used = time.monotonic()
+        if conn.holds == 0 and conn.retired and conn in self._retired:
+            self._retired.remove(conn)
+            await self._shut(conn)
+
     async def get(self, engine_id: str) -> aiodocker.Docker:
         await self._close_idle(keep=engine_id)  # outside this engine's lock: never two locks at once
         async with self._lock(engine_id):
             entry = self._open.get(engine_id)
             if entry:
-                self._open[engine_id] = (entry[0], entry[1], time.monotonic())
-                return entry[0]
+                entry.used = time.monotonic()
+                return entry.docker
             if engine_id == LOCAL_ID:
                 docker, tunnel = GuardedDocker(url=LOCAL_URL), None
             else:
@@ -710,58 +824,89 @@ class EngineClients:
                 if cfg is None:
                     raise EngineError("The engine this connection was set up for no longer exists in Pierside")
                 tunnel = Tunnel(cfg)
-                tunnel.path = os.path.join(SOCK_DIR, f"{cfg.id}-{self._purpose}.sock")  # separate from the UI's tunnel
+                # Separate from the UI's tunnel, and from a retired one of this pool still held by work
+                # (its stop() unlinks its own socket file, which mustn't be the new tunnel's).
+                tunnel.path = os.path.join(SOCK_DIR, f"{cfg.id}-{self._purpose}-{secrets.token_hex(4)}.sock")
                 try:
                     await tunnel.start()
                 except BaseException:  # a cancelled start too, or the SSH connection would stay open
                     await asyncio.shield(tunnel.stop())
                     raise
                 docker = GuardedDocker(url=tunnel.url)
-            self._open[engine_id] = (docker, tunnel, time.monotonic())
+            self._open[engine_id] = _Conn(engine_id, docker, tunnel, time.monotonic())
             return docker
 
-    async def ssh(self, engine_id: str):
-        """The SSH connection behind an engine's client, to run commands on the server itself."""
-        await self.get(engine_id)
-        tunnel = self._open[engine_id][1]
+    async def ssh(self, engine_id: str, docker: aiodocker.Docker | None = None):
+        """The SSH connection behind an engine's client, to run commands on the server itself. With
+        `docker`: behind that client (the one the caller holds), never a newer one that nothing holds,
+        which another call's failure could close in the middle of the command (a Compose run)."""
+        if docker is None:
+            await self.get(engine_id)
+            conn = self._open.get(engine_id)
+        else:
+            conn = self._conn_of(docker)
+        if conn is None:
+            raise EngineError("The connection to the engine was closed; try again")
+        tunnel = conn.tunnel
         if tunnel is None:
             raise EngineError("The local engine has no server to connect to")
-        return await tunnel._connection()
+        ssh = await tunnel._connection()
+        if tunnel.server is None:
+            # Stopped while we waited: _connection reopened SSH on a tunnel nobody will stop again.
+            ssh.close()
+            raise EngineError("The connection to the engine was closed; try again")
+        return ssh
 
     async def drop(self, engine_id: str) -> None:
-        """Forget a connection that failed, so the next call reconnects."""
+        """Forget a connection that failed, so the next call reconnects. Work still running on it keeps
+        it until that work ends."""
         async with self._lock(engine_id):
-            await self._close(engine_id)
+            entry = self._open.pop(engine_id, None)
+            if entry is None:
+                return
+            if entry.holds:
+                entry.retired = True
+                self._retired.append(entry)
+            else:
+                await self._shut(entry)
 
     async def close(self, engine_id: str) -> None:
-        """Close an engine's connection that is no longer needed (not watched, not looked at, removed)."""
-        await self.drop(engine_id)
+        """Close an engine's connections that are no longer needed (not watched, not looked at, removed),
+        also those work still runs on."""
+        async with self._lock(engine_id):
+            entries = [c for c in self._retired if c.engine_id == engine_id]
+            self._retired = [c for c in self._retired if c.engine_id != engine_id]
+            entry = self._open.pop(engine_id, None)
+            if entry is not None:
+                entries.append(entry)
+            for entry in entries:
+                await self._shut(entry)
 
-    async def _close(self, engine_id: str) -> None:
-        entry = self._open.pop(engine_id, None)
-        if not entry:
-            return
-        docker, tunnel, _ = entry
+    @staticmethod
+    async def _shut(entry: _Conn) -> None:
         try:
-            await docker.close()
+            await entry.docker.close()
         finally:
-            if tunnel:
-                await tunnel.stop()
+            if entry.tunnel:
+                await entry.tunnel.stop()
 
     async def _close_idle(self, keep: str) -> None:
         if self._idle_close_s is None:
             return
-        now = time.monotonic()
-        for engine_id in [e for e, (_d, _t, used) in self._open.items() if e != keep and now - used > self._idle_close_s]:
+
+        def idle(c: _Conn | None) -> bool:
+            return c is not None and not c.holds and time.monotonic() - c.used > self._idle_close_s
+
+        for engine_id in [e for e, c in self._open.items() if e != keep and idle(c)]:
             async with self._lock(engine_id):
                 entry = self._open.get(engine_id)
-                if entry and time.monotonic() - entry[2] > self._idle_close_s:  # not used meanwhile
-                    await self._close(engine_id)
+                if idle(entry):  # not used meanwhile
+                    del self._open[engine_id]
+                    await self._shut(entry)
 
     async def shutdown(self) -> None:
-        for engine_id in list(self._open):
-            async with self._lock(engine_id):
-                await self._close(engine_id)
+        for engine_id in {*self._open, *(c.engine_id for c in self._retired)}:
+            await self.close(engine_id)
 
 
 clients = EngineClients()

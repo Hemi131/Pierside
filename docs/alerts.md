@@ -57,6 +57,10 @@ For an SSH engine, switch on **Alert me about this server** on its **Server perf
 
 A short spike isn't reported. The same alert comes again after half an hour at the earliest, a full disk after six hours.
 
+## Newer images
+
+On **Engines at a glance**, **Alert on newer images** reports, once per new image, when a running container's image has a newer one in its registry, also while another engine is active. See [Image updates](image-updates.md#alerts).
+
 ## Desktop notifications
 
 Open **Notifications** in the sidebar, click the gear (**Alert settings**; also from **About → Alert settings…**) and switch on **Desktop notifications**. Pierside then also shows a notification of your operating system for each alert, at most one every 30 seconds: alerts in between come together in the next one. Switching it on shows a sample, so you can see that it works on your computer.

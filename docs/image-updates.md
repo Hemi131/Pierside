@@ -1,0 +1,37 @@
+# Image updates
+
+Pierside shows when a newer image is out for a running container: **Update** appears next to the container's image in the Containers list. On a Compose project row it shows how many of the project's containers have one. A click updates the container or the project.
+
+## How Pierside knows
+
+For each running container, Pierside takes the image name and tag it was created from (`nginx:1.27`, `ghcr.io/owner/app:latest`) and asks that image's registry which image the tag names now. It asks only for the image's digest, without downloading anything (a `HEAD` request for the manifest; Docker Hub doesn't count these against its pull limit). If the registry names a different image from the one the container runs, the container gets **Update**.
+
+**Update** also appears when the newer image is already on the engine, for example after you pulled it, but the container still runs the old one.
+
+- **How often:** each image is checked at most every six hours, whichever engines use it. The engine is also checked again shortly after an image is pulled or a container is started. **Containers → Filters → Check for newer images now** asks again at once.
+- **Who asks:** Pierside's backend asks the registries, not the engine. For an SSH engine, the request comes from your computer, not from the server.
+- **What is checked:** containers that are running. Pierside's own containers and those of Kubernetes or extensions are left out.
+- **What can't be checked:**
+  - **Private images.** Pierside asks without your registry logins, which stay with the `docker` command on your computer. A private image never shows **Update**. Its ⋮ menu says why.
+  - **Images pinned by digest** (`nginx@sha256:…`). They never change.
+  - **Images built or loaded on the engine**, which no registry has.
+  - **A registry only the engine can reach.** For example, `localhost:5000` is the engine's own address, not the backend's.
+
+## Updating
+
+- **One container:** click **Update**, or **⋮ → Pull & recreate**. Pierside pulls the newest image of the container's tag and replaces the container with a new one that has the same settings: name, command, environment, ports (also a randomly assigned host port), mounts, networks and labels.
+  - **Volumes are kept,** including anonymous ones.
+  - **Files changed inside the container itself are lost,** as with any recreate.
+  - **If the new container can't be created or started,** the old one is put back as it was.
+  - **If the pull finds the image unchanged,** nothing is recreated.
+- **A container of a Compose project** is updated through Compose: `docker compose up -d --pull always --no-deps <service>`, so the settings in your Compose file stay in charge. Like the other Compose actions, this runs on your computer for the local engine (not in the separate window) and on the server for an SSH engine. See [Compose projects](compose.md).
+- **A whole Compose project:** click **Update** on its row, or **⋮ → Pull and recreate**: `docker compose up -d --pull always`.
+- **Swarm services** are updated by Swarm itself, not here.
+
+## Alerts
+
+Engines you don't have open can tell you too. On **Engines at a glance**, switch on **Alert on newer images** for an engine. Pierside then checks it every half hour, also while another engine is active, and sends one alert per newer image: when a new version of a tag appears, not again until the next one. The alert is kept in **Notifications** and can be muted like other alerts. See [Alerts and notifications](alerts.md).
+
+## Switching it off
+
+**About → Check registries for newer images** turns the checks off for every engine, including the alerts. **Containers → Filters → Show when a newer image is out** only hides **Update** in the list.

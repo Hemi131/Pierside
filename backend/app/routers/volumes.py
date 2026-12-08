@@ -1,16 +1,23 @@
 import asyncio
 import json
 import posixpath
+import secrets
 import time
+from contextlib import AsyncExitStack
+from datetime import datetime
 from urllib.parse import quote
 
+import aiodocker
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from app.services import fsbrowse, fswrite, helper, hostenv
+from app.services import downloads, fsbrowse, fswrite, helper, hostenv, volumecopy, volumexfer
 from app.services.containers import PROJECT_LABEL
-from app.services.docker_client import query_json
+from app.services.docker_client import get_docker, query_json
+from app.services.engine_client import close_engine, open_engine
+from app.services.engines import EngineError, engines
+from app.services.volumexfer import XferError
 
 router = APIRouter(prefix="/volumes", tags=["volumes"])
 
@@ -54,6 +61,8 @@ def _normalise(v: dict, users: list[dict]) -> dict:
         "project": labels.get(PROJECT_LABEL),
         # An extension's or the desktop app's own data: hidden and kept by prune unless asked for.
         "isExtension": hostenv.is_extension_project(labels.get(PROJECT_LABEL)) or hostenv.is_extension_name(v["Name"]),
+        # Never backed up, restored into or copied (also Kubernetes' and Pierside's own).
+        "protected": hostenv.is_protected(labels, v["Name"]),
         "anonymous": len(v["Name"]) == 64 and all(ch in "0123456789abcdef" for ch in v["Name"]),
         "inUse": bool(users),
         "containers": users,
@@ -132,10 +141,180 @@ async def prune_volumes(all: bool = True, extension: bool = False):
     return await prune_unused(all, extension)
 
 
+# ---- backup, restore, copy (services/volumexfer.py, volumecopy.py); before the /{name} routes -----------
+
+
+def _xfer_error(e: XferError) -> HTTPException:
+    return HTTPException(e.status, {"message": str(e), **e.extra})
+
+
+class CopyVolume(BaseModel):
+    volume: str
+    target: str  # engine id; the active one = a clone
+    name: str
+    stop: bool = False  # stop the running containers using it meanwhile
+    replace: bool = False  # an existing target volume with data in it is emptied first
+    size: int | None = None  # the size the list showed, for a percentage
+
+
+@router.post("/copy")
+async def copy_volume(body: CopyVolume):
+    """Stream a volume into a new or empty volume on this or another engine (background job)."""
+    try:
+        return await volumecopy.start_copy(body.volume, body.target, body.name, body.stop, body.replace, body.size)
+    except EngineError as e:
+        raise HTTPException(400, str(e))
+    except XferError as e:
+        raise _xfer_error(e)
+
+
+@router.get("/copy/{jid}")
+async def copy_status(jid: str):
+    job = volumecopy.get_job(jid)
+    if job is None:
+        raise HTTPException(404, "Unknown copy job")
+    return volumecopy.public(job)
+
+
+@router.delete("/copy/{jid}")
+async def copy_cancel(jid: str):
+    return {"cancelled": volumecopy.cancel(jid)}
+
+
+@router.post("/restore")
+async def restore_volume(request: Request, volume: str, create: bool = False, replace: bool = False, stop: bool = False):
+    """A .tar or .tar.gz (raw body, straight to the TCP port) unpacked into a new volume (`create`) or an
+    existing one; one with data in it only with `replace` (emptied first; else 409 needsReplace)."""
+    if not (request.headers.get("content-length") or "").isdigit():
+        raise HTTPException(411, "Content-Length is required")
+    try:
+        docker, tunnel = await open_engine(engines.active_id, f"restore-{secrets.token_hex(4)}")
+    except EngineError as e:
+        raise HTTPException(409, str(e))
+    created = False
+    try:
+        existing = await volumexfer.inspect(docker, volume)
+        if create:
+            volumexfer.check_target_name(volume)
+            if existing is not None:
+                raise XferError(f"A volume named {volume} already exists", 409, exists=True)
+            created = True  # first: a create cut short may still have made it
+            await volumexfer.create_volume(docker, volume)
+        elif existing is None:
+            raise XferError(f"No volume named {volume}", 404)
+        elif volumexfer.protected(volume, existing.get("Labels")):
+            raise XferError(f"{volume} belongs to Pierside, an extension or Kubernetes and can't be restored into", 403)
+        ids = [u["id"] for u in await volumexfer.running_users(docker, volume)] if stop else []
+        progress = {"bytes": 0}
+        async with volumexfer.stopped(docker, ids), volumexfer.helper(docker, volume, True) as cid:
+            if not created and not await volumexfer.is_empty(docker, cid):
+                if not replace:
+                    raise XferError(f"{volume} has data in it", 409, needsReplace=True)
+                await volumexfer.clear(docker, cid)
+            root = volumexfer.RootEntry()
+            await volumexfer.write_tar(docker, cid, volumexfer.counted(root.watch(volumexfer.gunzip_if_needed(request.stream())), progress))
+            await volumexfer.set_root(docker, cid, root)
+        created = False  # complete: kept
+        invalidate_sizes()
+        return {"volume": volume, "bytes": progress["bytes"]}
+    except XferError as e:
+        raise _xfer_error(e)
+    except fsbrowse.FsError as e:
+        raise _fs_error(e)
+    except aiodocker.DockerError as e:
+        raise HTTPException(e.status if 400 <= e.status < 600 else 502, volumexfer.docker_message(e))
+    finally:
+        if created:
+            await asyncio.shield(volumexfer.remove_volume(docker, volume))
+        await asyncio.shield(close_engine(docker, tunnel))
+
+
 @router.get("/{name}")
 async def inspect_volume(name: str):
     v, usage = await asyncio.gather(query_json(f"volumes/{name}"), _usage())
     return {"volume": _normalise(v, usage.get(name, [])), "inspect": v}
+
+
+@router.get("/{name}/transfer")
+async def transfer_info(name: str, empty: bool = False):
+    """For the backup / restore / copy dialogs: whether it may be transferred, the running containers
+    using it (a copy of a volume being written to may be inconsistent), and (`empty`) whether it has data."""
+    docker = get_docker()
+    v = await volumexfer.inspect(docker, name)
+    if v is None:
+        raise HTTPException(404, f"No volume named {name}")
+    out: dict = {"protected": volumexfer.protected(name, v.get("Labels")), "running": await volumexfer.running_users(docker, name)}
+    if empty and not out["protected"]:
+        try:
+            out["empty"] = await volumexfer.is_empty(docker, await helper.helper_for(name))  # the browser's read-only helper
+        except fsbrowse.FsError as e:
+            raise _fs_error(e)
+    return out
+
+
+class BackupLink(BaseModel):
+    gzip: bool = True
+    stop: bool = False
+
+
+@router.post("/{name}/backup-link")
+async def backup_link(name: str, body: BackupLink):
+    """A one-time address for the backup (services/downloads.py), for a download the browser saves while it
+    streams: loaded in a hidden frame, so it carries no session token. Checked now, so that a volume that
+    can't be backed up is an error here and not a file with an error in it."""
+    try:
+        await volumexfer.source(get_docker(), name)
+    except XferError as e:
+        raise _xfer_error(e)
+    ticket = downloads.issue("volume-backup", name=name, gzip=body.gzip, stop=body.stop, engine=engines.active_id)
+    return {"path": f"/downloads/{ticket}"}
+
+
+@router.get("/{name}/backup")
+async def backup_volume(name: str, gzip: bool = True, stop: bool = False, engine: str | None = None):
+    """The volume's contents as a .tar.gz (or .tar), streamed (straight from the TCP port: the browser saves
+    it as it comes). With `stop` the running containers using it are stopped until the stream ends.
+    `engine`: the one a backup link was issued for (else the active one)."""
+    try:
+        docker, tunnel = await open_engine(engine or engines.active_id, f"backup-{secrets.token_hex(4)}")
+    except EngineError as e:
+        raise HTTPException(409, str(e))
+    stack = AsyncExitStack()
+    try:
+        await volumexfer.source(docker, name)
+        ids = [u["id"] for u in await volumexfer.running_users(docker, name)] if stop else []
+        # Before the answer starts: a failure here is still an HTTP error, not a cut-off file.
+        await stack.enter_async_context(volumexfer.stopped(docker, ids))
+        cid = await stack.enter_async_context(volumexfer.helper(docker, name, False))
+    except BaseException as e:
+        await asyncio.shield(_end_backup(stack, docker, tunnel))
+        if isinstance(e, XferError):
+            raise _xfer_error(e)
+        if isinstance(e, aiodocker.DockerError):
+            raise HTTPException(e.status if 400 <= e.status < 600 else 502, volumexfer.docker_message(e))
+        raise
+
+    async def body():
+        try:
+            chunks = volumexfer.read_tar(docker, cid)
+            async for chunk in volumexfer.gzip(chunks) if gzip else chunks:
+                yield chunk
+        finally:  # also when the download is cancelled: the helper goes, the containers start again
+            await asyncio.shield(asyncio.ensure_future(_end_backup(stack, docker, tunnel)))
+
+    filename = f"{name}-{datetime.now().strftime('%Y%m%d-%H%M')}.tar" + (".gz" if gzip else "")
+    return StreamingResponse(
+        body(),
+        media_type="application/gzip" if gzip else "application/x-tar",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+async def _end_backup(stack: AsyncExitStack, docker, tunnel) -> None:
+    try:
+        await stack.aclose()
+    finally:
+        await close_engine(docker, tunnel)
 
 
 @router.delete("/{name}")

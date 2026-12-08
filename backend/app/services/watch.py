@@ -43,6 +43,7 @@ IDLE_CLOSE_S = 600  # connection of an engine that is neither watched nor looked
 TIMEOUT_S = 20
 SWARM_WATCH_S = 30.0
 SERVER_CHECK_S = 30.0  # server alerts: how often memory / swap / load / disks are looked at
+IMAGE_CHECK_S = 30 * 60  # image update alerts: how often the engine's containers are looked at
 DOWN_AFTER_FAILURES = 2  # failed connection attempts in a row before a watched engine is reported
 STATS_CONCURRENCY = 6
 STATS_MAX_CONTAINERS = 100
@@ -136,6 +137,8 @@ class Watch:
         self.background: list[str] = []
         self.server_alerts: list[str] = []  # SSH engines whose server is checked for memory / swap / load / disk
         self._server_checks: dict[str, asyncio.Task] = {}
+        self.image_alerts: list[str] = []  # engines whose containers' images are checked for updates (imageupdates.py)
+        self._image_checks: dict[str, asyncio.Task] = {}
         self.snaps: dict[str, dict] = {}
         self._viewed = 0.0
         self._last_poll: dict[str, float] = {}
@@ -162,11 +165,18 @@ class Watch:
             self.interval = data["interval"]
         self.background = [str(x) for x in data.get("background") or []]
         self.server_alerts = [str(x) for x in data.get("serverAlerts") or []]
+        self.image_alerts = [str(x) for x in data.get("imageUpdateAlerts") or []]
 
     def _save(self) -> None:
-        write_json(SETTINGS_FILE, {"interval": self.interval, "background": self.background, "serverAlerts": self.server_alerts}, indent=None)
+        write_json(
+            SETTINGS_FILE,
+            {"interval": self.interval, "background": self.background, "serverAlerts": self.server_alerts, "imageUpdateAlerts": self.image_alerts},
+            indent=None,
+        )
 
-    def configure(self, interval: int | None = None, watch: dict[str, bool] | None = None, server_alerts: dict[str, bool] | None = None) -> None:
+    def configure(
+        self, interval: int | None = None, watch: dict[str, bool] | None = None, server_alerts: dict[str, bool] | None = None, image_alerts: dict[str, bool] | None = None
+    ) -> None:
         if interval is not None:
             if interval not in INTERVALS:
                 raise ValueError(f"interval must be one of {INTERVALS}")
@@ -183,6 +193,13 @@ class Watch:
                 self.server_alerts.append(engine_id)
             elif not on and engine_id in self.server_alerts:
                 self.server_alerts.remove(engine_id)
+        for engine_id, on in (image_alerts or {}).items():
+            if on and engine_id not in self.image_alerts:
+                if engine_id not in {e["id"] for e in engines.list()}:
+                    raise ValueError("No such engine")
+                self.image_alerts.append(engine_id)
+            elif not on and engine_id in self.image_alerts:
+                self.image_alerts.remove(engine_id)
         self._save()
         self._wake.set()
 
@@ -194,8 +211,8 @@ class Watch:
             self._task = asyncio.create_task(self._loop(), name="watch")
 
     async def stop(self) -> None:
-        tasks = [t for t in [self._task, *self._followers.values(), *self._server_checks.values()] if t]
-        self._task, self._followers, self._server_checks = None, {}, {}
+        tasks = [t for t in [self._task, *self._followers.values(), *self._server_checks.values(), *self._image_checks.values()] if t]
+        self._task, self._followers, self._server_checks, self._image_checks = None, {}, {}, {}
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -214,16 +231,17 @@ class Watch:
 
     async def forget(self, engine_id: str) -> None:
         """An engine was removed: stop following it and close its connection now."""
-        for tasks in (self._followers, self._server_checks):
+        for tasks in (self._followers, self._server_checks, self._image_checks):
             task = tasks.pop(engine_id, None)
             if task:
                 task.cancel()
         self._down.discard(engine_id)
         self.snaps.pop(engine_id, None)
         self._used.pop(engine_id, None)
-        if engine_id in self.background or engine_id in self.server_alerts:
+        if engine_id in self.background or engine_id in self.server_alerts or engine_id in self.image_alerts:
             self.background = [i for i in self.background if i != engine_id]
             self.server_alerts = [i for i in self.server_alerts if i != engine_id]
+            self.image_alerts = [i for i in self.image_alerts if i != engine_id]
             self._save()
         await self._clients.close(engine_id)
 
@@ -246,11 +264,20 @@ class Watch:
                     "active": e["active"],
                     "target": f"{e['user']}@{e['host']}" if e["type"] == "ssh" else None,
                     "watched": e["id"] in self.background,
+                    "imageUpdateAlerts": e["id"] in self.image_alerts,
                     "polling": e["id"] in self._polling,
                     "down": e["id"] in self._down,
                 }
             )
-        return {"interval": self.interval, "intervals": list(INTERVALS), "engines": out, "recent": notifications.recent_alerts()}
+        from app.services import imageupdates
+
+        return {
+            "interval": self.interval,
+            "intervals": list(INTERVALS),
+            "engines": out,
+            "recent": notifications.recent_alerts(),
+            "imageUpdateChecks": imageupdates.enabled(),
+        }
 
     def emit(self, engine_id: str, problem: dict) -> None:
         """One alert about an engine: recorded, and pushed to the UI."""
@@ -316,7 +343,11 @@ class Watch:
         # Connections of engines nobody looks at or watches any more, or that were removed.
         for engine_id, used in list(self._used.items()):
             if engine_id not in ids or (
-                engine_id not in self.background and engine_id not in self.server_alerts and engine_id not in self._polling and now - used > IDLE_CLOSE_S
+                engine_id not in self.background
+                and engine_id not in self.server_alerts
+                and engine_id not in self.image_alerts
+                and engine_id not in self._polling
+                and now - used > IDLE_CLOSE_S
             ):
                 self._used.pop(engine_id, None)
                 await self._clients.close(engine_id)
@@ -364,7 +395,7 @@ class Watch:
             if engine_id not in wanted:
                 self._followers.pop(engine_id).cancel()
                 self._down.discard(engine_id)
-                if engine_id not in self.server_alerts:  # still used for the server checks otherwise
+                if engine_id not in self.server_alerts and engine_id not in self.image_alerts:  # still used for those checks otherwise
                     asyncio.create_task(self._clients.close(engine_id))
         for engine_id in wanted - self._followers.keys():
             self._followers[engine_id] = asyncio.create_task(self._follow(engine_id), name=f"watch-follow-{engine_id}")
@@ -373,10 +404,41 @@ class Watch:
         for engine_id in list(self._server_checks):
             if engine_id not in checked:
                 self._server_checks.pop(engine_id).cancel()
-                if engine_id not in self.background:
+                if engine_id not in self.background and engine_id not in self.image_alerts:
                     asyncio.create_task(self._clients.close(engine_id))
         for engine_id in checked - self._server_checks.keys():
             self._server_checks[engine_id] = asyncio.create_task(self._check_server(engine_id), name=f"watch-server-{engine_id}")
+        # Image update alerts: one check task per engine that has them switched on.
+        imaged = {i for i in self.image_alerts if i in ids}
+        for engine_id in list(self._image_checks):
+            if engine_id not in imaged:
+                self._image_checks.pop(engine_id).cancel()
+                if engine_id not in self.background and engine_id not in self.server_alerts and engine_id != engines.active_id:
+                    asyncio.create_task(self._clients.close(engine_id))
+        for engine_id in imaged - self._image_checks.keys():
+            self._image_checks[engine_id] = asyncio.create_task(self._check_images(engine_id), name=f"watch-images-{engine_id}")
+
+    async def _check_images(self, engine_id: str) -> None:
+        """Every IMAGE_CHECK_S: the engine's running containers against their registries
+        (imageupdates.py; the registry's answers are kept for hours, so this asks it rarely), and one
+        alert per newer image (per reference and digest), whichever engine is active."""
+        from app.services import imageupdates
+
+        await asyncio.sleep(5)  # not in the middle of startup
+        while True:
+            if imageupdates.enabled():
+                try:
+                    docker = await self._docker_for(engine_id)
+                    checked = await imageupdates.check_engine(engine_id, docker)
+                    for update in imageupdates.new_updates(engine_id, checked):
+                        self.emit(engine_id, imageupdates.alert_problem(update))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.info("image update check %s: %s", engine_id, e)  # an unreachable engine is the follower's to report
+                    if engine_id != engines.active_id and not self.covers(engine_id):
+                        await self._clients.drop(engine_id)
+            await asyncio.sleep(IMAGE_CHECK_S)
 
     async def _check_server(self, engine_id: str) -> None:
         """Every SERVER_CHECK_S: the server's memory, swapping, load and disks (ServerRules), over this

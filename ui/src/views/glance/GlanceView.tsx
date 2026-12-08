@@ -78,7 +78,17 @@ function Meter({ label, value, max, text, partial }: { label: string; value: num
   );
 }
 
-function EngineCard({ e, now, busy, switching, onWatch, onOpen }: { e: GlanceEngine; now: number; busy: boolean; switching: boolean; onWatch: (on: boolean) => void; onOpen: (hash?: string) => void }) {
+function EngineCard({ e, now, busy, switching, onWatch, onImageAlerts, imageChecks, onOpen }: {
+  e: GlanceEngine;
+  now: number;
+  busy: boolean;
+  switching: boolean;
+  onWatch: (on: boolean) => void;
+  onImageAlerts: (on: boolean) => void;
+  /** Image update checks are on (About). */
+  imageChecks: boolean;
+  onOpen: (hash?: string) => void;
+}) {
   const loaded = e.updatedAt != null;
   const up = loaded && e.reachable;
   return (
@@ -172,7 +182,7 @@ function EngineCard({ e, now, busy, switching, onWatch, onOpen }: { e: GlanceEng
         </Box>
       )}
 
-      <Stack direction="row" alignItems="center" sx={{ mt: 1, pt: 0.5, borderTop: 1, borderColor: "divider" }}>
+      <Stack direction="row" alignItems="center" flexWrap="wrap" useFlexGap columnGap={1.5} sx={{ mt: 1, pt: 0.5, borderTop: 1, borderColor: "divider" }}>
         <Tooltip
           title="Keep this engine's state up to date and report its problems (restart loops, out of memory, unhealthy, Swarm services, the engine itself not answering) even while another engine is active. Keeps a connection to it open."
           placement="bottom-start"
@@ -180,6 +190,20 @@ function EngineCard({ e, now, busy, switching, onWatch, onOpen }: { e: GlanceEng
           <FormControlLabel
             control={<Switch size="small" checked={e.watched} onChange={(ev) => onWatch(ev.target.checked)} />}
             label={<Typography variant="body2">Watch in the background</Typography>}
+            sx={{ mr: 0 }}
+          />
+        </Tooltip>
+        <Tooltip
+          title={
+            imageChecks
+              ? "An alert when an image a running container uses has a newer one in its registry (once per new image), even while another engine is active. The registries are asked every few hours."
+              : "Image update checks are switched off in About."
+          }
+          placement="bottom-start"
+        >
+          <FormControlLabel
+            control={<Switch size="small" checked={!!e.imageUpdateAlerts && imageChecks} disabled={!imageChecks} onChange={(ev) => onImageAlerts(ev.target.checked)} />}
+            label={<Typography variant="body2">Alert on newer images</Typography>}
             sx={{ mr: 0 }}
           />
         </Tooltip>
@@ -284,7 +308,7 @@ export function GlanceView() {
     };
   }, [read]);
 
-  const save = async (s: { interval?: number; watch?: Record<string, boolean> }) => {
+  const save = async (s: { interval?: number; watch?: Record<string, boolean>; imageUpdateAlerts?: Record<string, boolean> }) => {
     try {
       setData(await saveGlanceSettings(s));
     } catch (e) {
@@ -347,7 +371,11 @@ export function GlanceView() {
         <>
           <Stack direction="row" flexWrap="wrap" useFlexGap spacing={1.5}>
             {data.engines.map((e) => (
-              <EngineCard key={e.id} e={e} now={now} busy={busy} switching={switching === e.id} onWatch={(on) => void save({ watch: { [e.id]: on } })} onOpen={(hash) => open(e.id, hash)} />
+              <EngineCard key={e.id} e={e} now={now} busy={busy} switching={switching === e.id} onWatch={(on) => void save({ watch: { [e.id]: on } })}
+                onImageAlerts={(on) => void save({ imageUpdateAlerts: { [e.id]: on } })}
+                imageChecks={data.imageUpdateChecks !== false}
+                onOpen={(hash) => open(e.id, hash)}
+              />
             ))}
           </Stack>
           <RecentAlerts alerts={data.recent} now={now} engines={data.engines} />

@@ -19,6 +19,41 @@ from app.ws.logs import run_until_disconnect
 router = APIRouter()
 
 
+class PullError(Exception):
+    """The engine's pull failed; the message is the engine's."""
+
+
+async def pull_with_progress(ref: str, send, docker=None) -> str:
+    """Pull on the active engine (or `docker`), sending {"type": "progress", "status", "layers"}
+    messages (throttled); returns the last status. Raises PullError."""
+    repo, tag = split_ref(ref)
+    params = {"fromImage": ref} if tag == "<digest>" else {"fromImage": repo, "tag": tag}
+    layers: dict[str, dict] = {}
+    status = ""
+    last_sent = 0.0
+    # POST images/create streams JSON progress lines.
+    async for ev in stream_json_lines("images/create", params=params, method="POST", docker=docker):
+        if "error" in ev:
+            raise PullError(ev.get("error") or "the pull failed")
+        lid = ev.get("id")
+        detail = ev.get("progressDetail") or {}
+        if lid and lid != tag and ev.get("status") not in (None, "Pulling from " + repo):
+            layer = layers.setdefault(lid, {"status": "", "current": 0, "total": 0})
+            layer["status"] = ev.get("status", "")
+            if detail.get("total"):
+                layer["current"], layer["total"] = detail.get("current", 0), detail["total"]
+            if layer["status"] in ("Pull complete", "Already exists", "Download complete") and layer["total"]:
+                layer["current"] = layer["total"]
+        else:
+            status = ev.get("status", status)
+        now = time.monotonic()
+        if now - last_sent > 0.15:
+            last_sent = now
+            await send({"type": "progress", "status": status, "layers": layers})
+    await send({"type": "progress", "status": status, "layers": layers})
+    return status
+
+
 def _record(ref: str, engine_id: str, error: str | None) -> None:
     """The pull's result in the notification center, read: the pull dialog is open until it ends
     (closing it stops the pull)."""
@@ -39,37 +74,14 @@ async def ws_pull(ws: WebSocket):
         await ws.close()
         return
     engine_id = engines.active_id
-    repo, tag = split_ref(ref)
-    params = {"fromImage": repo} if tag == "<digest>" else {"fromImage": repo, "tag": tag}
-    if tag == "<digest>":
-        params["fromImage"] = ref
 
     async def pull():
-        layers: dict[str, dict] = {}
-        status = ""
-        last_sent = 0.0
-        # POST images/create streams JSON progress lines.
-        async for ev in stream_json_lines("images/create", params=params, method="POST"):
-            if "error" in ev:
-                _record(ref, engine_id, ev.get("error"))
-                await ws.send_json({"type": "error", "message": ev.get("error")})
-                return
-            lid = ev.get("id")
-            detail = ev.get("progressDetail") or {}
-            if lid and lid != tag and ev.get("status") not in (None, "Pulling from " + repo):
-                layer = layers.setdefault(lid, {"status": "", "current": 0, "total": 0})
-                layer["status"] = ev.get("status", "")
-                if detail.get("total"):
-                    layer["current"], layer["total"] = detail.get("current", 0), detail["total"]
-                if layer["status"] in ("Pull complete", "Already exists", "Download complete") and layer["total"]:
-                    layer["current"] = layer["total"]
-            else:
-                status = ev.get("status", status)
-            now = time.monotonic()
-            if now - last_sent > 0.15:
-                last_sent = now
-                await ws.send_json({"type": "progress", "status": status, "layers": layers})
-        await ws.send_json({"type": "progress", "status": status, "layers": layers})
+        try:
+            status = await pull_with_progress(ref, ws.send_json)
+        except PullError as e:
+            _record(ref, engine_id, str(e))
+            await ws.send_json({"type": "error", "message": str(e)})
+            return
         _record(ref, engine_id, None)
         await ws.send_json({"type": "done", "status": status})
         await asyncio.sleep(0.2)

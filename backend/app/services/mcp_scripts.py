@@ -29,7 +29,9 @@ Approvals (approval-mode profiles; a token profile is never asked):
             listed too); a second run, in a fresh sandbox with its own run limit, may make only
             those changes, each once, with exactly the same arguments, on the same containers
             (`_same_container`: a name the user approved must not have come to mean another
-            container in between); any other change stops it;
+            container in between; a container created between the runs counts only if this run
+            created it through a planned run_container / recreate_container); any other change
+            stops it;
       kind: asked at the first change of each tool, with "allow the rest of this tool in this run";
       each: asked for every change, as for direct calls.
 """
@@ -96,6 +98,10 @@ MAX_LINE_BYTES = 8 * 1024 * 1024  # one protocol line from the sandbox
 SLOTS = 3  # sandboxes at a time
 SLOT_WAIT_S = 30
 OTHER_OUTPUT_CHARS = 4000  # what the sandbox wrote below Python (stderr stream), kept from the end
+# Frames read from the sandbox and not yet taken by the protocol loop (which doesn't read while a call
+# runs or waits for the user). When full the reader stops, so a script flooding its output blocks in its
+# own writes instead of filling the backend's memory (a Docker frame is at most ~32 KB).
+FRAME_QUEUE = 64
 REMOVE_WAIT_S = 10  # how long the answer waits for the sandbox's removal (it goes on afterwards)
 SANDBOX_USER = "65534:65534"  # nobody
 MAX_PLAN = 100  # changes one plan may ask the user about (they read each)
@@ -334,6 +340,12 @@ class ScriptRun:
         self.seen: dict[str, set[str]] = {}  # every container id on an engine when the plan first named a container there
         self.left: list[dict] = []  # the second run: planned changes still to be made
         self.planned_run = False  # this is the second run of a planned script
+        # The second run's own new containers, per engine: short id -> ("run", name) or ("recreate", the id replaced).
+        self.made: dict[str, dict[str, tuple[str, str]]] = {}
+        # A planned run / recreate the gate just let through: its engine, and what _call records for the new
+        # container. Decided in the gate, where the replaced container's id is known: invoke gives the gate
+        # its own copy of the arguments, so _call's still name what the script wrote.
+        self._creating: tuple[str, tuple[str, str]] | None = None
         self._off_plan = False
         self.plan_size = 0
         self.note = ""
@@ -386,12 +398,14 @@ class ScriptRun:
 
     def _same_container(self, entry: dict, now: str | None) -> bool:
         """Does the container a planned change names now count as the one the user approved? The same
-        one; or one that didn't exist when the plan was made where the plan accounts for it: it named
-        no container then (or one the plan deletes) and a planned run_container creates this name, or
-        a planned recreate_container replaced the one it named; or it is a container the plan itself
-        renamed to this name, where the name meant no container then or one the plan deletes. A name
-        that has come to mean another existing container (renamed by anyone between the runs, or by the
-        script outside the plan) never does. None now: the tool will say it isn't there."""
+        one; or one that didn't exist when the plan was made and that this second run itself created
+        through a planned change: a run_container under this name, where the name meant no container
+        then or one the plan deletes, or a recreate_container of the one it named; or it is a container
+        the plan itself renamed to this name, where the name meant no container then or one the plan
+        deletes. A container someone else created between the runs (even under a name a planned
+        run_container was to use), or a name that has come to mean another existing container (renamed
+        by anyone between the runs, or by the script outside the plan) never does. None now: the tool
+        will say it isn't there."""
         if "container" not in entry or now is None or now == entry["container"]:
             return True
         engine = entry["engine"]
@@ -400,10 +414,13 @@ class ScriptRun:
         # The name was free then, or the plan frees it.
         freed = old is None or any(e["tool"] == "delete_container" and e.get("container") == old for e in plan)
         if now not in self.seen.get(engine, set()):  # created since the plan was made
-            if old is not None and any(e["tool"] == "recreate_container" and e.get("container") == old for e in plan):
-                return True
-            # A container nothing in the plan creates under this name was made by someone else.
-            return freed and (old is None or any(e.get("creates") == entry["ref"] for e in plan))
+            made = next((v for k, v in self.made.get(engine, {}).items() if now.startswith(k)), None)
+            if made is None:  # not by this run: someone else's
+                return False
+            kind, what = made
+            if kind == "recreate":
+                return old is not None and what == old
+            return freed and what == entry["ref"]
         return freed and any(e.get("newName") == entry["ref"] and e.get("container") == now for e in plan)
 
     async def _gate(self, name: str, args: dict, level: str, target: str, row: dict, engine: str) -> object:
@@ -433,8 +450,6 @@ class ScriptRun:
                     entry["container"] = await self._container(engine, args["container"])
                     if name == "rename_container":
                         entry["newName"] = _ref(args.get("new_name"))
-                if name == "run_container" and _ref(args.get("name")):
-                    entry["creates"] = _ref(args.get("name"))
                 self.plan.append(entry)
                 return PLANNED
             if self.planned_run:
@@ -448,6 +463,10 @@ class ScriptRun:
                     self.left.remove(match)  # each allowed change once
                     if now is not None:
                         args["container"] = now  # the tool acts on the container compared, whatever renames follow
+                    if name == "run_container":
+                        self._creating = (engine, ("run", _ref(args.get("name"))))  # _call records the new container's id
+                    elif name == "recreate_container" and now is not None:
+                        self._creating = (engine, ("recreate", now))
                     return None
                 self._off_plan = True
                 if any(e["key"] == key for e in self.left):
@@ -490,7 +509,7 @@ class ScriptRun:
             level = call_level(name, args) if name in TOOLS else "read"
         except Exception:  # arguments call_level can't read: the call itself will say what is wrong
             level = TOOLS[name].level
-        task = asyncio.ensure_future(invoke(profile, self.session, name, args, Via(self.label, self._gate)))
+        task = asyncio.ensure_future(invoke(profile, self.session, name, args, Via(self.label, self._gate, self.wall_end - REMOVE_WAIT_S)))
         try:
             while not task.done():
                 left = self.clock.left()
@@ -512,6 +531,12 @@ class ScriptRun:
                 self._let_go(task, level)
             raise
         called: Called = task.result()
+        creating, self._creating = self._creating, None
+        if creating is not None and called.outcome == "ok" and called.out is not None:
+            new = (called.out.data or {}).get("id")
+            if isinstance(new, str) and new:
+                engine, what = creating
+                self.made.setdefault(engine, {})[new] = what
         if level != "read" and called.outcome != "planned":
             outcome = {"ok": "made", "refused": "refused"}.get(called.outcome, "failed")
             self._change(name, args, outcome, called.message)
@@ -568,7 +593,7 @@ class ScriptRun:
         """One run of the script in the sandbox, until the runner says it is done. _Stop otherwise."""
         exe = await docker.containers.container(cid).exec(["python", "-I", "-B", "-c", RUNNER], stdin=True, stdout=True, stderr=True, tty=False, user=SANDBOX_USER, workdir="/tmp")
         first = {"v": 1, "code": self.code, "tools": self.names, "planning": self.planning, "cpuSeconds": int(self.run_s) + 5, "maxCalls": MAX_CALLS}
-        frames: asyncio.Queue = asyncio.Queue()
+        frames: asyncio.Queue = asyncio.Queue(maxsize=FRAME_QUEUE)
 
         async with exe.start(detach=False) as stream:
 

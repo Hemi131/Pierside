@@ -284,3 +284,16 @@ def is_extension_name(name: str | None) -> bool:
     gives, the desktop app's data volume, or the scanner's database volume."""
     name = name or ""
     return name.startswith((EXTENSION_PROJECT_PREFIX, APP_VOLUME, SCAN_CACHE_VOLUME)) or _DD_EXTENSION_NAME.match(name) is not None
+
+
+def is_protected(labels: dict | None, name: str = "") -> bool:
+    """Pierside's own, an extension's or Kubernetes' container, volume or network (by its labels or
+    name): never shared with the AI, never backed up, restored into or copied."""
+    labels = labels or {}
+    return (
+        any(k.startswith("com.pierside.") for k in labels)
+        or is_extension_project(labels.get("com.docker.compose.project"))
+        or EXTENSION_LABEL in labels
+        or is_kubernetes(labels)
+        or is_extension_name(name)
+    )

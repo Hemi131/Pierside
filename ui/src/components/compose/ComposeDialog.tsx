@@ -54,6 +54,8 @@ export interface ComposeRequest {
   mode: ComposeMode;
   /** Run straight away with the saved options (one-click Up / Pull and recreate). */
   direct?: boolean;
+  /** Only these services (and not their dependencies): Pull & recreate of one container. */
+  services?: string[];
   onDone?: () => void;
 }
 
@@ -94,8 +96,13 @@ const MAX_OUTPUT = 3000;
 
 function ComposeDialog({ req }: { req: ComposeRequest }) {
   const { project: p, engine, mode } = req;
+  const what = req.services?.length ? `${p.name} / ${req.services.join(", ")}` : p.name;
   const { toast } = useFeedback();
-  const [up, setUp] = useState<UpOptions>({ ...(p.options.up ?? {}), ...(mode === "pull" ? { pull: true } : {}) });
+  const [up, setUp] = useState<UpOptions>({
+    ...(p.options.up ?? {}),
+    ...(mode === "pull" ? { pull: true } : {}),
+    ...(req.services?.length ? { services: req.services, noDeps: true } : {}),
+  });
   const [down, setDown] = useState<DownOptions>(p.options.down ?? {});
   const [advanced, setAdvanced] = useState(!!(up.envFile || up.extra || up.profiles?.length || down.extra));
   const [services, setServices] = useState<string[] | null>(null);
@@ -155,13 +162,13 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
             source: "job",
             severity: code === 0 ? "success" : "error",
             title: code === 0 ? `${TITLES[mode]} finished` : `${TITLES[mode]} failed`,
-            text: code === 0 ? `${p.name}: done.` : `${p.name}: exited with code ${code}.\n${lines.current.slice(-8).join("\n")}`.trim(),
+            text: code === 0 ? `${what}: done.` : `${what}: exited with code ${code}.\n${lines.current.slice(-8).join("\n")}`.trim(),
             link: { route: ["projects", p.name] },
             read: true,
           });
         }
         if (code === 0 && req.direct) {
-          toast("success", `${TITLES[mode]}: ${p.name} done`, { keep: false });
+          toast("success", `${TITLES[mode]}: ${what} done`, { keep: false });
           closeCompose();
         }
         req.onDone?.();
@@ -217,7 +224,7 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
   return (
     <Dialog open onClose={running ? undefined : closeCompose} maxWidth="md" fullWidth>
       <DialogTitle>
-        {TITLES[mode]}: {p.name}
+        {TITLES[mode]}: {what}
       </DialogTitle>
       <DialogContent>
         <Typography variant="body2" color="text.secondary" sx={{ fontFamily: MONO, fontSize: 12, wordBreak: "break-all", mb: 1.5 }}>

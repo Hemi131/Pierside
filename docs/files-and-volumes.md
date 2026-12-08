@@ -18,6 +18,21 @@ These actions use tools inside the container (`ls`, `rm`, `chmod`), so they need
 
 A volume's **Stored data** tab is the same browser for the volume. Pierside reads the volume through a short-lived helper container that mounts it **read-only**. Only when you change something does it start a second helper that mounts the volume writable. Both are removed afterwards. New files get the owner of the folder they are created in.
 
+## Back up, restore, clone and copy volumes
+
+A volume's ⋮ menu (in the Volumes list and on its page) has four more actions. Each takes the volume's whole contents with owners, permissions, links and empty folders.
+
+- **Back up to file** saves the volume as a `.tar.gz` (or a `.tar`) where your downloads go. The file is written while it streams, so large volumes don't need memory. If nothing arrives, the dialog offers to download it in one piece instead, which holds it in memory until complete.
+- **Restore from backup…** puts such a file into a volume. **Restore** at the top of the Volumes list restores into a new volume; from a volume's menu it restores into that volume. A volume with data in it is emptied first, after you confirm.
+- **Clone** copies the volume into a new volume on the same engine.
+- **Copy to another engine…** copies it into a volume on another engine, for example from your laptop to an SSH server, or from Docker Desktop to Pierside's own engine. It streams from one engine straight into the other. The copy runs in the background: you can close the dialog, and the result appears in **Notifications**. It keeps going when you switch engines.
+
+A copy or clone goes into a new volume, or into an empty one with the name you give. To copy into a volume that has data, tick **replace its contents**. Compose labels aren't copied, so the copy doesn't belong to a Compose project on its engine.
+
+**Running containers:** a container that writes to the volume during a backup or copy can leave it inconsistent, for example a database in the middle of a write. When containers using the volume are running, the dialog offers to stop them for the time it takes and start them again afterwards. This also happens when the backup or copy fails or is cancelled.
+
+Volumes of Pierside itself, of other extensions and of Kubernetes can't be backed up, restored into or copied.
+
 ## Find a file by name
 
 Every file browser (container files, volume contents, Server files) has a **Find by name** box in its path bar.

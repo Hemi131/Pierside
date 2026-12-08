@@ -47,6 +47,7 @@ ALERT_TITLES = {
     "server-swap": "Server is swapping",
     "server-load": "Server under high load",
     "server-disk": "Server disk almost full",
+    "image-update": "Newer image available",
 }
 
 
@@ -75,6 +76,8 @@ def alert_mute_key(engine_id: str, problem: dict) -> str:
         return f"{engine_id}:engine"
     if kind.startswith("server-"):
         return f"{engine_id}:{kind}"
+    if kind == "image-update":  # per image reference: every container using it
+        return f"{engine_id}:image:{problem.get('name') or ''}"
     return f"{engine_id}:container:{problem.get('name') or problem.get('containerId') or ''}"
 
 
@@ -84,6 +87,8 @@ def _alert_link(engine_id: str, problem: dict) -> dict:
         return {"route": ["glance"]}
     if kind.startswith("server-"):
         return {"route": ["server-disk" if kind == "server-disk" else "server-perf"], "engineId": engine_id}
+    if kind == "image-update":
+        return {"route": ["containers"], "engineId": engine_id}
     if problem.get("serviceId"):
         return {"route": ["swarm", "services", problem["serviceId"]], "engineId": engine_id}
     if problem.get("containerId"):
@@ -251,7 +256,8 @@ class Notifications:
         return self.add(
             "alert", severity, ALERT_TITLES.get(kind, "Alert"), problem.get("message") or "",
             engine_id=engine_id, engine_name_=engine_name_, link=_alert_link(engine_id, problem), key=key,
-            read=severity == "info" or self.muted(mute, now),
+            # Info alerts arrive read (engine back), except a newer image: something to act on.
+            read=(severity == "info" and kind != "image-update") or self.muted(mute, now),
             extra={"alert": {"kind": kind, "name": problem.get("name") or "", "containerId": problem.get("containerId") or "", "serviceId": problem.get("serviceId") or "", "muteKey": mute}},
             now=now,
         )

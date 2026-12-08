@@ -24,12 +24,14 @@ direct call asks (`_approved`). Every other check is the same as for a direct ca
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 import aiodocker
 import aiohttp
 
+from app import mcp_stdio
 from app.services import hostenv, mcp_tools
 from app.services.engines import EngineError
 from app.services.mcp_access import APPROVAL_WAIT_S, Profile, UnsafePath, approvals, begin, clients, record, session_code, waiting
@@ -38,6 +40,11 @@ log = logging.getLogger("pierside.mcp")
 
 OUTCOMES = ("ok", "denied", "refused", "error", "unreachable", "internal", "planned")
 PLANNED = object()  # a gate's answer: record the call, don't carry it out
+# Everything a direct call does (questions to the user included) answers within this, so that the stdio
+# bridge, which gives up after mcp_stdio.HTTP_TIMEOUT_S, still gets the answer. Work that takes longer
+# (a pull, a scan, a Compose run) goes on in the background and the answer says so.
+CALL_S = mcp_stdio.HTTP_TIMEOUT_S - 20
+TOOL_MIN_S = 60  # questions to the user leave the tool at least this much of the call's time
 
 
 @dataclass
@@ -56,12 +63,15 @@ class Via:
 
     label: str
     gate: Callable[[str, dict, str, str, dict, str], Awaitable[object]]
+    deadline: float | None = None  # time.monotonic() by which the call must answer (the script's own wall)
 
 
 def _engine(profile: Profile, ref) -> str:
     """The engine a call names (id or name), or the profile's default."""
     allowed = profile.engine_ids()
     if not allowed:
+        if profile.can_ask():
+            raise mcp_tools.ToolError("This connection has no engine; ask for one with request_access (list_engines names them)")
         raise mcp_tools.ToolError("This connection has no engine any more; the user must edit it in Pierside under AI access")
     if ref in (None, ""):
         return allowed[0]
@@ -90,12 +100,17 @@ def call_detail(args: dict) -> str:
     return detail
 
 
-async def _approved(profile: Profile, session: str, name: str, args: dict, target: str, row: dict) -> str | None:
-    """Approval-mode profiles: ask the user where needed. Returns why not, or None to go ahead."""
+async def _approved(profile: Profile, session: str, name: str, args: dict, target: str, row: dict, deadline: float) -> str | None:
+    """Approval-mode profiles: ask the user where needed. Returns why not, or None to go ahead.
+    The questions leave the tool TOOL_MIN_S of the call's time."""
+
+    def wait() -> float:
+        return deadline - time.monotonic() - TOOL_MIN_S
+
     where = f"{hostenv.phrase('pierside')} under AI access"
     if not approvals.session_ok(profile, session):
         waiting(row, True)
-        answer = await approvals.ask(profile, session, "session", name, target, "")
+        answer = await approvals.ask(profile, session, "session", name, target, "", wait=wait())
         waiting(row, False)
         if answer == "deny":
             return f"The user refused this connection in {where}."
@@ -107,7 +122,7 @@ async def _approved(profile: Profile, session: str, name: str, args: dict, targe
             )
     if needs_confirm(profile, mcp_tools.call_level(name, args)):
         waiting(row, True)
-        answer = await approvals.ask(profile, session, "call", name, target, call_detail(args))
+        answer = await approvals.ask(profile, session, "call", name, target, call_detail(args), wait=wait())
         waiting(row, False)
         if answer == "deny":
             return "The user refused this action."
@@ -141,6 +156,7 @@ def _target(args) -> str:
 async def invoke(profile: Profile, session: str, name, args, via: Via | None = None) -> Called:
     """One tool call. `profile` is the connection as it applies to this session (Approvals.effective);
     `name` and `args` are as the client (or the script, `via`) sent them."""
+    deadline = via.deadline if via is not None and via.deadline is not None else time.monotonic() + CALL_S
     entry = mcp_tools.TOOLS.get(name) if isinstance(name, str) else None
     target = _target(args)
     if via is not None and name in mcp_tools.NOT_IN_SCRIPTS:
@@ -150,10 +166,16 @@ async def invoke(profile: Profile, session: str, name, args, via: Via | None = N
     args = dict(args)
     engine_id = profile.engine_ids()[0] if profile.engine_ids() else ""
     row = begin(profile, name, target, via.label if via else None)  # shown in the activity list from now, as running
+    held = None  # the engine client, held while this call runs (a failure elsewhere mustn't close it under it)
     try:
         if entry.action is not None and not profile.allows(entry.action):
             raise mcp_tools.Denied(_not_allowed(profile, session))
-        engine_id = _engine(profile, args.pop("engine", None) if name not in mcp_tools.NO_ENGINE else None)
+        # The tools that aren't about one engine also work with none left: list_engines and
+        # request_access are how the assistant gets one.
+        if name in mcp_tools.NO_ENGINE and not profile.engine_ids():
+            engine_id = ""
+        else:
+            engine_id = _engine(profile, args.pop("engine", None) if name not in mcp_tools.NO_ENGINE else None)
         # Reject what the tool doesn't know, rather than ignore it: a misspelt `timeout` must not
         # quietly run a command with the default limit.
         unknown = sorted(set(args) - set(entry.schema["properties"]))
@@ -171,16 +193,17 @@ async def invoke(profile: Profile, session: str, name, args, via: Via | None = N
                 record(row, "denied", str(decision))
                 return Called("refused", str(decision))
         elif profile.auth == "approval":
-            refusal = await _approved(profile, session, name, args, target, row)
+            refusal = await _approved(profile, session, name, args, target, row, deadline)
             if refusal:
                 record(row, "denied", refusal)
                 return Called("refused", refusal)
         # Tools that aren't about one engine don't use its client: an unreachable default engine
         # mustn't fail them (connection_info, list_engines, request_access, run_script).
         docker = None if name in mcp_tools.NO_ENGINE else await clients.get(engine_id)
+        held = clients.hold(docker)
         if name == "request_access":
             waiting(row, True)  # the whole call is a question to the user
-        out = await entry.fn(mcp_tools.Ctx(profile, engine_id, docker, session, row), args)
+        out = await entry.fn(mcp_tools.Ctx(profile, engine_id, docker, session, row, deadline), args)
         # From here the tool has done its work: nothing may report it as failed.
         record(row, "ok")
         return Called("ok", out=out)
@@ -195,7 +218,8 @@ async def invoke(profile: Profile, session: str, name, args, via: Via | None = N
         record(row, "error", message)
         return Called("error", f"Docker refused: {message}")
     except (EngineError, OSError, aiohttp.ClientError, asyncio.TimeoutError) as e:
-        await clients.drop(engine_id)  # reconnect on the next call
+        if engine_id:
+            await clients.drop(engine_id)  # reconnect on the next call
         record(row, "error", str(e))
         return Called("unreachable", f"The Docker engine can't be reached: {e or type(e).__name__}")
     except Exception as e:  # a bug in a tool must not take the whole exchange down
@@ -205,3 +229,4 @@ async def invoke(profile: Profile, session: str, name, args, via: Via | None = N
     finally:
         if row["outcome"] in ("running", "waiting"):  # the request was dropped (the client went away)
             record(row, "error", "The script was stopped before this call finished" if via else "The assistant stopped waiting for the answer")
+        await asyncio.shield(clients.release(held))

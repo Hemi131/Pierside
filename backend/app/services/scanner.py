@@ -30,7 +30,6 @@ their call's.
 
 import asyncio
 import io
-import ipaddress
 import json
 import logging
 import os
@@ -48,7 +47,7 @@ from urllib.parse import quote
 import aiodocker
 import aiohttp
 
-from app.services import hostenv
+from app.services import hostenv, registry
 from app.services.docker_client import STREAM_TIMEOUT
 from app.services.engines import DATA_DIR
 from app.services.helper import HELPER_LABEL, OWNER_LABEL, install_id
@@ -582,13 +581,7 @@ _published: dict[tuple[str, bool], tuple[float, float, float]] = {}
 def _http_allowed(host: str) -> bool:
     """Where Trivy's registry library (go-containerregistry) falls back to plain http by itself, without
     --insecure: localhost, loopback and private addresses (verified with Trivy 0.77.0 on 172.17.0.1)."""
-    name = host[1:].split("]", 1)[0] if host.startswith("[") else host.split(":", 1)[0]
-    if name == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(name).is_private
-    except ValueError:
-        return False
+    return registry.http_allowed(host)
 
 
 def db_manifest_urls(engine_id: str) -> tuple[str, ...]:
@@ -604,21 +597,7 @@ def db_manifest_urls(engine_id: str) -> tuple[str, ...]:
 
 
 async def _manifest(http: aiohttp.ClientSession, url: str) -> dict:
-    headers = {"Accept": _MANIFEST, "User-Agent": "Pierside"}
-    async with http.get(url, headers=headers) as resp:
-        if resp.status == 401:  # anonymous pull token, as the registry's challenge says
-            challenge = dict(re.findall(r'(\w+)="([^"]*)"', resp.headers.get("WWW-Authenticate", "")))
-            if not challenge.get("realm"):
-                resp.raise_for_status()
-            params = {k: challenge[k] for k in ("service", "scope") if k in challenge}
-            async with http.get(challenge["realm"], params=params, headers={"User-Agent": "Pierside"}) as t:
-                t.raise_for_status()
-                token = (await t.json()).get("token")
-            async with http.get(url, headers={**headers, "Authorization": f"Bearer {token}"}) as again:
-                again.raise_for_status()
-                return await again.json(content_type=None)
-        resp.raise_for_status()
-        return await resp.json(content_type=None)
+    return await registry.get_manifest(http, url, _MANIFEST)
 
 
 async def published_db(engine_id: str) -> tuple[float, float] | None:
@@ -635,7 +614,7 @@ async def published_db(engine_id: str) -> tuple[float, float] | None:
         for url in urls:
             try:
                 created = _ts(((await _manifest(http, url)).get("annotations") or {}).get("org.opencontainers.image.created"))
-            except (aiohttp.ClientError, TimeoutError, ValueError) as e:
+            except (aiohttp.ClientError, TimeoutError, ValueError, registry.RegistryError) as e:
                 log.debug("can't read %s: %s", url, e)
                 continue
             if created:

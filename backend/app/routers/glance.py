@@ -14,6 +14,8 @@ class Settings(BaseModel):
     watch: dict[str, bool] | None = None
     # SSH engine id -> its server checked for memory, swapping, load and full disks (server alerts)
     serverAlerts: dict[str, bool] | None = None
+    # engine id -> an alert when a running container's image has a newer one in its registry
+    imageUpdateAlerts: dict[str, bool] | None = None
 
 
 @router.get("")
@@ -26,7 +28,7 @@ async def glance():
 @router.put("/settings")
 async def settings(body: Settings):
     try:
-        watch.configure(body.interval, body.watch, body.serverAlerts)
+        watch.configure(body.interval, body.watch, body.serverAlerts, body.imageUpdateAlerts)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return watch.state()

@@ -28,6 +28,13 @@ import { openForward } from "../../components/ForwardDialog";
 import CallMadeIcon from "@mui/icons-material/CallMade";
 import { SeverityCounts } from "../../components/SeverityCounts";
 import { useScanSummaryMap } from "../../api/scans";
+import CloudSyncOutlinedIcon from "@mui/icons-material/CloudSyncOutlined";
+import type { ImageUpdateStatus } from "../../api/imageUpdates";
+import { UpdateBadge } from "../../components/UpdateBadge";
+import { updateUnavailable, useUpdateContainer } from "../../components/ContainerUpdate";
+import { openCompose } from "../../components/compose/ComposeDialog";
+import { composeUnavailable } from "./ComposeRows";
+import { useFeedback } from "../../components/Feedback";
 
 export const COLS = 9;
 
@@ -38,6 +45,8 @@ export interface MenuEntry {
   disabled?: boolean;
   danger?: boolean;
   divider?: boolean;
+  /** Shown under the label: why it's disabled. */
+  hint?: string;
 }
 
 export function KebabMenu({ items, label }: { items: MenuEntry[]; label: string }) {
@@ -75,7 +84,12 @@ export function KebabMenu({ items, label }: { items: MenuEntry[]; label: string 
             sx={it.danger ? { color: "error.main" } : undefined}
           >
             <ListItemIcon sx={it.danger ? { color: "error.main" } : undefined}>{it.icon}</ListItemIcon>
-            <ListItemText>{it.label}</ListItemText>
+            <ListItemText
+              secondary={it.hint}
+              secondaryTypographyProps={{ sx: { whiteSpace: "normal", maxWidth: 260, fontSize: 12 } }}
+            >
+              {it.label}
+            </ListItemText>
           </MenuItem>,
         ])}
       </Menu>
@@ -141,7 +155,7 @@ function ActionCell({ busy, active, paused, onToggle, toggleLabel, menu, onDelet
  *  48 px, too little for the indent plus the icon. They spill into the empty padding of the next cell. */
 const ICON_CELL = { "&&": { overflow: "visible" } };
 
-export function ContainerRow({ c, stats, nested, selected, onSelect, pending, showVulns = true }: {
+export function ContainerRow({ c, stats, nested, selected, onSelect, pending, showVulns = true, update, showUpdates = true, compose, engineType = "local" }: {
   c: Container;
   stats?: ContainerStats;
   nested?: boolean;
@@ -150,9 +164,17 @@ export function ContainerRow({ c, stats, nested, selected, onSelect, pending, sh
   pending?: string;
   /** The image's vulnerability counts next to its name (Filters → Show vulnerability counts of images). */
   showVulns?: boolean;
+  /** Whether the registry has a newer image (api/imageUpdates.ts), shown when showUpdates. */
+  update?: ImageUpdateStatus;
+  showUpdates?: boolean;
+  /** The container's Compose project, when it has one: Pull & recreate goes through Compose. */
+  compose?: ComposeProject;
+  engineType?: EngineType;
 }) {
   const { containerAction, deleteContainers, copyRunCommand } = useActions();
   const scans = useScanSummaryMap();
+  const updateContainer = useUpdateContainer();
+  const cantUpdate = updateUnavailable(c, update, compose, engineType);
   const active = isActive(c.state);
   const paused = c.state === "paused";
   const open = (tab?: string) => navigate("containers", c.id, ...(tab ? [tab] : []));
@@ -165,6 +187,13 @@ export function ContainerRow({ c, stats, nested, selected, onSelect, pending, sh
       ? { label: "Resume", icon: <PlayArrowIcon fontSize="small" />, onClick: () => void containerAction(c, "unpause"), divider: true }
       : { label: "Pause", icon: <PauseIcon fontSize="small" />, onClick: () => void containerAction(c, "pause"), disabled: c.state !== "running", divider: true },
     { label: "Restart", icon: <RestartAltIcon fontSize="small" />, onClick: () => void containerAction(c, "restart") },
+    {
+      label: "Pull & recreate",
+      icon: <CloudSyncOutlinedIcon fontSize="small" />,
+      onClick: () => void updateContainer(c, compose, engineType, update),
+      disabled: !!cantUpdate,
+      hint: cantUpdate ?? (update?.state === "unknown" && update.reason === "auth" ? "Couldn't check for a newer image: a private image, or one its registry doesn't have" : undefined),
+    },
     { label: "Copy docker run", icon: <ContentCopyIcon fontSize="small" />, onClick: () => void copyRunCommand(c) },
     { label: "Forward port…", icon: <CallMadeIcon fontSize="small" />, onClick: () => openForward({ container: c }), disabled: c.state !== "running" },
     { label: "Delete", icon: <DeleteOutlineIcon fontSize="small" />, onClick: () => void deleteContainers([c]), danger: true, divider: true },
@@ -200,6 +229,7 @@ export function ContainerRow({ c, stats, nested, selected, onSelect, pending, sh
           <Link href={href("images", c.image)} underline="hover" color="inherit" onClick={(e) => e.stopPropagation()} noWrap sx={{ display: "block", maxWidth: 240, minWidth: 0 }} title={c.image}>
             {displayImage(c.image)}
           </Link>
+          {showUpdates && !cantUpdate && <UpdateBadge status={update} onClick={() => void updateContainer(c, compose, engineType, update)} />}
           {showVulns && c.imageId && <SeverityCounts compact summary={scans?.[c.imageId]} onOpen={() => navigate("images", c.imageId, "vulnerabilities")} />}
         </Stack>
       </TableCell>
@@ -238,7 +268,7 @@ export function ContainerRow({ c, stats, nested, selected, onSelect, pending, sh
   );
 }
 
-export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate, onSelect, cpu, pending, compose, engineType = "local" }: {
+export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate, onSelect, cpu, pending, compose, engineType = "local", updates = 0 }: {
   g: ProjectGroup;
   /** The remembered compose project (file location, saved options), when known. */
   compose?: ComposeProject;
@@ -250,8 +280,11 @@ export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate
   onSelect: (checked: boolean) => void;
   cpu: number | null;
   pending?: string;
+  /** How many of its containers have a newer image in the registry (0: no badge). */
+  updates?: number;
 }) {
   const { projectAction, deleteProject } = useActions();
+  const { toast, confirm } = useFeedback();
   const swarmActions = useSwarmActions(() => undefined);
   const swarm = g.source === "swarm";
   const isStack = swarm && !!g.containers[0]?.stack;
@@ -267,6 +300,16 @@ export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate
       const id = g.containers[0]?.swarmServiceId;
       if (id) void swarmActions.remove({ id, name: g.containers[0]?.swarmService ?? g.name });
     }
+  };
+  const updateStack = async () => {
+    const why = compose ? composeUnavailable(engineType, compose) : "Pierside doesn't know where this project's compose file is";
+    if (why || !compose) return void toast("error", why ?? "", { keep: false });
+    const ok = await confirm({
+      title: `Update ${g.name}?`,
+      message: `Pulls the newest images of every service and recreates the ones that changed (docker compose up -d --pull always). They are down for a moment.`,
+      confirmLabel: "Pull and recreate",
+    });
+    if (ok) openCompose({ project: compose, engine: engineType, mode: "pull", direct: true });
   };
   const lastStarted = g.containers.reduce<string | null>((m, c) => (c.startedAt && (!m || c.startedAt > m) ? c.startedAt : m), null);
 
@@ -323,7 +366,15 @@ export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate
           {g.containers.length} container{g.containers.length === 1 ? "" : "s"}
         </Typography>
       </TableCell>
-      <TableCell />
+      <TableCell>
+        {!swarm && (
+          <UpdateBadge
+            count={updates}
+            title={`${updates} container${updates === 1 ? " has" : "s have"} a newer image in the registry. Pull and recreate the project to use ${updates === 1 ? "it" : "them"}.`}
+            onClick={() => void updateStack()}
+          />
+        )}
+      </TableCell>
       <TableCell>
         <Stack direction="row" spacing={1} alignItems="center">
           <StatusDot state={g.state} size={8} />

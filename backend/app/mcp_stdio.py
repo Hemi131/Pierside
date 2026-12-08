@@ -33,8 +33,9 @@ URL = f"http://127.0.0.1:{TCP_PORT}/mcp"
 
 
 POLL_S = 30
-# How long the bridge waits for the backend's answer to one message. A call may wait for the user's
-# approval, and a script runs within mcp_scripts.WALL_S, which must stay below this.
+# How long the bridge waits for the backend's answer to one message. A call answers within
+# mcp_invoke.CALL_S (waiting for the user's approval included), a script within mcp_scripts.WALL_S;
+# both must stay below this.
 HTTP_TIMEOUT_S = 300
 _lock = threading.Lock()  # one writer to stdout at a time
 _busy = threading.Lock()  # held while the client's own message is at the backend
@@ -117,6 +118,8 @@ def main() -> None:
         try:
             with _busy:
                 status, body = _post(auth, line)
+        except TimeoutError:  # socket.timeout too; before OSError, of which it is one
+            status, body = -1, b""
         except OSError as e:
             status, body = 0, str(e).encode()
         if b'"notifications/initialized"' in line:
@@ -130,6 +133,12 @@ def main() -> None:
             continue
         elif status == 401:
             answer = _failure(line, "Pierside refused this connection: it was removed or switched off, or its access token was replaced. Copy the connection command again from Pierside's AI access page.")
+        elif status == -1:
+            answer = _failure(
+                line,
+                f"Pierside didn't answer within {HTTP_TIMEOUT_S} seconds. What was asked may still be going on there: "
+                "check its state (e.g. list_containers, list_images) before trying again.",
+            )
         else:
             answer = _failure(line, f"Pierside's backend answered {status or 'nothing'}: {body[:200].decode('utf-8', 'replace')}")
         if answer:

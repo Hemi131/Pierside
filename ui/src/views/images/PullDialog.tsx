@@ -1,15 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, LinearProgress, Stack, TextField, Typography } from "@mui/material";
+import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, TextField } from "@mui/material";
 import { wsUrl } from "../../api/ws";
 import { useFeedback } from "../../components/Feedback";
-import { formatBytes } from "../../utils/format";
+import { PullLayer, PullProgress } from "../../components/PullProgress";
 import { MONO } from "../../theme";
 
-interface Layer {
-  status: string;
-  current: number;
-  total: number;
-}
+type Layer = PullLayer;
 
 /** Pull an image by reference with per-layer progress (WS /ws/images/pull). */
 export function PullDialog({ open, onClose, initialRef = "" }: { open: boolean; onClose: () => void; initialRef?: string }) {
@@ -72,9 +68,6 @@ export function PullDialog({ open, onClose, initialRef = "" }: { open: boolean; 
   };
 
   const entries = Object.entries(layers);
-  const total = entries.reduce((s, [, l]) => s + (l.total || 0), 0);
-  const current = entries.reduce((s, [, l]) => s + Math.min(l.current || 0, l.total || 0), 0);
-  const done = entries.filter(([, l]) => l.status === "Pull complete" || l.status === "Already exists").length;
 
   return (
     <Dialog open={open} onClose={running ? undefined : onClose} maxWidth="sm" fullWidth>
@@ -97,33 +90,7 @@ export function PullDialog({ open, onClose, initialRef = "" }: { open: boolean; 
             {error}
           </Alert>
         )}
-        {(running || entries.length > 0) && !error && (
-          <Box sx={{ mt: 2 }}>
-            <Typography variant="body2" color="text.secondary" gutterBottom>
-              {status}
-              {entries.length > 0 && ` · ${done}/${entries.length} layers`}
-              {total > 0 && ` · ${formatBytes(current)} / ${formatBytes(total)}`}
-            </Typography>
-            <LinearProgress variant={total > 0 ? "determinate" : "indeterminate"} value={total > 0 ? (current / total) * 100 : undefined} />
-            <Stack spacing={0.5} sx={{ mt: 1.5, maxHeight: 220, overflow: "auto" }}>
-              {entries.map(([id, l]) => (
-                <Stack key={id} direction="row" spacing={1.5} alignItems="center">
-                  <Typography sx={{ fontFamily: MONO, fontSize: 12, width: 100 }}>{id}</Typography>
-                  <Box sx={{ flex: 1 }}>
-                    <LinearProgress
-                      variant={l.total ? "determinate" : "indeterminate"}
-                      value={l.total ? (Math.min(l.current, l.total) / l.total) * 100 : undefined}
-                      color={l.status === "Pull complete" || l.status === "Already exists" ? "success" : "primary"}
-                    />
-                  </Box>
-                  <Typography variant="body2" color="text.secondary" sx={{ width: 150 }} noWrap>
-                    {l.status}
-                  </Typography>
-                </Stack>
-              ))}
-            </Stack>
-          </Box>
-        )}
+        {(running || entries.length > 0) && !error && <PullProgress status={status} layers={layers} />}
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2 }}>
         <Button variant="outlined" onClick={() => (running ? ws.current?.close() : onClose())}>

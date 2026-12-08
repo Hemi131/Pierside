@@ -12,8 +12,9 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import WS_TOKEN, public_port
 from app.security import DEV_ORIGINS
-from app.routers import commands, compose, glance, hostperf, containers, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, notifications as notifications_router, projects, scans, standalone, swarm, system, volumes
-from app.services import hostenv, scanjobs, scanner, scanstore
+from app.routers import downloads as downloads_router
+from app.routers import commands, compose, glance, hostperf, containers, imageupdates as imageupdates_router, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, notifications as notifications_router, projects, scans, standalone, swarm, system, volumes
+from app.services import hostenv, scanjobs, scanner, scanstore, volumecopy, volumexfer
 from app.services.docker_client import close_docker, get_docker
 from app.services.engines import LOCAL_URL, engines
 from app.services.hub import hub
@@ -25,7 +26,7 @@ from app.services.mcp_scripts import remove_sandboxes
 from app.services.notifications import notifications
 from app.services.updates import start_image_cleanup
 from app.services.watch import watch
-from app.ws import events, exec as exec_ws, hostshell, logs, pull, stats
+from app.ws import events, exec as exec_ws, hostshell, logs, pull, stats, update as update_ws
 
 log = logging.getLogger("pierside")
 
@@ -34,6 +35,7 @@ async def _sweep_scans() -> None:
     try:
         async with aiodocker.Docker(url=LOCAL_URL) as docker:
             await scanner.sweep(docker)
+            await volumexfer.sweep(docker)  # volume backup / copy helpers, the same way
     except Exception as e:  # never hold up startup or shutdown for this
         log.debug("can't sweep scanner containers: %s", e)
 
@@ -53,6 +55,7 @@ async def lifespan(_app: FastAPI):
     yield
     await watch.stop()
     await scanjobs.shutdown()
+    await volumecopy.shutdown()
     await hub.shutdown()
     await forwards.shutdown()
     await mcp_clients.shutdown()
@@ -135,6 +138,7 @@ app.include_router(projects.router)
 app.include_router(compose.router)
 app.include_router(forwards_router.router)
 app.include_router(volumes.router)
+app.include_router(downloads_router.router)
 app.include_router(hostfs.router)
 app.include_router(hostdisk.router)
 app.include_router(networks.router)
@@ -146,6 +150,7 @@ app.include_router(engines_router.router)
 app.include_router(standalone.router)
 app.include_router(commands.router)
 app.include_router(glance.router)
+app.include_router(imageupdates_router.router)
 app.include_router(notifications_router.router)
 app.include_router(hostperf.router)
 app.include_router(mcp.router)
@@ -160,4 +165,5 @@ app.include_router(logs.router)
 app.include_router(exec_ws.router)
 app.include_router(hostshell.router)
 app.include_router(pull.router)
+app.include_router(update_ws.router)
 app.include_router(stats.router)

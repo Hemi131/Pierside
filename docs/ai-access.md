@@ -82,7 +82,7 @@ These apply to the containers chosen under **Which containers**.
 | **Start, stop, restart** | Also pause, resume and kill; single containers and whole Compose projects |
 | **Create, rename, delete** | Run a new container from an image (name, ports, environment, volumes, restart policy, network); recreate a container with the same settings, for example to pick up a newer image; rename and delete containers |
 | **Compose up and down** | Read a project's Compose files and its resolved configuration, bring the project up (also after a change, or when it is down) and take it down. **SSH engines only**, see below. |
-| **Run commands** | Any shell command inside the containers, optionally as a given user and in a given folder, with a time limit of up to two minutes. A command that runs past its limit, or prints far more than can be read (over 800,000 bytes), is stopped together with the processes it started, also those it sent into the background (for example `(tail -f log &)`). Only a program that detached itself completely with `setsid` keeps running. A command that ends normally leaves its background programs running, as `docker exec` does. |
+| **Run commands** | Any shell command inside the containers, optionally as a given user and in a given folder, with a time limit of up to two minutes (shorter when the call first waited for your answer, so that the assistant still gets an answer in time). A command that runs past its limit, or prints far more than can be read (over 800,000 bytes), is stopped together with the processes it started, also those it sent into the background (for example `(tail -f log &)`). Only a program that detached itself completely with `setsid` keeps running. A command that ends normally leaves its background programs running, as `docker exec` does. |
 
 **Log limits.** A request returns the newest 200 lines unless the assistant asks for more, and never more than the connection's **Most log lines per request** (500 unless you change it, at most 5000). A text filter searches only that many newest lines of the requested time window, not the whole log. "Allow everything" connections use the maximum, 5000. When the assistant asks for more lines than the connection allows, the answer says so. Every answer is kept to about 60,000 characters, so that an assistant such as Claude Code shows it directly (see below for how longer results continue).
 
@@ -102,6 +102,8 @@ List one path pattern per line. `*` matches within one folder, `**` also across 
 - `/etc/nginx/**` allows everything under `/etc/nginx`
 - `/app/config/*.yaml` allows the YAML files directly in `/app/config`
 
+To list or search a folder, the assistant needs a pattern that allows every name directly in it, such as `/app/*` or `/app/**`. A pattern for a single file or for only some names, like `*.yaml`, isn't enough. To delete a folder or change its permissions recursively, it needs a pattern that allows everything below the folder, such as `/app/**`.
+
 Nothing is reachable until you add a path. A path that goes through a symbolic link is refused, so a link inside an allowed folder can't be used to reach something outside it. In a running container this holds also when a process in it replaces a folder with a link just as the assistant reads, lists or searches it, as long as the container has `sh` and `cat` (without them Pierside reads through Docker, which doesn't notice such a swap). Swapping the file itself, rather than a folder, is caught only where the container also has `/proc` and `readlink`, and not during a search. Reading and listing run as root in the container (a search runs as the container's own user); in a container that takes away root's access to other users' files (for example `--cap-drop ALL`), they run again as the container's own user, so its own files can still be read and listed. A search looks only into files the patterns allow, also below the folder it starts in; it stops after 30 seconds and never reads `/proc`, `/sys` or `/dev`.
 
 Changing files in a running container is protected the same way: writing, creating a folder, deleting and changing permissions act only in the folder that was checked, also when a process in the container replaces it (or a folder inside it, while a whole folder is deleted or changed) with a link at that moment. What changed that way is left as it is and named in the answer. This needs `sh`, and for writing also `head`, in the container.
@@ -118,7 +120,7 @@ These are not limited to the shared containers.
 | Permission | What the assistant can do |
 |---|---|
 | **See images** | List images, their details and layers |
-| **Pull images** | Download an image to the engine |
+| **Pull images** | Download an image to the engine. A pull that isn't done when the answer is due goes on in the background, and the assistant is told to check on it later. |
 | **Scan images** | Scan an image for known vulnerabilities, like **Scan** in the Images list (see [Vulnerability scanning](image-scanning.md)). The first scan on an engine downloads the scanner and its database there. Reading the results of earlier scans only needs **See images**. |
 | **See volumes** | List volumes and their details. Reading files in a volume also needs **Read files**, and its paths apply inside the volume. |
 | **See networks** | List networks and what is attached |
@@ -129,7 +131,7 @@ These are not limited to the shared containers.
 | **See Swarm** | Nodes, stacks, services and their tasks, service logs, and the names (never the contents) of secrets and configs |
 | **Change Swarm services** | Create, scale, restart, change the image, roll back and remove services; remove a stack. Deploying a stack from a Compose file is not available. |
 | **Create volumes and networks** | New named volumes and networks |
-| **Delete and clean up** | Delete images, volumes and networks, and prune what is unused: stopped shared containers, images, volumes, networks, build cache. A preview shows what a prune would delete without deleting anything. |
+| **Delete and clean up** | Delete images, volumes and networks, and prune what is unused: stopped shared containers, images, volumes, networks, build cache. A preview shows what a prune would delete without deleting anything. Kubernetes and Rancher Desktop system images (such as `rancher/k3s`) are never deleted, not even with **Allow everything**; an extra tag the assistant put on one can still be removed. |
 
 ### Allow everything
 
@@ -150,7 +152,7 @@ When the assistant needs something its connection doesn't allow, it can ask you 
 
 Decide by the list of what would be allowed. The reason is written by the assistant, and text in a log or a file can talk an assistant into asking. The request waits in Pierside for ten minutes. A new request's allow buttons react only after a moment, so a click meant for the previous question doesn't answer it, and after you answer, a message says what you decided. Pierside's own, extension and Kubernetes containers never match a request, even an allowed one.
 
-The assistant can't ask for **Allow everything**, for mounting host system folders, or to change how it is trusted or when it is asked; those you set yourself. Asking is available for connections you allow in Pierside, not for access tokens, and you can switch it off per connection with **The assistant may ask for more access**.
+The assistant can't ask for **Allow everything**, for mounting host system folders, or to change how it is trusted or when it is asked; those you set yourself. Asking is available for connections you allow in Pierside, not for access tokens, and you can switch it off per connection with **The assistant may ask for more access**. A connection left without any engine, for example after its engines were removed from Pierside, can still list the engines and ask for one.
 
 ### Scripts
 

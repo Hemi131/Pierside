@@ -25,6 +25,23 @@ export async function downloadFromBackend(path: string, filename: string): Promi
   saveBlob(await res.blob(), filename);
 }
 
+/**
+ * Start a download the host saves to disk while it streams (a volume backup of many GB, which a blob
+ * would hold in memory): the address is loaded in a hidden frame and the backend answers with
+ * `Content-Disposition: attachment`. `path` is a one-time link (`/downloads/<ticket>`), never one with
+ * the session token, since the host keeps the address in its download list. A frame, not a link: an
+ * error page then stays in the hidden frame instead of replacing Pierside's page.
+ */
+export async function streamDownload(path: string): Promise<void> {
+  const info = await getWsInfo();
+  document.getElementById("pierside-download-frame")?.remove(); // the previous one's download has long been handed over
+  const frame = document.createElement("iframe");
+  frame.id = "pierside-download-frame";
+  frame.style.display = "none";
+  frame.src = `http://localhost:${info.port}${path}`;
+  document.body.appendChild(frame);
+}
+
 export function saveBlob(blob: Blob, filename: string) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -40,7 +57,7 @@ export function saveBlob(blob: Blob, filename: string) {
  * XHR rather than fetch for upload progress. Sent as text/plain so the browser treats it as a simple
  * request (no CORS preflight); the backend reads the body as bytes regardless.
  */
-export async function uploadToBackend(path: string, file: Blob, onProgress?: (sent: number, total: number) => void): Promise<unknown> {
+export async function uploadToBackend(path: string, file: Blob, onProgress?: (sent: number, total: number) => void, signal?: AbortSignal): Promise<unknown> {
   const info = await getWsInfo();
   const token = (await host.token()) || info.token;
   const sep = path.includes("?") ? "&" : "?";
@@ -61,6 +78,9 @@ export async function uploadToBackend(path: string, file: Blob, onProgress?: (se
       reject(new ApiError(xhr.statusText || `Upload failed (${xhr.status})`, xhr.status));
     };
     xhr.onerror = () => reject(new Error("Upload failed: the backend isn't reachable"));
+    xhr.onabort = () => reject(new DOMException("Upload cancelled", "AbortError"));
+    if (signal?.aborted) return reject(new DOMException("Upload cancelled", "AbortError"));
+    signal?.addEventListener("abort", () => xhr.abort(), { once: true });
     xhr.send(file);
   });
 }

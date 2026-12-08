@@ -7,6 +7,8 @@ Messages (JSON, `type` field):
   {"type": "event", "event": {"type", "action", "id", "name", "detail"?, "exitCode"?}}  engine events
   {"type": "event", "event": {"type": "alert", "action": kind, "severity", "name", "id", "detail": text, "serviceId"?}}
       a problem found in those events or in the Swarm tasks (see alerts.py)
+  {"type": "event", "event": {"type": "imageUpdates", "action": "checked", "id": engine id}}
+      the image update check's result changed (GET /image-updates, services/imageupdates.py)
 """
 
 import asyncio
@@ -14,7 +16,7 @@ import logging
 import time
 from typing import Any
 
-from app.services import containers as containers_svc
+from app.services import containers as containers_svc, imageupdates
 from app.services.alerts import _timestamp, alerts, confirm
 from app.services.composereg import registry as composereg
 from app.services.docker_client import get_docker, query_json, stream_json_lines
@@ -28,6 +30,8 @@ STATS_INTERVAL_S = 2.0
 IDLE_SHUTDOWN_S = 10.0
 PODMAN_RECHECK_S = 60.0  # an unsupported Podman engine is asked again this rarely
 SWARM_WATCH_S = 30.0  # how often the Swarm tasks are looked at for ones that keep failing
+# Events after which the image update check looks again (locally; the registry's answers are kept).
+_IMAGE_ACTIONS = {"image": ("pull", "tag", "untag", "delete", "load", "import"), "container": ("start", "destroy")}
 _IGNORED_ACTIONS = ("exec_create", "exec_start", "exec_die", "top", "attach", "resize", "commit", "archive-path", "extract-to-dir")
 
 
@@ -106,6 +110,7 @@ class EngineHub:
             asyncio.create_task(self._refresh_loop(), name="hub-refresh"),
             asyncio.create_task(self._stats_broadcast_loop(), name="hub-stats"),
             asyncio.create_task(self._swarm_watch_loop(), name="hub-swarm-watch"),
+            asyncio.create_task(self._image_updates_loop(), name="hub-image-updates"),
         ]
 
     async def _stop_if_idle(self) -> None:
@@ -186,6 +191,8 @@ class EngineHub:
             asyncio.ensure_future(self._confirm(problem))
         elif problem:
             self._alert(problem)
+        if action in _IMAGE_ACTIONS.get(etype, ()):
+            imageupdates.poke()
         if etype == "container":
             containers_svc.invalidate(actor.get("ID"))
             self._dirty.set()
@@ -239,6 +246,28 @@ class EngineHub:
                 raise
             except Exception as e:
                 log.debug("swarm watch: %s", e)
+
+    async def _image_updates_loop(self) -> None:
+        """The active engine's image update check: once connected, then every RECHECK_S, and shortly
+        after an image was pulled / tagged or a container started / removed (imageupdates.poke)."""
+        wake = imageupdates.wake_event()
+        while not self.engine.get("ok"):
+            await asyncio.sleep(1)
+        await asyncio.sleep(imageupdates.DEBOUNCE_S)  # the container list first
+        while True:
+            wake.clear()
+            if self.engine.get("ok") and imageupdates.enabled():
+                try:
+                    await imageupdates.check_engine(engines.active_id, get_docker())
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.info("image update check: %s", e)
+            try:
+                await asyncio.wait_for(wake.wait(), imageupdates.RECHECK_S)
+            except asyncio.TimeoutError:
+                pass
+            await asyncio.sleep(imageupdates.DEBOUNCE_S)
 
     async def _refresh_loop(self) -> None:
         while True:

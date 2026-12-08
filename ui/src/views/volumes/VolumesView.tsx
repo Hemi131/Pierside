@@ -5,6 +5,7 @@ import {
   Checkbox,
   CircularProgress,
   Dialog,
+  Divider,
   DialogActions,
   DialogContent,
   DialogTitle,
@@ -37,6 +38,7 @@ import StorageOutlinedIcon from "@mui/icons-material/StorageOutlined";
 import FolderOpenOutlinedIcon from "@mui/icons-material/FolderOpenOutlined";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
+import SettingsBackupRestoreOutlinedIcon from "@mui/icons-material/SettingsBackupRestoreOutlined";
 import { api } from "../../api/ddclient";
 import { useResource } from "../../hooks/useResource";
 import { useColumnLayout } from "../../components/table/useColumnLayout";
@@ -47,6 +49,7 @@ import { RANCHER_WARNING, useFeedback } from "../../components/Feedback";
 import { copyText, formatBytes, relativeTime } from "../../utils/format";
 import { APP_VOLUME, isExtensionName } from "../../utils/extension";
 import type { Volume } from "./types";
+import { TRANSFER_ITEMS, useVolumeTransfers, type TransferKind } from "./VolumeTransferDialogs";
 
 type Filter = "all" | "used" | "unused";
 
@@ -126,11 +129,12 @@ function CreateDialog({ open, onClose, onCreated }: { open: boolean; onClose: ()
   );
 }
 
-function RowMenu({ v, onDelete }: { v: Volume; onDelete: () => void }) {
+function RowMenu({ v, onDelete, onTransfer }: { v: Volume; onDelete: () => void; onTransfer: (kind: TransferKind) => void }) {
   const { toast } = useFeedback();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const item = (label: string, icon: JSX.Element, fn: () => void, opts: { disabled?: boolean; danger?: boolean } = {}) => (
     <MenuItem
+      key={label}
       disabled={opts.disabled}
       onClick={() => {
         setAnchor(null);
@@ -151,6 +155,9 @@ function RowMenu({ v, onDelete }: { v: Volume; onDelete: () => void }) {
         {item("View stored data", <FolderOpenOutlinedIcon fontSize="small" />, () => navigate("volumes", v.name, "data"))}
         {item("View details", <InfoOutlinedIcon fontSize="small" />, () => navigate("volumes", v.name, "containers"))}
         {item("Copy name", <ContentCopyIcon fontSize="small" />, () => void copyText(v.name).then(() => toast("success", "Name copied", { keep: false })))}
+        <Divider />
+        {TRANSFER_ITEMS.map((t) => item(t.label, t.icon, () => onTransfer(t.kind), { disabled: v.protected }))}
+        <Divider />
         {item("Delete", <DeleteOutlineIcon fontSize="small" />, onDelete, { disabled: v.inUse, danger: true })}
       </Menu>
     </>
@@ -172,6 +179,10 @@ export function VolumesView() {
   const [sort, setSort] = usePersistentState<{ key: SortKey; dir: "asc" | "desc" }>("volumes.sort", { key: "name", dir: "asc" });
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [createOpen, setCreateOpen] = useState(false);
+  const transfers = useVolumeTransfers(() => {
+    void reload();
+    void sizes.reload();
+  });
   const layout = useColumnLayout("volumes", [
     { pos: 2, label: "Name" },
     { pos: 3, label: "In use", autoHide: 3 },
@@ -242,6 +253,9 @@ export function VolumesView() {
           <Stack direction="row" spacing={1}>
             <Button variant="outlined" startIcon={<DeleteSweepOutlinedIcon />} onClick={() => void prune()} disabled={unused.length === 0}>
               Prune
+            </Button>
+            <Button variant="outlined" startIcon={<SettingsBackupRestoreOutlinedIcon />} onClick={() => transfers.open("restore", null)}>
+              Restore
             </Button>
             <Button variant="contained" startIcon={<AddIcon />} onClick={() => setCreateOpen(true)}>
               Create
@@ -409,7 +423,7 @@ export function VolumesView() {
                       {size === undefined ? sizes.error ? "—" : <CircularProgress size={14} /> : size < 0 ? "N/A" : formatBytes(size)}
                     </TableCell>
                     <TableCell align="right" onClick={(e) => e.stopPropagation()} sx={{ py: 0, whiteSpace: "nowrap" }}>
-                      <RowMenu v={v} onDelete={() => void remove([v.name])} />
+                      <RowMenu v={v} onDelete={() => void remove([v.name])} onTransfer={(kind) => transfers.open(kind, v.name, size)} />
                       <Tooltip title={v.inUse ? "In use by a container" : "Delete"}>
                         <span>
                           <IconButton disabled={v.inUse} onClick={() => void remove([v.name])} aria-label={`Delete ${v.name}`}>
@@ -431,6 +445,7 @@ export function VolumesView() {
         </Typography>
       )}
       <CreateDialog open={createOpen} onClose={() => setCreateOpen(false)} onCreated={() => void reload()} />
+      {transfers.dialogs}
     </>
   );
 }

@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Alert, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, LinearProgress, Link, Stack, Switch, ToggleButton, ToggleButtonGroup, Tooltip, Typography } from "@mui/material";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import { api, openExternal } from "../api/ddclient";
+import { getImageUpdateSettings, setImageUpdateChecks } from "../api/imageUpdates";
 import { host } from "../host";
 import type { AutostartState, OwnEngineStatus } from "../host/types";
 import { copyText, formatBytes } from "../utils/format";
@@ -233,6 +234,16 @@ export function VersionFooter() {
       .then(setInfo)
       .catch((e) => toast("error", (e as Error).message));
 
+  const [imageChecks, setImageChecksState] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (open) void getImageUpdateSettings().then((r) => setImageChecksState(r.enabled), () => undefined);
+  }, [open]);
+  const setImageChecks = (on: boolean) =>
+    setImageUpdateChecks(on).then(
+      (r) => setImageChecksState(r.enabled),
+      (e) => toast("error", (e as Error).message),
+    );
+
   const commands = info?.commands.join("\n") ?? "";
 
   return (
@@ -298,6 +309,21 @@ export function VersionFooter() {
                   <Typography>Check for new versions</Typography>
                   <Typography variant="body2" color="text.secondary">
                     Once a day Pierside asks GitHub for the newest release number. Nothing about this installation is sent.
+                  </Typography>
+                </>
+              }
+            />
+          )}
+          {imageChecks !== null && (
+            <FormControlLabel
+              sx={{ mt: 2, alignItems: "flex-start" }}
+              control={<Switch size="small" checked={imageChecks} onChange={(e) => void setImageChecks(e.target.checked)} sx={{ mt: 0.25 }} />}
+              label={
+                <>
+                  <Typography>Check registries for newer images</Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    Every few hours Pierside asks the registries of your running containers' images (Docker Hub, ghcr.io, …) for the newest digest of their tags, without
+                    pulling, and shows Update next to the containers that have one. Only public images can be checked.
                   </Typography>
                 </>
               }

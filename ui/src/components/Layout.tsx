@@ -23,6 +23,7 @@ import { formatBytes } from "../utils/format";
 import { EngineFrame } from "./EngineColor";
 import { EngineAlerts } from "./EngineAlerts";
 import { ComposeDialogHost } from "./compose/ComposeDialog";
+import { ContainerUpdateHost } from "./ContainerUpdate";
 import { TerminalPanel } from "./terminal/TerminalPanel";
 import { ForwardDialogHost } from "./ForwardDialog";
 import { AccessPrompt } from "../views/access/AccessPrompt";
@@ -368,6 +369,7 @@ export function Layout({ route, children }: { route: string[]; children: ReactNo
       <NotificationsSync />
       <AlertSettingsDialog />
       <ComposeDialogHost />
+      <ContainerUpdateHost />
       <ForwardDialogHost />
       <AccessPrompt />
       <Box sx={{ display: "flex", flexDirection: "column", height: "100%", bgcolor: "background.default" }}>

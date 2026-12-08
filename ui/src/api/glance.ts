@@ -20,6 +20,8 @@ export interface GlanceEngine {
   polling: boolean;
   /** A watched engine whose connection keeps failing. */
   down: boolean;
+  /** An alert when a running container's image has a newer one in its registry. */
+  imageUpdateAlerts?: boolean;
   // The last snapshot (absent until the first one).
   updatedAt?: number;
   reachable?: boolean;
@@ -64,8 +66,11 @@ export interface Glance {
   engines: GlanceEngine[];
   /** Newest first. */
   recent: GlanceAlert[];
+  /** Image update checks are on (About); off: no image update alerts either. */
+  imageUpdateChecks?: boolean;
 }
 
 export const loadGlance = () => api.get<Glance>("/glance");
-export const saveGlanceSettings = (s: { interval?: number; watch?: Record<string, boolean> }) => api.put<Glance>("/glance/settings", s);
+export const saveGlanceSettings = (s: { interval?: number; watch?: Record<string, boolean>; imageUpdateAlerts?: Record<string, boolean> }) =>
+  api.put<Glance>("/glance/settings", s);
 export const refreshGlance = () => api.post<{ ok: boolean }>("/glance/refresh", {});

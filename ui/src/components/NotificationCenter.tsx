@@ -506,6 +506,7 @@ function muteLabel(key: string, items: Notification[], engineName: (id: string) 
   if (kind === "engine") return `Engine "${engineName(engine)}" (down / up)`;
   if (kind === "container") return `Container "${rest.join(":")}" on ${engineName(engine)}`;
   if (kind?.startsWith("server-")) return `${entry?.title ?? kind} on ${engineName(engine)}`;
+  if (kind === "image") return `Newer images of ${rest.join(":")} on ${engineName(engine)}`;
   return key;
 }
 

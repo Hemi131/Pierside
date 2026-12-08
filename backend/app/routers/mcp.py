@@ -44,6 +44,8 @@ def _instructions(p: Profile, session: str) -> str:
             several += " It also lists engines this connection may not use; " + (
                 "ask for one with request_access if the task needs it." if p.can_ask() else "the user can add one in Pierside under AI access."
             )
+    if not p.engine_ids():
+        several += " " + mcp_tools.no_engine_text(p)
     approval = ""
     if p.auth == "approval" and not approvals.session_ok(p, session):
         approval = (

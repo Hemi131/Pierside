@@ -41,6 +41,7 @@ from typing import Awaitable, Callable
 
 import aiodocker
 
+from app.services.alerts import _timestamp
 from app.services.composereg import registry as composereg
 from app.services.containers import CONFIG_FILES_LABEL, PROJECT_LABEL, SERVICE_LABEL, WORKDIR_LABEL
 from app.services.docker_client import STREAM_TIMEOUT
@@ -50,7 +51,7 @@ from app.services.fsbrowse import exit_code
 from app.services import hostenv
 from app.services.helper import HELPER_IMAGE, HELPER_LABEL
 from app.services.hub import cpu_percent, mem_usage
-from app.services.mcp_access import ACTIONS, REFUSAL_PAUSE_S, Profile, approvals, name_allowed, path_allowed
+from app.services.mcp_access import ACTIONS, REFUSAL_PAUSE_S, Profile, approvals, children_allowed, name_allowed, path_allowed, tree_allowed
 from app.services.runcmd import docker_run_command
 
 log = logging.getLogger("pierside.mcp")
@@ -101,6 +102,15 @@ class Ctx:
     docker: aiodocker.Docker | None  # None for tools that aren't about one engine (NO_ENGINE)
     session: str = ""  # the assistant session's id (approval-mode connections)
     row: dict | None = None  # the call's activity row (mcp_access.begin), for a tool that waits for the user
+    # time.monotonic() by which the call must answer (mcp_invoke.CALL_S, below the stdio bridge's limit);
+    # None = no limit of its own (a check outside a call)
+    deadline: float | None = None
+
+    def left(self, reserve: float = 0) -> float:
+        """Seconds a tool may still wait before it must answer, keeping `reserve` for what comes after."""
+        if self.deadline is None:
+            return float("inf")
+        return max(0.0, self.deadline - time.monotonic() - reserve)
 
     async def get(self, path: str, **params) -> object:
         return await self.docker._query_json(path, params=params or None)
@@ -395,19 +405,20 @@ def _text(args: dict, key: str, required: bool = True) -> str:
     return value.strip()
 
 
+def _command_words(args: dict, key: str = "command") -> list[str]:
+    """A command line split like a shell would; a quoting mistake is the caller's, not Pierside's."""
+    try:
+        return shlex.split(_text(args, key))
+    except ValueError as e:
+        raise ToolError(f"Can't read `{key}` as a command line ({str(e).lower()}); check its quotes, or escape a quote inside one") from None
+
+
 def _name(c: dict) -> str:
     return (c.get("Names") or ["/"])[0].lstrip("/")
 
 
 def _protected_labels(labels: dict | None, name: str = "") -> bool:
-    labels = labels or {}
-    return (
-        any(k.startswith("com.pierside.") for k in labels)
-        or hostenv.is_extension_project(labels.get(PROJECT_LABEL))
-        or hostenv.EXTENSION_LABEL in labels
-        or hostenv.is_kubernetes(labels)
-        or _never_shared_name(name)
-    )
+    return hostenv.is_protected(labels, name) or _never_shared_name(name)
 
 
 # Names that _protected_labels refuses by the name alone (others, e.g. Pierside's helpers, are known
@@ -628,8 +639,62 @@ async def _exit_code(exe, seconds: float = 10.0) -> int | None:
     return await exit_code(exe, seconds)
 
 
+# MCP's helpers (`helper=mcp`) end by themselves (AutoRemove), so nothing sweeps them, except one created
+# but never started: Pierside lost the engine between the create and the start. Docker calls that state
+# `created` (a container that ran once is running / exited, never created again). Such a helper runs
+# nothing; it is removed once older than UNSTARTED_AGE_S, which no install's own helper (another
+# install's on a shared server too) spends between its create and its start. The age is measured by
+# the engine's own clock (`/info` SystemTime against `Created`), never the backend's: a server whose
+# clock is behind would make a helper just created look old and lose it before its start. Checked when
+# a helper is made, at most every SWEEP_EVERY_S per engine, in the background.
+UNSTARTED_AGE_S = 600
+SWEEP_EVERY_S = 600
+_swept: dict[str, float] = {}  # engine id -> time.monotonic() of the last sweep
+_sweeps: set[asyncio.Task] = set()
+
+
+async def _sweep_unstarted(cx: Ctx) -> int:
+    """Remove the engine's never-started MCP helpers older than UNSTARTED_AGE_S; how many went."""
+    # The engine's time, not ours; without it nothing goes (a missed sweep costs nothing, a wrong
+    # guess would remove a helper about to start).
+    now = _timestamp((await cx.get("info")).get("SystemTime"))
+    if now is None:
+        return 0
+    filters = json.dumps({"label": [f"{HELPER_LABEL}=mcp"], "status": ["created"]})
+    removed = 0
+    for c in await cx.get("containers/json", all="1", filters=filters):
+        if now - (c.get("Created") or 0) < UNSTARTED_AGE_S:
+            continue
+        try:
+            await cx.docker._query_json(f"containers/{c['Id']}", method="DELETE", params={"force": "true"})
+            removed += 1
+        except aiodocker.DockerError:
+            pass  # gone meanwhile
+    return removed
+
+
+def _sweep_later(cx: Ctx) -> None:
+    now = time.monotonic()
+    if now - _swept.get(cx.engine, -SWEEP_EVERY_S) < SWEEP_EVERY_S:
+        return
+    _swept[cx.engine] = now
+
+    async def sweep():
+        try:
+            if n := await _sweep_unstarted(cx):
+                log.info("removed %d never-started MCP helper(s) on engine %s", n, cx.engine)
+        except (aiodocker.DockerError, OSError, asyncio.TimeoutError) as e:
+            log.warning("couldn't check for never-started MCP helpers on engine %s: %s", cx.engine, e)
+
+    task = _in_background(cx, sweep())
+    _sweeps.add(task)
+    task.add_done_callback(_sweeps.discard)
+
+
 async def _ensure_helper_image(cx: Ctx) -> None:
-    """The helper image on the call's own engine (helper._ensure_image works on the UI's active one)."""
+    """The helper image on the call's own engine (helper._ensure_image works on the UI's active one).
+    Every MCP helper is made right after this, so it also starts the sweep of never-started ones."""
+    _sweep_later(cx)
     try:
         await cx.get(f"images/{HELPER_IMAGE}/json")
     except aiodocker.DockerError as e:
@@ -678,7 +743,11 @@ grow; sig KILL; sleep 0.2
 '''
 
 
-STOP_EXEC_TIMEOUT_S = 60  # all of _stop_exec: a helper image pull, create, start and the script
+# All of stopping one command (_exec_raw): every _stop_exec round (a helper image pull, create, start
+# and the script), the waits for its last output and the helper's removal. run_command keeps this much
+# (+ a moment) of the call's time, so the answer still arrives before the bridge gives up.
+STOP_EXEC_TIMEOUT_S = 60
+REMOVE_WAIT_S = 8  # of a _stop_exec's time, kept for removing its helper (`stop` t=5, then DELETE)
 _KILL_TREE_SCAN = False  # tests: find children through /proc/*/stat, as on a kernel without task/*/children
 
 
@@ -695,11 +764,15 @@ async def _remove_stopper(cx: Ctx, hid: str) -> None:
         pass
 
 
-async def _stop_exec(cx: Ctx, cid: str, exe, after_end: bool = False) -> bool | None:
+async def _stop_exec(cx: Ctx, cid: str, exe, after_end: bool = False, within: float = STOP_EXEC_TIMEOUT_S) -> bool | None:
     """Stop an exec's process and everything it started that stayed in its session (run_command past
     its time or output limit). True when nothing of it runs any more; None when it had already ended by
     itself; False when it couldn't be stopped (or that isn't known). `after_end`: the exec's own process
-    has ended but what it started still holds its output: stop those (by its session), not None."""
+    has ended but what it started still holds its output: stop those (by its session), not None.
+    Returns within `within` seconds, removing the helper included; a removal that takes longer goes on
+    in the background."""
+    end = time.monotonic() + within
+    work = max(0.0, within - REMOVE_WAIT_S)
     hid = None
 
     async def run() -> bool | None:
@@ -718,6 +791,10 @@ async def _stop_exec(cx: Ctx, cid: str, exe, after_end: bool = False) -> bool | 
             "Labels": {HELPER_LABEL: "mcp"},
             "NetworkDisabled": True,
             "HostConfig": {
+                # The script always ends by itself, so the engine removes the helper even when the backend
+                # loses the engine meanwhile. One created but never started (lost exactly between create
+                # and start) runs nothing and goes with the next sweep (_sweep_unstarted).
+                "AutoRemove": True,
                 "PidMode": "host",
                 "UsernsMode": "host",  # an engine with userns-remap refuses PidMode host without it
                 "NetworkMode": "none",
@@ -729,20 +806,26 @@ async def _stop_exec(cx: Ctx, cid: str, exe, after_end: bool = False) -> bool | 
             },
         }
         hid = (await cx.post("containers/create", config))["Id"]
-        await cx.post(f"containers/{hid}/start")
-        result = await cx.post(f"containers/{hid}/wait")
+        # The wait is opened before the start: the engine registers it and sends the headers at once
+        # (API >= 1.30), so a script that ends at once can't be removed (AutoRemove) before the wait
+        # arrives, which would be a 404 instead of its exit code.
+        async with cx.docker._query(f"containers/{hid}/wait", method="POST", params={"condition": "next-exit"}, timeout=max(1.0, end - REMOVE_WAIT_S - time.monotonic())) as resp:
+            await cx.post(f"containers/{hid}/start")
+            result = await resp.json()
         return (result or {}).get("StatusCode") == 0
 
     try:
-        return await asyncio.wait_for(run(), STOP_EXEC_TIMEOUT_S)
+        return await asyncio.wait_for(run(), work)
     except (aiodocker.DockerError, asyncio.TimeoutError, OSError) as e:
         log.warning("couldn't stop exec %s: %s", getattr(exe, "id", "?")[:12], e)
         return False
     finally:
         if hid:
-            # Shielded: also when this call is cancelled, the helper is stopped (so the tree isn't
-            # left frozen) and removed.
-            await asyncio.shield(_remove_stopper(cx, hid))
+            # A task of its own: also when this call is cancelled or its time is up, the helper is
+            # stopped (so the tree isn't left frozen) and removed. After a normal end AutoRemove
+            # already took it (404s ignored).
+            removal = _in_background(cx, _remove_stopper(cx, hid))
+            await asyncio.wait({removal}, timeout=max(0.0, end - time.monotonic()))
 
 
 async def _exec_cut(cx: Ctx, cid: str, cmd: list[str], timeout: float = EXEC_TIMEOUT_S, user: str = "", workdir: str | None = None, limit: int = EXEC_READ_BYTES, stop: bool = False, privileged: bool = False, env: list[str] | None = None, stdin: bytes | None = None) -> tuple[int | None, str, str, bool, bool | None]:
@@ -757,12 +840,18 @@ async def _exec_cut(cx: Ctx, cid: str, cmd: list[str], timeout: float = EXEC_TIM
     return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), cut, stopped
 
 
-def _raise_timeout(timeout: float, stop: bool, stopped: bool | None, out: bytearray, err: bytearray, held: bool = False, released: bool = False) -> None:
+def _raise_timeout(timeout: float, stop: bool, stopped: bool | None, out: bytearray, err: bytearray, held: bool = False, released: bool = False, cleared: bool | None = None) -> None:
     """`held`: the command had ended but what it started kept its output open; `released`: stopping
-    those (by its session, _stop_exec after_end) closed it."""
+    those (by its session, _stop_exec after_end) closed it; `cleared`: what that stop returned (False:
+    it failed, or there was no time left for it)."""
     message = f"The command didn't finish within {int(timeout)} seconds. "
     if held and released:
         message += "The command itself had ended, but programs it started in the background held its output open; they were stopped."
+    elif held and stop and cleared is False:
+        message += (
+            "The command itself had ended, but programs it started in the background still hold its output open. "
+            "Pierside couldn't stop them: they may still be running inside the container."
+        )
     elif held:
         message += (
             "The command itself had ended, but programs it started in the background still hold its output open. "
@@ -812,33 +901,40 @@ async def _exec_raw(cx: Ctx, cid: str, cmd: list[str], timeout: float = EXEC_TIM
                     return
 
     deadline = time.monotonic() + timeout
+    stop_end = 0.0
+
+    def stop_left() -> float:
+        # All of the stopping shares one STOP_EXEC_TIMEOUT_S (run_command keeps that much of its time)
+        return max(0.0, stop_end - time.monotonic())
+
     task = asyncio.ensure_future(pump())
     try:
         done, _ = await asyncio.wait({task}, timeout=timeout)
         if done:
             task.result()  # its error, if any
         else:
+            stop_end = time.monotonic() + STOP_EXEC_TIMEOUT_S
             # The stream stays open while it is stopped: a command that ends by itself just as the limit
             # is reached (_stop_exec: None) may still have output on its way. That is read to the end,
             # and the command is then one that finished, with its own exit code.
-            stopped = await _stop_exec(cx, cid, exe) if stop else False
+            stopped = await _stop_exec(cx, cid, exe, within=stop_left()) if stop else False
             if stopped is None:
                 try:
-                    await asyncio.wait_for(asyncio.shield(task), 2)
+                    await asyncio.wait_for(asyncio.shield(task), min(2.0, stop_left()))
                 except (asyncio.TimeoutError, Exception):
                     pass
-            held, released = stop and stopped is None and not task.done(), False
+            held, released, cleared = stop and stopped is None and not task.done(), False, None
             if held:
                 # Ended, yet its output is still open after the wait: something it started holds it.
                 # Stop that by the command's session; the output closing tells whether that was all.
-                await _stop_exec(cx, cid, exe, after_end=True)
+                cleared = await _stop_exec(cx, cid, exe, after_end=True, within=stop_left()) if stop_left() >= 1 else False
                 try:
-                    await asyncio.wait_for(asyncio.shield(task), 2)
+                    await asyncio.wait_for(asyncio.shield(task), min(2.0, stop_left()))
                 except (asyncio.TimeoutError, Exception):
                     pass
                 released = task.done()
             if held or not (stopped is None and task.done() and not task.cancelled() and task.exception() is None):
-                _raise_timeout(timeout, stop, stopped, out, err, held=held, released=released)
+                _raise_timeout(timeout, stop, stopped, out, err, held=held, released=released, cleared=cleared)
     finally:
         if not task.done():  # timed out, or this call cancelled: the stream goes
             task.cancel()
@@ -851,7 +947,7 @@ async def _exec_raw(cx: Ctx, cid: str, cmd: list[str], timeout: float = EXEC_TIM
         info = await exe.inspect()
         code = None if info.get("Running") or info.get("ExitCode") is None else info["ExitCode"]
         if stop and info.get("Running"):
-            stopped = await _stop_exec(cx, cid, exe)
+            stopped = await _stop_exec(cx, cid, exe, within=STOP_EXEC_TIMEOUT_S)
             if stopped is None:  # ended by itself meanwhile: its exit code is its own
                 code = await _exit_code(exe, 1.5)
             else:
@@ -940,10 +1036,17 @@ def _can_read(cx: Ctx, path: str) -> None:
 
 
 def _can_list(cx: Ctx, path: str) -> None:
-    # A folder may be listed, searched or deleted when everything directly inside it is allowed.
+    # A folder may be listed or searched when one pattern allows every name directly inside it.
     patterns = cx.profile.file_patterns()
-    if not path_allowed(path.rstrip("/") + "/x", patterns):
-        raise Denied(f"{path} is outside the folders this connection may use ({', '.join(patterns) or 'none are set'})")
+    if not children_allowed(path, patterns):
+        raise Denied(f"{path} is outside the folders this connection may use ({', '.join(patterns) or 'none are set'}); listing a folder needs a pattern that allows every name in it, e.g. {path.rstrip('/')}/*")
+
+
+def _can_walk(cx: Ctx, path: str) -> None:
+    # A whole folder may be deleted or changed (chmod -R) when one pattern allows everything below it, at any depth.
+    patterns = cx.profile.file_patterns()
+    if not tree_allowed(path, patterns):
+        raise Denied(f"Not everything below {path} is a path this connection may use ({', '.join(patterns) or 'none are set'}); deleting or changing a whole folder needs a pattern that allows everything below it, e.g. {path.rstrip('/')}/**")
 
 
 async def _stat(cx: Ctx, cid: str, path: str) -> dict | None:
@@ -1330,6 +1433,7 @@ _ACTION_TEXT = {
         sessionGrantsWithdrawn=_opt(_S),
         hostSystemMounts=_S,
         engines=_arr(_obj(engine=_S, id=_S)),
+        noEngine=_opt(_S),
         containers={"anyOf": [_S, _obj(composeProjects=_strs(), containerNames=_strs(), patterns=_S)]},
         neverShared=_S,
         permissions=_MAP,
@@ -1353,6 +1457,8 @@ async def connection_info(cx: Ctx, args: dict) -> Out:
         "moreAccess": "ask with request_access; the user answers in Pierside" if p.can_ask() else "can't be asked for here; the user changes the connection in Pierside under AI access",
         "allowedForThisSessionOnly": grant or None,
     }
+    if not p.engine_ids():
+        data["noEngine"] = no_engine_text(p)
     if cx.session and approvals.withdrawn(cx.session):
         data["sessionGrantsWithdrawn"] = "What the user allowed for this session only was withdrawn when they changed the connection; ask again with request_access if the task still needs it"
     return Out(
@@ -1533,6 +1639,13 @@ async def list_engines(cx: Ctx, args: dict) -> Out:
         if engine_id not in allowed:
             rows.append({"engine": engine_name(engine_id), "id": engine_id, "type": "local" if engine_id == LOCAL_ID else "ssh", "allowed": False, "access": engine_no_permission(cx.profile, engine_id)})
     return _json_out({"engines": rows}, "engines")
+
+
+def no_engine_text(p: Profile) -> str:
+    """What the assistant is told when the connection has no engine (left): how it gets one."""
+    if p.can_ask():
+        return "This connection has no engine yet: call list_engines and ask for one with request_access."
+    return "This connection has no engine; the user can add one in Pierside under AI access."
 
 
 def engine_no_permission(p: Profile, engine_id: str, named: bool = False) -> str:
@@ -2131,7 +2244,7 @@ async def run_container(cx: Ctx, args: dict) -> Out:
     config: dict = {"Image": image, "Env": [], "ExposedPorts": {}, "Labels": {RUN_LABEL: "run"}, "HostConfig": {"PortBindings": {}, "Binds": []}}
     host_sources: list[str] = []
     if args.get("command"):
-        config["Cmd"] = shlex.split(_text(args, "command"))
+        config["Cmd"] = _command_words(args)
     env = args.get("env") or {}
     if not isinstance(env, dict):
         raise ToolError("env must be an object of names and values")
@@ -2226,13 +2339,26 @@ async def run_command(cx: Ctx, args: dict) -> Out:
     if user and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?", user):
         raise ToolError("user must be a name or uid, optionally with :group")
     workdir = _norm_path(args["workdir"]) if args.get("workdir") else None
-    timeout = _int(args, "timeout_seconds", EXEC_TIMEOUT_S, 1, 120)
+    asked = _int(args, "timeout_seconds", EXEC_TIMEOUT_S, 1, 120)
+    # The call must answer before the bridge gives up: time spent waiting for the user comes off the
+    # command's own, keeping room to stop it: all of that (every _stop_exec round, the helper's removal)
+    # takes at most STOP_EXEC_TIMEOUT_S, the moment more covers reading its exit code.
+    timeout = max(1, int(min(asked, cx.left(STOP_EXEC_TIMEOUT_S + 5))))
+    shortened = (
+        f"Its time limit was shortened to {timeout} of the {asked} seconds asked for, because the call had waited for the user and must still answer in time."
+        if timeout < asked
+        else ""
+    )
     if c.get("State") != "running":
         raise ToolError("The container isn't running")
     try:
         code, out, err, cut, stopped = await _exec_cut(cx, c["Id"], ["sh", "-c", command], timeout, user, workdir, stop=True)
     except aiodocker.DockerError as e:
         raise ToolError(f"Can't run this in the container (no shell, or an unknown user or folder): {e.message}")
+    except ToolError as e:
+        if shortened and str(e).startswith("The command didn't finish within"):
+            raise ToolError(f"{e} {shortened}") from e
+        raise
     # Output that didn't fit: normally its end matters most (errors, results), so the start goes; when
     # reading stopped at the limit, the end was never read and the start is what there is.
     err_kept, err_omitted = _bounded_text(err, RESULT_CHARS // 4, keep_end=not cut)
@@ -2259,6 +2385,8 @@ async def run_command(cx: Ctx, args: dict) -> Out:
         data["truncated"] = _truncated("output", "newest", out_omitted + err_omitted, f"the first {out_omitted + err_omitted} characters of the output are left out (only its end is shown); redirect it to a file and read that, or print less")
     if code is None and not cut:  # the output ended, but Docker didn't record how in time
         data["note"] = "The command's output ended, but the engine didn't report its exit code in time (it may be slow); the exit code isn't known. Don't take that for a failure, and don't run it again just for the code."
+    if shortened:
+        data["note"] = f"{data['note']} {shortened}" if "note" in data else shortened
     parts = [f"exit code {code}" if code is not None else "exit code unknown"] + ([data["note"]] if "note" in data else [])
     if out_kept:
         parts.append("stdout:\n" + out_kept.rstrip("\n"))
@@ -3008,7 +3136,7 @@ async def delete_path(cx: Ctx, args: dict) -> Out:
     if stat is None:
         raise ToolError(f"{path} doesn't exist")
     if stat["mode"] & MODE_DIR and not stat.get("linkTarget"):
-        _can_list(cx, path)
+        _can_walk(cx, path)
     marker = f"@@DELETED-{secrets.token_hex(8)}"
     # As the container's own user, as before: no rights it didn't have.
     status, _code, out, err = await _write_script(cx, c, _DELETE, [parent, name, path, marker], f"delete {path}", timeout=WRITE_TREE_TIMEOUT_S)
@@ -3042,7 +3170,7 @@ async def change_permissions(cx: Ctx, args: dict) -> Out:
     stat = await _no_symlinks(cx, c["Id"], path)
     recursive = bool(args.get("recursive"))
     if recursive and stat["mode"] & MODE_DIR:
-        _can_list(cx, path)
+        _can_walk(cx, path)
     parent, name = posixpath.split(path)
     if not name:  # "/": its own parent, entered as "."
         parent, name = "/", "."
@@ -3411,6 +3539,22 @@ async def inspect_image(cx: Ctx, args: dict) -> Out:
 _pulls: dict[str, asyncio.Task] = {}
 
 
+def _in_background(cx: Ctx, coro) -> asyncio.Task:
+    """Run work that may outlive the call (a pull, a Compose run) holding the call's engine client, so
+    that another call's failure or the pool's idle close doesn't cut it off (EngineClients.hold)."""
+    from app.services.mcp_access import clients
+
+    held = clients.hold(cx.docker)
+
+    async def run():
+        try:
+            return await coro
+        finally:
+            await asyncio.shield(clients.release(held))
+
+    return asyncio.ensure_future(run())
+
+
 @tool(
     "pull_image",
     "imagepull",
@@ -3444,9 +3588,15 @@ async def pull_image(cx: Ctx, args: dict) -> Out:
 
     task = _pulls.get(key)
     if task is None or task.done():
-        task = asyncio.ensure_future(pull())
+        task = _in_background(cx, pull())
         _pulls[key] = task
-    done, _pending = await asyncio.wait({task}, timeout=PULL_WAIT_S)
+
+        def ended(t: asyncio.Task) -> None:
+            if not t.cancelled():
+                t.exception()  # read, so that a pull nobody asks about again isn't reported as unread
+
+        task.add_done_callback(ended)
+    done, _pending = await asyncio.wait({task}, timeout=min(PULL_WAIT_S, cx.left()))
     if not done:
         return Out({"image": ref, "done": False, "status": state["status"]}, f"Still pulling {ref} in the background (last status: {state['status']}). Check list_images in a while.")
     _pulls.pop(key, None)
@@ -3589,7 +3739,7 @@ async def scan_image(cx: Ctx, args: dict) -> Out:
     image_id, shown = await _image_for_scan(cx, args)
     # A job of its own connection, like the UI's: it outlives this call and shows in the Images list.
     job = scanjobs.start(cx.engine, scanjobs.engine_name(cx.engine), image_id, shown)
-    job = await scanjobs.wait(job["id"], SCAN_WAIT_S) or job
+    job = await scanjobs.wait(job["id"], min(SCAN_WAIT_S, cx.left())) or job
     data = {"image": shown, "id": image_id.removeprefix("sha256:")[:12], "done": job["state"] == "done", "phase": job["phase"], "counts": None, "fixable": None}
     if job["state"] == "error":
         raise ToolError(f"The scan failed: {job['error']}")
@@ -4139,55 +4289,28 @@ async def list_swarm_secrets(cx: Ctx, args: dict) -> Out:
     out=_obj(container=_S, image=_S, id=_S, state=_null(_S)),
 )
 async def recreate_container(cx: Ctx, args: dict) -> Out:
+    from app.services.recreate import RecreateError, SWARM_TASK_LABEL, recreate
+
     c = await _resolve(cx, args.get("container"))
     info = await cx.get(f"containers/{c['Id']}/json")
-    config, host = dict(info.get("Config") or {}), dict(info.get("HostConfig") or {})
-    if (config.get("Labels") or {}).get("com.docker.swarm.task.id"):
+    config = info.get("Config") or {}
+    if (config.get("Labels") or {}).get(SWARM_TASK_LABEL):
         raise ToolError("This container is a Swarm task; Swarm recreates those itself. Use restart_service instead.")
     name, image = info["Name"].lstrip("/"), config.get("Image")
-    was_running = (info.get("State") or {}).get("Running")
     if args.get("pull"):
         if not cx.profile.allows("imagepull"):
             raise Denied("pull=true needs the Pull images permission, which the user hasn't allowed for this connection")
-        await pull_image(cx, {"image": image})
-    if config.get("Hostname") == info["Id"][:12]:
-        config.pop("Hostname", None)  # the default (the container id); the new one gets its own
-    networks = (info.get("NetworkSettings") or {}).get("Networks") or {}
-
-    def endpoint(net: dict) -> dict:
-        aliases = [a for a in net.get("Aliases") or [] if a != info["Id"][:12]]
-        return {"Aliases": aliases, "IPAMConfig": net.get("IPAMConfig"), "Links": net.get("Links"), "DriverOpts": net.get("DriverOpts")}
-
-    first = host.get("NetworkMode") if host.get("NetworkMode") in networks else next(iter(networks), None)
-    body = {**config, "HostConfig": host}
-    if first and not str(host.get("NetworkMode", "")).startswith(("container:", "host", "none")):
-        body["NetworkingConfig"] = {"EndpointsConfig": {first: endpoint(networks[first])}}
-    parked = f"{name}_replaced_{int(time.time())}"
-    if was_running:
-        await cx.post(f"containers/{c['Id']}/stop")
-    await cx.post(f"containers/{c['Id']}/rename", name=parked)
-    new_id = None
+        pulled = await pull_image(cx, {"image": image})
+        if not pulled.data["done"]:
+            # Recreating now would use the image the container already has.
+            raise ToolError(f"{image} is still being pulled in the background (last status: {pulled.data['status']}); nothing was recreated. Call recreate_container again once the pull is done.")
     try:
-        new_id = (await cx.post("containers/create", body, name=name))["Id"]
-        for net, settings in networks.items():
-            if net != first and "NetworkingConfig" in body:
-                async with cx.docker._query(f"networks/{net}/connect", method="POST", data=json.dumps({"Container": new_id, "EndpointConfig": endpoint(settings)}), headers={"Content-Type": "application/json"}) as resp:
-                    await resp.read()
-        if was_running:
-            await cx.post(f"containers/{new_id}/start")
-    except Exception as e:
-        # Put things back as they were.
-        if new_id:
-            try:
-                await cx.docker._query_json(f"containers/{new_id}", method="DELETE", params={"force": "true"})
-            except aiodocker.DockerError:
-                pass
-        await cx.post(f"containers/{c['Id']}/rename", name=name)
-        if was_running:
-            await cx.post(f"containers/{c['Id']}/start")
-        message = e.message if isinstance(e, aiodocker.DockerError) else str(e)
-        raise ToolError(f"The new container couldn't be {'started' if new_id else 'created'} ({message}); the old one was put back.")
-    await cx.docker._query_json(f"containers/{c['Id']}", method="DELETE", params={"force": "true"})
+        new_id = await recreate(cx.docker, info)
+    except RecreateError as e:
+        raise ToolError(str(e))
+    from app.services import imageupdates
+
+    imageupdates.recreated(cx.engine, image)
     state = ((await cx.get(f"containers/{new_id}/json")).get("State") or {}).get("Status")
     return Out({"container": name, "image": image, "id": new_id[:12], "state": state}, f"{name} recreated from {image} (new id {new_id[:12]}, state {state})")
 
@@ -4222,7 +4345,9 @@ async def _on_host_raw(cx: Ctx, command: str, timeout: float) -> tuple[int, byte
     (file contents, so _text_out can tell whether they are valid UTF-8), stderr as text."""
     from app.services.mcp_access import clients
 
-    conn = await clients.ssh(cx.engine)
+    # The SSH connection of the client this call (or its Compose run left going) holds, so a drop after
+    # another call's failure only retires it instead of cutting the command off.
+    conn = await clients.ssh(cx.engine, cx.docker)
     proc = await conn.create_process(command, encoding=None)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
@@ -4259,7 +4384,7 @@ async def _compose(cx: Ctx, meta: dict, args: list[str], timeout: float = COMPOS
 
 
 COMPOSE_OUTPUT_CHARS = 6000  # about this much of the end of `docker compose up / down` output is returned (measured as JSON)
-_COMPOSE_RUN = _obj(project=_S, message=_S, output=_S, truncated=_TRUNCATED)
+_COMPOSE_RUN = _obj(project=_S, message=_S, output=_S, running=_opt(_B), truncated=_TRUNCATED)
 
 
 def _compose_result(code: int, out: str, err: str, project: str, done: str) -> Out:
@@ -4271,6 +4396,46 @@ def _compose_result(code: int, out: str, err: str, project: str, done: str) -> O
     if omitted:
         data["truncated"] = _truncated("output", "newest", omitted, f"the first {omitted} characters of Compose's output are left out")
     return Out(data, _noted(f"{done}\n{kept}".strip(), data))
+
+
+# Compose up / down runs per engine:project: (its arguments, the run). A run outlives the call that
+# started it when the call must answer first (Ctx.left); it ends by COMPOSE_TIMEOUT_S on its own.
+# _in_background holds cx.docker's client, and _on_host runs over that client's own SSH connection.
+_composes: dict[str, tuple[tuple[str, ...], asyncio.Task]] = {}
+
+
+async def _compose_run(cx: Ctx, meta: dict, args: list[str], done: str) -> Out:
+    """`docker compose <args>` for compose_up / compose_down. A call while the project's run is still
+    going waits for that run when it asks for the same, and is refused otherwise."""
+    key = f"{cx.engine}:{meta['name']}"
+    running = _composes.get(key)
+    if running is not None and not running[1].done():
+        if running[0] != tuple(args):
+            raise ToolError(
+                f"A Compose run for {meta['name']} (docker compose {' '.join(running[0])}) is still going on the server; "
+                "wait until it ends (project_details shows the project's state), then try again"
+            )
+        task = running[1]
+    else:
+        task = _in_background(cx, _compose(cx, meta, args))
+        _composes[key] = (tuple(args), task)
+
+        def ended(t: asyncio.Task) -> None:
+            if _composes.get(key, (None, None))[1] is t:
+                _composes.pop(key)
+            if not t.cancelled():
+                t.exception()  # read, so that a run nobody waits for any more isn't reported as unread
+
+        task.add_done_callback(ended)
+    await asyncio.wait({task}, timeout=min(COMPOSE_TIMEOUT_S + 10, cx.left()))
+    if not task.done():
+        data = {"project": meta["name"], "message": f"docker compose {args[0]} is still running on the server.", "output": "", "running": True}
+        return Out(
+            data,
+            f"docker compose {args[0]} for {meta['name']} is still running on the server; this call had to answer before it ended. "
+            "Check project_details or list_containers in a while; calling this tool again with the same arguments waits for the same run.",
+        )
+    return _compose_result(*task.result(), meta["name"], done)
 
 
 _START_LINE = {"type": "integer", "description": "First line to return (default 1); see `truncated.next` when an answer stops early"}
@@ -4503,7 +4668,7 @@ async def compose_up(cx: Ctx, args: dict) -> Out:
     for key, flag in (("build", "--build"), ("force_recreate", "--force-recreate"), ("remove_orphans", "--remove-orphans")):
         if args.get(key):
             flags.append(flag)
-    return _compose_result(*await _compose(cx, meta, [*flags, *services]), meta["name"], f"Project {meta['name']} is up.")
+    return await _compose_run(cx, meta, [*flags, *services], f"Project {meta['name']} is up.")
 
 
 @tool(
@@ -4519,7 +4684,7 @@ async def compose_down(cx: Ctx, args: dict) -> Out:
     meta = await _project_meta(cx, args.get("project"))
     _only_remote(cx, meta, "run Compose")
     flags = ["down"] + (["-v"] if args.get("volumes") else []) + (["--remove-orphans"] if args.get("remove_orphans") else [])
-    return _compose_result(*await _compose(cx, meta, flags), meta["name"], f"Project {meta['name']} is down.")
+    return await _compose_run(cx, meta, flags, f"Project {meta['name']} is down.")
 
 
 # ---- create volumes and networks ---------------------------------------------------------------------
@@ -4590,6 +4755,11 @@ async def delete_image(cx: Ctx, args: dict) -> Out:
         raise
     if _protected_labels((info.get("Config") or {}).get("Labels"), ""):
         raise Denied(f"That image belongs to a {hostenv.extension_host()} extension")
+    tags = [t for t in info.get("RepoTags") or [] if t != "<none>:<none>"]
+    named = {_image_name(t): t for t in tags}.get(_image_name(ref))
+    # A tag of the image is only untagged while the image has others; an id or digest removes it all.
+    if (_system_tag(named) if named else any(_system_tag(t) for t in tags)):
+        raise Denied("That image belongs to Kubernetes / Rancher Desktop (system image) and is never deleted")
     result = await cx.docker._query_json(f"images/{ref}", method="DELETE", params={"force": "true" if args.get("force") else "false"})
     done = sorted({"untagged" if "Untagged" in r else "deleted" for r in result}) if result else ["deleted"]
     return Out({"image": ref, "result": done}, f"{ref}: " + ", ".join(done) if result else f"{ref} deleted")
@@ -4640,6 +4810,18 @@ async def _prune_plan(cx: Ctx, what, everything: bool) -> list[tuple[str, str]]:
 _SYSTEM_IMAGES = hostenv.PROTECTED_IMAGE_PREFIXES
 
 
+def _system_tag(tag: str) -> bool:
+    return tag.removeprefix("docker.io/").startswith(_SYSTEM_IMAGES)
+
+
+def _image_name(ref: str) -> str:
+    """A reference as the engine lists it in RepoTags: no docker.io/ or library/, :latest when untagged."""
+    ref = ref.removeprefix("docker.io/").removeprefix("library/")
+    if "@" not in ref and ":" not in ref.rsplit("/", 1)[-1]:
+        ref += ":latest"
+    return ref
+
+
 async def _image_prune_plan(cx: Ctx, everything: bool) -> list[dict]:
     return await image_prune_plan(cx.get, everything)
 
@@ -4670,7 +4852,7 @@ async def image_prune_plan(get, everything: bool) -> list[dict]:
         entry = {"id": short, "fullId": i["Id"], "tags": tags, "remove": [], "kept": [], "size": i.get("Size")}
         if tags and not everything:
             continue
-        if _protected_labels(i.get("Labels"), "") or any(t.removeprefix("docker.io/").startswith(_SYSTEM_IMAGES) for t in tags):
+        if _protected_labels(i.get("Labels"), "") or any(_system_tag(t) for t in tags):
             plan.append({**entry, "kind": "protected"})
             continue
         kept = [t for t in tags if t in refs]
@@ -4851,7 +5033,7 @@ async def create_service(cx: Ctx, args: dict) -> Out:
         raise ToolError("Not a valid image name")
     container: dict = {"Image": image}
     if args.get("command"):
-        container["Args"] = shlex.split(_text(args, "command"))
+        container["Args"] = _command_words(args)
     env = args.get("env") or {}
     if not isinstance(env, dict):
         raise ToolError("env must be an object of names and values")

@@ -11,7 +11,7 @@ The differences come from one rule: only the desktop app, Rancher Desktop or Doc
 | Feature | Desktop app | Rancher Desktop | Docker Desktop | Separate window | Why |
 |---|---|---|---|---|---|
 | Containers, images, volumes, networks, ports, disk usage, Swarm, logs, shells in containers, files | Yes | Yes | Yes | Yes | Pierside's backend does this through the Docker engine. |
-| Compose Up, Down, Pull, View configuration on the **local engine** | Yes | Yes | Yes | No | Pierside runs the real `docker compose` on your computer. |
+| Compose Up, Down, Pull, View configuration on the **local engine** (also **Pull & recreate** of a Compose container) | Yes | Yes | Yes | No | Pierside runs the real `docker compose` on your computer. |
 | The same Compose commands on an **SSH engine** | Yes | Yes | Yes | Yes | They run on the server, over Pierside's SSH connection. |
 | **Open compose file** on the local engine | Yes | Yes | Yes | No | It uses a file dialog on your computer and then runs Compose there. |
 | Terminal: Docker console (local engine) | Yes | Yes | Yes | No | It runs `docker` commands on your computer. |
