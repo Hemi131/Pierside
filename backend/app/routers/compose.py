@@ -6,23 +6,15 @@ engine the files are on the server, so the backend runs `docker compose` there o
 SSH connection, as a background job the UI polls for output.
 """
 
-import asyncio
-import secrets
-import shlex
-import time
-
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.services import containers as containers_svc
+from app.services import containers as containers_svc, remotecli
 from app.services.composereg import registry
 from app.services.engines import engines
 from app.services.notifications import notifications
 
 router = APIRouter(prefix="/compose", tags=["compose"])
-
-MAX_LINES = 5000
-JOB_TTL_S = 600
 
 
 @router.get("/projects")
@@ -88,55 +80,12 @@ async def forget_project(name: str):
     return {"ok": True}
 
 
-# ---- remote runner ----------------------------------------------------------------------------
-
-_jobs: dict[str, dict] = {}
+# ---- remote runner (services/remotecli.py) -------------------------------------------------------
 
 
 class RunCompose(BaseModel):
     args: list[str]  # everything after `docker compose`
     cwd: str = ""
-
-
-def _prune() -> None:
-    now = time.monotonic()
-    for jid, job in list(_jobs.items()):
-        if job["state"] != "running" and now - job["finished"] > JOB_TTL_S:
-            _jobs.pop(jid, None)
-
-
-async def _run(job: dict, command: str) -> None:
-    try:
-        conn = await engines.tunnel._connection()  # the active SSH engine's connection
-        proc = await conn.create_process(command, encoding="utf-8", errors="replace")
-        job["proc"] = proc
-
-        async def pump(stream, kind: str) -> None:
-            async for line in stream:
-                job["lines"].append({"s": kind, "m": line.rstrip("\r\n")})
-                over = len(job["lines"]) - MAX_LINES
-                if over > 0:
-                    del job["lines"][:over]
-                    job["offset"] += over  # `since` stays an absolute line number
-
-        await asyncio.gather(pump(proc.stdout, "stdout"), pump(proc.stderr, "stderr"))
-        result = await proc.wait()
-        job["code"] = result.exit_status if result.exit_status is not None else -1
-        job["state"] = "done"
-    except asyncio.CancelledError:
-        job["state"] = "cancelled"
-        proc = job.get("proc")
-        if proc is not None:
-            proc.close()  # closes the channel, so docker compose doesn't run on unseen
-        raise
-    except Exception as e:
-        job["lines"].append({"s": "stderr", "m": f"Pierside: {e}"})
-        job["code"] = -1
-        job["state"] = "done"
-    finally:
-        job["finished"] = time.monotonic()
-        job.pop("proc", None)
-        _record(job)  # before any await: the dialog that sees the end finds its entry to mark read
 
 
 def _record(job: dict) -> None:
@@ -172,41 +121,15 @@ def _project_of(args: list[str]) -> str:
 async def run_remote(body: RunCompose):
     if engines.is_local or engines.tunnel is None:
         raise HTTPException(400, "On the local engine, Pierside runs docker compose from the UI")
-    _prune()
-    # Talk to the same daemon as the engine (rootless Docker or a custom socket path), not whatever the
-    # server's docker CLI defaults to.
-    socket_path = engines.tunnel.cfg.socketPath or "/var/run/docker.sock"
-    command = f"DOCKER_HOST={shlex.quote('unix://' + socket_path)} docker compose " + " ".join(shlex.quote(a) for a in body.args)
-    if body.cwd.strip():
-        command = f"cd {shlex.quote(body.cwd.strip())} && {command}"
-    jid = secrets.token_hex(6)
-    job = {"id": jid, "state": "running", "code": None, "lines": [], "offset": 0, "finished": 0.0, "command": command,
-           "engine": engines.active_id, "args": body.args, "project": _project_of(body.args)}
-    _jobs[jid] = job
-    job["task"] = asyncio.create_task(_run(job, command), name=f"compose-{jid}")
-    return {"id": jid}
+    command = remotecli.docker_command(["compose", *body.args], body.cwd)
+    return {"id": remotecli.start(command, _record, kind="compose", args=body.args, project=_project_of(body.args))}
 
 
 @router.get("/run/{jid}")
 async def run_status(jid: str, since: int = 0):
-    job = _jobs.get(jid)
-    if job is None:
-        raise HTTPException(404, "Unknown job")
-    lines, offset = job["lines"], job["offset"]
-    return {"state": job["state"], "code": job["code"], "lines": lines[max(0, since - offset) :], "next": offset + len(lines)}
+    return remotecli.status(jid, since, "compose")
 
 
 @router.delete("/run/{jid}")
 async def run_cancel(jid: str):
-    job = _jobs.get(jid)
-    if job is None or job["state"] != "running":
-        return {"cancelled": False}
-    proc = job.get("proc")
-    if proc is not None:
-        try:
-            proc.terminate()  # an SSH signal request; sshd may ignore it, so the channel is closed too
-        except Exception:
-            pass
-        proc.close()
-    job["task"].cancel()
-    return {"cancelled": True}
+    return remotecli.cancel(jid, "compose")

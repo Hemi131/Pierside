@@ -58,7 +58,20 @@ def _runner(cid: str, user: str, stdin: bytes | AsyncIterator[bytes] | None = No
 
 async def default_owner(cid: str) -> Owner:
     """uid and gid of the container's own user, whom the archive API's copyUIDGID gives new files to.
-    Decided by the output (exactly two numbers); None if they can't be found out."""
+    Decided by the output (exactly two numbers); None if they can't be found out. A container reached
+    through the debug helper (no shell, no `id`): its main process's user."""
+    from app.services import debughelper, snapshot
+
+    if snapshot.routed(cid):  # stopped: its Config.User, through the snapshot's /etc/passwd
+        try:
+            return await snapshot.files_owner(cid)
+        except aiodocker.DockerError:
+            return None
+    if debughelper.routed(cid):
+        try:
+            return await debughelper.files_owner(cid)
+        except (aiodocker.DockerError, debughelper.Unavailable):
+            return None
     try:
         _code, out, _err = await run_in(cid, ["sh", "-c", "id -u && id -g"])
         uid, gid = (int(x) for x in out.split())

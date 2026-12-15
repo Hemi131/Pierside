@@ -614,11 +614,12 @@ function EditDialog({
       control={<Checkbox size="small" checked={f.uncheckedWrites} onChange={(e) => setF({ ...f, uncheckedWrites: e.target.checked })} sx={{ pt: 0.5 }} />}
       label={
         <>
-          <Typography component="span">Also write to running containers that have no shell</Typography>
+          <Typography component="span">Also write to running containers that have no shell, where Pierside's own tools can't reach them</Typography>
           <Typography variant="body2" color={f.uncheckedWrites ? "warning.main" : "text.secondary"}>
-            Containers without sh (distroless images, for example) are then written through Docker, which can't check that a folder wasn't just
-            replaced by a symbolic link: a process in such a container could send the write elsewhere in it. When off, the assistant can write to
-            them only while they are stopped.
+            Containers without sh (distroless images, for example) are normally reached through Pierside's own tools, with the usual checks. Where
+            those can't reach one (an engine's security settings, a container sharing the host's processes), it is then written through Docker,
+            which can't check that a folder wasn't just replaced by a symbolic link: a process in such a container could send the write elsewhere
+            in it. When off, the assistant can write to those only while they are stopped.
           </Typography>
         </>
       }

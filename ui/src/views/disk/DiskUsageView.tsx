@@ -40,6 +40,8 @@ const CATEGORIES: {
   cleanLabel: string;
   confirm: string;
   link?: (i: Item) => string;
+  /** A page about the whole category. */
+  page?: { label: string; href: string };
 }[] = [
   {
     kind: "images",
@@ -82,6 +84,7 @@ const CATEGORIES: {
     activeLabel: "in use",
     cleanLabel: "Clear build cache",
     confirm: "The build cache will be cleared. Your next image builds will take longer.",
+    page: { label: "Builds", href: href("builds") },
   },
 ];
 
@@ -131,6 +134,11 @@ function CategoryCard({ def, cat, busy, onClean }: { def: (typeof CATEGORIES)[nu
         <Box sx={{ color: def.color, display: "flex" }}>{def.icon}</Box>
         <Typography variant="h3" sx={{ flex: 1 }}>
           {def.label}
+          {def.page && (
+            <Link href={def.page.href} underline="hover" variant="body2" sx={{ ml: 1.5, fontWeight: 400 }}>
+              {def.page.label}
+            </Link>
+          )}
         </Typography>
         <Typography variant="h3">{formatBytes(cat.size)}</Typography>
       </Stack>

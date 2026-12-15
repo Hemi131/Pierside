@@ -92,7 +92,7 @@ async def ws_update(ws: WebSocket):
 
     async def run():
         try:
-            await pull_with_progress(ref, ws.send_json, docker=docker)
+            await pull_with_progress(ref, ws.send_json, docker=docker, engine_id=engine_id)
         except PullError as e:
             _record(engine_id, name, ref, None, f"the pull failed: {e}")
             await ws.send_json({"type": "error", "message": f"The pull failed: {e}"})

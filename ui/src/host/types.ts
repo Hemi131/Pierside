@@ -30,6 +30,11 @@ export interface CliHandlers {
   onClose(code: number): void;
 }
 
+export interface RegistryLogins {
+  items: { server: string; username: string; secret: string; kind: "password" | "identitytoken" }[];
+  missing: { server: string; reason: "noLogin" | "noHost" }[];
+}
+
 export interface AutostartState {
   enabled: boolean;
   minimized: boolean;
@@ -71,6 +76,11 @@ export interface Host {
   runHostBinary?(name: string, args: string[]): Promise<{ stdout: string; stderr: string }>;
   /** The user's own docker CLI, streaming its output (args without the leading "docker"). */
   dockerCli?(args: string[], handlers: CliHandlers): CliRun;
+  /** The user's docker logins for these registries (host[:port], docker.io for Docker Hub), read where
+   *  the engine's docker CLI keeps them: ~/.docker/config.json and its credential helpers (in the WSL
+   *  distro when the app's CLI runs there). Only when the backend asks for one (services/credentials.py);
+   *  the answer goes straight to the backend and is never kept in the page. */
+  registryCredentials?(servers: string[]): Promise<RegistryLogins>;
 
   /** Pierside's app updates itself: `check` = the version it would install (null: none for this build). */
   appUpdate?: {

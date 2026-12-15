@@ -108,7 +108,7 @@ async def _refresh_latest() -> None:
 async def version_info() -> dict:
     current = parse_version(VERSION)
     enabled = check_enabled()
-    info: dict = {"version": VERSION, "release": current is not None, "check": enabled, "latest": None, "updateAvailable": False, "releaseUrl": RELEASES_PAGE, "commands": [], "error": None}
+    info: dict = {"version": VERSION, "release": current is not None, "check": enabled, "latest": None, "updateAvailable": False, "releaseUrl": RELEASES_PAGE, "notesUrl": release_notes_url(), "commands": [], "error": None}
     if not enabled or current is None:
         return info
     await _refresh_latest()
@@ -122,6 +122,48 @@ async def version_info() -> dict:
         info["commands"] = hostenv.update_commands(repo, tag, _latest["version"], versioned=bool(parse_version(tag)))
         _announce(_latest["version"])
     return info
+
+
+def release_notes_url(version: str = VERSION) -> str | None:
+    """The release page of `version` (About's "What's new"), None for a build that isn't a release."""
+    return f"{RELEASES_PAGE}/tag/v{version}" if parse_version(version) else None
+
+
+VERSION_FILE = os.path.join(DATA_DIR, "version.json")
+
+
+def note_version(path: str = VERSION_FILE, version: str = VERSION) -> bool:
+    """At start-up: remembers this release in /data, and when it is newer than the one that ran here
+    before, says so once in the notification center ("Pierside updated", unread, linking to About,
+    where What's new is). The first run only records it; a build that isn't a release, or an older
+    release than the last one (a downgrade), says nothing. True: the update was announced."""
+    from app.services.notifications import notifications
+
+    current = parse_version(version)
+    if current is None:
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            last = json.load(f).get("last")
+    except (OSError, ValueError, AttributeError):
+        last = None
+    if last == version:
+        return False
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".part"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"last": version}, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        log.info("can't record the version: %s", e)
+        return False
+    previous = parse_version(last if isinstance(last, str) else None)
+    key = f"updated:{version}"
+    if previous is None or previous >= current or notifications.has_key(key):
+        return False
+    notifications.add("update", "info", "Pierside updated", f"Pierside {version} is installed (was {last}). What's new is in About.", link={"route": ["about"]}, key=key)
+    return True
 
 
 def _announce(version: str) -> None:

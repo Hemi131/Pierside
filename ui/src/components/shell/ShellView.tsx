@@ -2,10 +2,16 @@
  * Interactive shell (Exec tab): xterm.js <-> /ws/exec/{id}. The session lives as long as this
  * component is mounted (KeepAliveTabs keeps it across tab switches); unmount closes the socket and
  * the backend cleans up the exec process.
+ *
+ * A stopped container offers a snapshot shell (shell=snapshot, backend services/snapshot.py): a copy of
+ * it to look around in, whose changes can be written back while it stays stopped (SnapshotChangesDialog).
+ * With `image` instead of `containerId`: a debug shell in a throwaway from the image (/ws/image-shell).
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Box, Button, Chip, MenuItem, Select, Stack, TextField, Tooltip, Typography, useTheme } from "@mui/material";
 import BugReportOutlinedIcon from "@mui/icons-material/BugReportOutlined";
+import CameraAltOutlinedIcon from "@mui/icons-material/CameraAltOutlined";
+import DifferenceOutlinedIcon from "@mui/icons-material/DifferenceOutlined";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 import TerminalIcon from "@mui/icons-material/Terminal";
@@ -24,6 +30,9 @@ import { PromptTracker } from "./promptTracker";
 import { useFeedback } from "../Feedback";
 import { CommandPalette } from "./CommandPalette";
 import type { ShellTarget } from "../../api/commands";
+import { getSnapshot, listSnapshots, pendingChanges, snapshotSize, type SnapshotInfo } from "../../api/snapshots";
+import { formatBytes } from "../../utils/format";
+import { SnapshotChangesDialog, choosableCount } from "./SnapshotChangesDialog";
 
 type SessionState = "idle" | "connecting" | "open" | "exited" | "error";
 
@@ -34,14 +43,18 @@ interface Opts {
 }
 
 export function ShellView({
-  containerId,
+  containerId = "",
+  image,
   target,
   running,
   paused,
   active,
   onStart,
+  canSnapshot,
 }: {
-  containerId: string;
+  containerId?: string;
+  /** An image's debug shell instead of a container's (then `containerId` is unused). */
+  image?: string;
   /** For the command palette: which of the user's commands are meant for this container. */
   target: ShellTarget;
   running: boolean;
@@ -49,9 +62,11 @@ export function ShellView({
   paused?: boolean;
   active: boolean;
   onStart?: () => void;
+  /** Stopped (exited / created): a snapshot shell can be opened. */
+  canSnapshot?: boolean;
 }) {
   const theme = useTheme();
-  const { toast } = useFeedback();
+  const { toast, confirm } = useFeedback();
   const host = useRef<HTMLDivElement>(null);
   const term = useRef<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
@@ -65,6 +80,19 @@ export function ShellView({
   // saved, since the saved shell choice applies to every container.
   const [debug, setDebug] = useState(false);
   const [draftDebug, setDraftDebug] = useState(false);
+  // Snapshot shell of a stopped container, or an image's debug shell: on until the user leaves it, also
+  // when the container starts meanwhile (it never touches the container itself).
+  const [snap, setSnap] = useState(false);
+  const [snapInfo, setSnapInfo] = useState<{ id: string } | null>(null);
+  const [snapState, setSnapState] = useState<SnapshotInfo | null>(null);
+  const [changesFor, setChangesFor] = useState<string | null>(null);
+  const [pending, setPending] = useState<SnapshotInfo[]>([]);
+  const [pendingTick, setPendingTick] = useState(0);
+  // The kept snapshot the next session takes up again (its changes go on), set by its `ready`.
+  const snapId = useRef<string | null>(null);
+  // Leaving a snapshot with changes asks first (SnapshotChangesDialog's leaving mode).
+  const [leaving, setLeaving] = useState<{ id: string; stayLabel: string } | null>(null);
+  const askLeave = useRef<(stayLabel: string, exited: boolean) => void>(() => undefined);
   const stateRef = useRef(state);
   stateRef.current = state;
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -171,9 +199,11 @@ export function ShellView({
     else if (!paused) setArmed(true);
   }, [running, paused]);
 
+  const on = snap || armed;
+
   // Session lifecycle.
   useEffect(() => {
-    if (!armed) {
+    if (!on) {
       setState("idle");
       return;
     }
@@ -193,13 +223,17 @@ export function ShellView({
     (async () => {
       let url: string;
       try {
-        url = await wsUrl(`/ws/exec/${containerId}`, {
-          shell: debug ? "debug" : saved.shell,
-          user: saved.user,
-          workdir: saved.workdir,
-          cols: String(t.cols),
-          rows: String(t.rows),
-        });
+        url =
+          image !== undefined
+            ? await wsUrl("/ws/image-shell", { image, cols: String(t.cols), rows: String(t.rows) })
+            : await wsUrl(`/ws/exec/${containerId}`, {
+                shell: snap ? "snapshot" : debug ? "debug" : saved.shell,
+                user: saved.user,
+                workdir: saved.workdir,
+                cols: String(t.cols),
+                rows: String(t.rows),
+                ...(snap && snapId.current ? { snapshot: snapId.current } : {}),
+              });
       } catch (e) {
         setError((e as Error).message);
         setState("error");
@@ -217,12 +251,17 @@ export function ShellView({
         const m = JSON.parse(ev.data);
         if (m.type === "ready") {
           setState("open");
+          setSnapInfo(m.snapshot && image === undefined ? { id: m.snapshot.id } : null);
+          if (snap && image === undefined && m.snapshot) snapId.current = m.snapshot.id;
           // Re-send the size once the process exists; the initial resize can race the start.
           sock?.send(JSON.stringify({ type: "resize", cols: t.cols, rows: t.rows }));
           if (active) t.focus();
         } else if (m.type === "exit") {
           setState("exited");
-          t.write(`\r\n\x1b[2m[Process exited${m.code != null ? ` with code ${m.code}` : ""}. Press Enter to start a new session.]\x1b[0m\r\n`);
+          t.write(
+            `\r\n\x1b[2m[Process exited${m.code != null ? ` with code ${m.code}` : ""}. Press Enter to ${snap && image === undefined ? "go on in this snapshot" : "start a new session"}.]\x1b[0m\r\n`,
+          );
+          if (snap && image === undefined) askLeave.current("Back to the shell", true);
         } else if (m.type === "error") {
           setError(m.message);
           setState("error");
@@ -242,7 +281,91 @@ export function ShellView({
       sock?.close();
       if (ws.current === sock) ws.current = null;
     };
-  }, [containerId, armed, session, saved, debug]);
+  }, [containerId, image, on, snap, session, saved, debug]);
+
+  // The snapshot's changes, for the Changes button (Docker's diff is cheap; only while the tab shows).
+  useEffect(() => {
+    if (!snapInfo || !active) return;
+    let stop = false;
+    const read = () =>
+      getSnapshot(containerId, snapInfo.id)
+        .then((s) => !stop && setSnapState(s))
+        .catch(() => undefined);
+    void read();
+    const timer = setInterval(read, 5000);
+    return () => {
+      stop = true;
+      clearInterval(timer);
+    };
+  }, [containerId, snapInfo, active, changesFor]);
+
+  // Snapshots of earlier sessions whose changes weren't written back (kept a while by the backend).
+  useEffect(() => {
+    if (on || !canSnapshot || image !== undefined) {
+      setPending([]);
+      return;
+    }
+    let stop = false;
+    listSnapshots(containerId)
+      .then((list) => !stop && setPending(list.filter((x) => !x.open && pendingChanges(x).length > 0)))
+      .catch(() => undefined);
+    return () => {
+      stop = true;
+    };
+  }, [containerId, on, canSnapshot, image, pendingTick]);
+
+  const startSnapshot = async () => {
+    // A kept snapshot of this container with changes is taken up again, no new copy.
+    snapId.current = image === undefined && pending.length > 0 ? pending[0].id : null;
+    if (image === undefined && !snapId.current) {
+      try {
+        const size = await snapshotSize(containerId);
+        if (
+          size.large &&
+          !(await confirm({
+            title: "Copy the container's changes?",
+            message: `A snapshot copies everything this container changed (${formatBytes(size.sizeRw)}) into an image Pierside removes when you're done. That takes a while and needs as much disk space.`,
+            confirmLabel: "Open snapshot shell",
+          }))
+        )
+          return;
+      } catch {
+        /* size unknown: go on; the backend refuses what it must */
+      }
+    }
+    setDebug(false);
+    setDraftDebug(false);
+    setSnapState(null);
+    setSnap(true);
+    setSession((n) => n + 1);
+  };
+
+  const leaveSnapshot = () => {
+    snapId.current = null;
+    setLeaving(null);
+    setSnap(false);
+    setSnapInfo(null);
+    setSnapState(null);
+    setSession((n) => n + 1);
+  };
+
+  // Leaving (or the shell exited): a snapshot with changes not written asks what to do with them.
+  const requestLeave = async (stayLabel: string, exited = false) => {
+    const id = snapInfo?.id;
+    if (!id || image !== undefined) {
+      if (!exited) leaveSnapshot();
+      return;
+    }
+    let info: SnapshotInfo | null = null;
+    try {
+      info = await getSnapshot(containerId, id);
+    } catch {
+      /* gone: nothing to ask about */
+    }
+    if (info && pendingChanges(info).length > 0) setLeaving({ id, stayLabel });
+    else if (!exited) leaveSnapshot();
+  };
+  askLeave.current = (stayLabel, exited) => void requestLeave(stayLabel, exited);
 
   // Fit + focus when the tab becomes visible.
   useEffect(() => {
@@ -269,7 +392,7 @@ export function ShellView({
     setSession((n) => n + 1);
   };
   // The container has no shell (distroless / scratch images): offer the debug shell.
-  const noShell = !debug && !!error && /executable file not found|no such file or directory|not found in \$PATH/i.test(error);
+  const noShell = !debug && !snap && !!error && /executable file not found|no such file or directory|not found in \$PATH/i.test(error);
 
   const dirty = draftDebug !== debug || (!draftDebug && (draft.shell !== saved.shell || draft.user !== saved.user || draft.workdir !== saved.workdir));
   const chip = { idle: ["Not running", "default"], connecting: ["Connecting…", "default"], open: ["Connected", "success"], exited: ["Ended", "default"], error: ["Error", "error"] }[state] as [
@@ -280,8 +403,24 @@ export function ShellView({
   return (
     <Box sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
       <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1, flexWrap: "wrap", rowGap: 1 }}>
+        {snap && (
+          <Tooltip title={image !== undefined ? "A throwaway container from this image, without network. Changes are discarded." : "A copy of the stopped container, without network; its volumes are read-only. Changes stay in the copy until you write them back."}>
+            <Chip icon={<CameraAltOutlinedIcon />} label={image !== undefined ? "Image shell" : "Snapshot"} color="secondary" variant="outlined" />
+          </Tooltip>
+        )}
+        {snap && snapInfo && (
+          <Button variant="outlined" startIcon={<DifferenceOutlinedIcon />} onClick={() => setChangesFor(snapInfo.id)}>
+            Changes{snapState ? ` (${choosableCount(snapState)})` : ""}…
+          </Button>
+        )}
+        {snap && image === undefined && (
+          <Button variant="text" onClick={() => void requestLeave("Stay in the snapshot")}>
+            Leave snapshot
+          </Button>
+        )}
         <Select
           size="small"
+          disabled={snap || image !== undefined}
           value={draftDebug ? "debug" : draft.shell}
           onChange={(e) => {
             const v = e.target.value;
@@ -297,7 +436,7 @@ export function ShellView({
         </Select>
         <TextField
           placeholder="User (default)"
-          disabled={draftDebug}
+          disabled={draftDebug || snap || image !== undefined}
           value={draft.user}
           onChange={(e) => setDraft({ ...draft, user: e.target.value })}
           onKeyDown={(e) => e.key === "Enter" && apply()}
@@ -305,7 +444,7 @@ export function ShellView({
         />
         <TextField
           placeholder="Working directory"
-          disabled={draftDebug}
+          disabled={draftDebug || snap || image !== undefined}
           value={draft.workdir}
           onChange={(e) => setDraft({ ...draft, workdir: e.target.value })}
           onKeyDown={(e) => e.key === "Enter" && apply()}
@@ -313,8 +452,8 @@ export function ShellView({
         />
         <Tooltip title={dirty ? "Start a new session with these settings" : "Start a new session"}>
           <span>
-            <Button variant={dirty ? "contained" : "outlined"} startIcon={<RefreshIcon />} onClick={apply} disabled={!armed}>
-              {dirty ? "Apply" : "New session"}
+            <Button variant={dirty && !snap ? "contained" : "outlined"} startIcon={<RefreshIcon />} onClick={snap ? () => setSession((n) => n + 1) : apply} disabled={!on}>
+              {dirty && !snap ? "Apply" : "New session"}
             </Button>
           </span>
         </Tooltip>
@@ -338,6 +477,54 @@ export function ShellView({
           <Button variant="contained" size="small" startIcon={<BugReportOutlinedIcon />} onClick={startDebug} sx={{ mt: 1.25 }}>
             Start debug shell
           </Button>
+        </Alert>
+      )}
+      {snap && image === undefined && running && (
+        <Alert
+          severity="warning"
+          sx={{ mb: 1, alignItems: "center" }}
+          action={
+            <Button color="inherit" size="small" onClick={() => void requestLeave("Stay in the snapshot")}>
+              Open live shell
+            </Button>
+          }
+        >
+          The container started: this snapshot no longer matches it, and its changes can't be written back. The snapshot shell goes on until you leave it.
+        </Alert>
+      )}
+      {snap && image === undefined && !running && snapState && !snapState.valid && (
+        <Alert
+          severity="warning"
+          sx={{ mb: 1, alignItems: "center" }}
+          action={
+            <Button color="inherit" size="small" onClick={() => void requestLeave("Stay in the snapshot")}>
+              Leave snapshot
+            </Button>
+          }
+        >
+          The container has run since this snapshot was taken, so its changes can't be written back. Leave it and open a new snapshot shell to change the container.
+        </Alert>
+      )}
+      {!on && pending.length > 0 && (
+        <Alert
+          severity="info"
+          icon={<DifferenceOutlinedIcon />}
+          sx={{ mb: 1, alignItems: "center" }}
+          action={
+            <Stack direction="row" spacing={1}>
+              <Button color="inherit" size="small" onClick={() => setChangesFor(pending[0].id)}>
+                Review
+              </Button>
+              {canSnapshot && !running && (
+                <Button color="inherit" size="small" onClick={() => void startSnapshot()}>
+                  Continue
+                </Button>
+              )}
+            </Stack>
+          }
+        >
+          Your last snapshot shell has {pendingChanges(pending[0]).length} change{pendingChanges(pending[0]).length === 1 ? "" : "s"} not written into the container. It is
+          kept for 10 minutes: continue it, or review the changes.
         </Alert>
       )}
       {paused && armed && (
@@ -364,23 +551,63 @@ export function ShellView({
           "& .xterm-viewport": { bgcolor: "transparent !important" },
         }}
       >
-        <Box ref={host} sx={{ position: "absolute", inset: 0, visibility: armed ? "visible" : "hidden" }} />
-        {!armed && running && (
+        <Box ref={host} sx={{ position: "absolute", inset: 0, visibility: on ? "visible" : "hidden" }} />
+        {!on && running && (
           <Stack alignItems="center" justifyContent="center" sx={{ position: "absolute", inset: 0 }}>
             <Typography color="text.secondary">The container is paused. The shell starts when you resume it.</Typography>
           </Stack>
         )}
-        {!running && (
-          <Stack alignItems="center" justifyContent="center" spacing={1.5} sx={{ position: "absolute", inset: 0 }}>
+        {!on && image !== undefined && (
+          <Stack alignItems="center" justifyContent="center" spacing={1.5} sx={{ position: "absolute", inset: 0, px: 3, textAlign: "center" }}>
+            <Typography color="text.secondary">
+              A debug shell runs in a throwaway container from this image, without network, with Pierside's own tools. Nothing you change there is kept.
+            </Typography>
+            <Button variant="contained" startIcon={<BugReportOutlinedIcon />} onClick={() => void startSnapshot()}>
+              Start debug shell
+            </Button>
+          </Stack>
+        )}
+        {!on && !running && image === undefined && (
+          <Stack alignItems="center" justifyContent="center" spacing={1.5} sx={{ position: "absolute", inset: 0, px: 3, textAlign: "center" }}>
             <Typography color="text.secondary">The container isn't running, so there's no shell to attach to.</Typography>
-            {onStart && (
-              <Button variant="contained" startIcon={<PlayArrowIcon />} onClick={onStart}>
-                Start container
-              </Button>
-            )}
+            <Stack direction="row" spacing={1}>
+              {onStart && (
+                <Button variant="contained" startIcon={<PlayArrowIcon />} onClick={onStart}>
+                  Start container
+                </Button>
+              )}
+              {canSnapshot && (
+                <Tooltip title="Look around in a copy of the stopped container, without starting it: no network, volumes read-only. You can write changes back while it stays stopped.">
+                  <Button variant="outlined" startIcon={<CameraAltOutlinedIcon />} onClick={() => void startSnapshot()}>
+                    {pending.length > 0 ? "Continue snapshot shell" : "Open snapshot shell"}
+                  </Button>
+                </Tooltip>
+              )}
+            </Stack>
           </Stack>
         )}
       </Box>
+      {leaving && (
+        <SnapshotChangesDialog
+          open
+          container={containerId}
+          snapshotId={leaving.id}
+          leaving={{ stayLabel: leaving.stayLabel, onLeave: leaveSnapshot }}
+          onClose={() => setLeaving(null)}
+        />
+      )}
+      {changesFor && (
+        <SnapshotChangesDialog
+          open
+          container={containerId}
+          snapshotId={changesFor}
+          onClose={() => {
+            setChangesFor(null);
+            setPendingTick((n) => n + 1);
+          }}
+          onDiscarded={() => setPendingTick((n) => n + 1)}
+        />
+      )}
       <CommandPalette
         open={paletteOpen}
         target={target}

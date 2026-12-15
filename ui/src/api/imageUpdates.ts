@@ -13,7 +13,8 @@ export interface ImageUpdateStatus {
   state: UpdateState;
   /** The reference the container was created from. */
   ref: string;
-  /** Why it couldn't be checked (state unknown): auth | notFound | rateLimited | unreachable. */
+  /** Why it couldn't be checked (state unknown): auth | noLogin | authFailed | loginsOff | noHost |
+   *  notFound | rateLimited | unreachable. */
   reason?: string;
   /** When the registry was asked (seconds since the epoch). */
   checkedAt?: number;
@@ -87,12 +88,34 @@ export async function setImageUpdateChecks(enabled: boolean) {
   return r;
 }
 
-const REASONS: Record<string, string> = {
-  auth: "the registry wants a login (a private image, which Pierside can't check without your registry logins, or one the registry doesn't have)",
-  notFound: "the registry doesn't have this image or tag",
-  rateLimited: "the registry's rate limit was reached; checked again later",
-  unreachable: "the registry couldn't be reached",
-};
+/** The registry a reference's login belongs to, as `docker login` names it. */
+export function registryOf(ref: string): string {
+  const first = ref.split("/")[0];
+  return ref.includes("/") && (/[.:]/.test(first) || first === "localhost" || first !== first.toLowerCase()) ? first : "docker.io";
+}
+
+function reasonText(reason: string | undefined, ref: string): string {
+  const reg = registryOf(ref);
+  switch (reason) {
+    case "auth":
+      return "the registry wants a login (a private image, or one the registry doesn't have); Pierside asks for your docker login when a Pierside window is open";
+    case "noLogin":
+      return `the registry wants a login, and there is no docker login for ${reg} where the engine's docker CLI keeps them (docker login ${reg})`;
+    case "authFailed":
+      return `the registry refused your docker login for ${reg} (expired, or no access to this image)`;
+    case "loginsOff":
+      return "the registry wants a login, and Pierside doesn't use your docker logins (switched off in About)";
+    case "noHost":
+      return "the registry wants a login, and this window can't read your docker logins (Pierside's app and the extensions can)";
+    case "notFound":
+      return "the registry doesn't have this image or tag";
+    case "rateLimited":
+      return "the registry's rate limit was reached; checked again later";
+    case "unreachable":
+      return "the registry couldn't be reached";
+  }
+  return reason ?? "unknown reason";
+}
 
 /** A sentence for a status's tooltip. */
 export function updateText(s: ImageUpdateStatus): string {
@@ -109,7 +132,7 @@ export function updateText(s: ImageUpdateStatus): string {
     case "local":
       return "The image has no registry digest (built or loaded on this engine), so there's nothing to compare with.";
     default:
-      return `Couldn't check for a newer image: ${REASONS[s.reason ?? ""] ?? s.reason ?? "unknown reason"}.`;
+      return `Couldn't check for a newer image: ${reasonText(s.reason, s.ref)}.`;
   }
 }
 

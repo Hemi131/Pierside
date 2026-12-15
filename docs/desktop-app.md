@@ -64,11 +64,13 @@ The backend keeps running after you close the window, so the next start takes a 
 
 **No Docker on Windows yet:** the list selects **Pierside's engine**; see [New to Docker?](#new-to-docker-windows). If the docker command goes missing later, the list opens by itself again.
 
-**Another local engine:** **Choose another context** on the start screen (shown while it waits for the engine or after a problem), or **About → Local engine → Change…**, lists your docker contexts and, on Windows, Pierside's own engine and the WSL distros with Docker Engine installed. The choice is Pierside's own: your `docker` command keeps its current context. `DOCKER_HOST`, when set, still wins over any context. Each engine has its own backend with its own settings. With a context chosen in Pierside, the [AI access](ai-access.md) command names it (`docker --context <name> exec …`) so the assistant reaches the same engine. Remote servers don't need a context: add them in Pierside as [SSH engines](remote-engines.md).
+**The start screen** shows which engine the start uses (for example "on Rancher Desktop · context rancher-desktop") and what it is doing, with a progress bar while it downloads. When Pierside's backend is already running, it opens the window without showing the start screen at all. A step that takes longer than usual says how long it has taken, why that may be and, while it waits for the backend, offers **Show backend logs**. When an engine on another computer (an `ssh://` or `tcp://` context) can't be reached, the start screen tries again by itself after 10, 20, 40 and then every 60 seconds; **Stop retrying** ends that. When a start at sign-in fails or keeps waiting with the window minimized, a desktop notification says so. Keys: **Enter** clicks the main button (**Use this engine**, **Try again**), **Esc** closes the list of engines, and a double-click on an engine in the list uses it.
+
+**Another local engine:** **Change** next to the engine on the start screen (at any time, also while it starts), **Choose another engine** (shown while it waits for the engine or after a problem), or **About → Local engine → Change…**, lists your docker contexts and, on Windows, Pierside's own engine and the WSL distros with Docker Engine installed. The choice is Pierside's own: your `docker` command keeps its current context. `DOCKER_HOST`, when set, still wins over any context. Each engine has its own backend with its own settings. With a context chosen in Pierside, the [AI access](ai-access.md) command names it (`docker --context <name> exec …`) so the assistant reaches the same engine. Remote servers don't need a context: add them in Pierside as [SSH engines](remote-engines.md).
 
 ### Which engine to choose
 
-The start screen's list (the first screen at the first start; later **Choose another context**, or **About → Local engine → Change…**) puts the two usual choices first, under **Recommended**:
+The start screen's list (the first screen at the first start; later **Choose another engine**, or **About → Local engine → Change…**) puts the two usual choices first, under **Recommended**. Each docker context is checked as the list opens: a green dot with the engine's version when it answers, grey when it isn't running, red with the error when it fails.
 
 | You have | Choose | What you get |
 |---|---|---|
@@ -107,7 +109,7 @@ If your organization manages the computer, WSL may be switched off by its policy
 
 ### Pierside's own engine (Windows)
 
-On Windows, Pierside can bring its own Docker engine: a small WSL 2 distro called `pierside-engine` (Alpine Linux with Docker Engine, Compose and Buildx), used only by Pierside. You don't need Docker Desktop, Rancher Desktop or a `docker` command on Windows. Choose **Pierside's engine** at the top of the list (**Choose another context** on the start screen, or **About → Local engine → Change…**), then **Use this engine**.
+On Windows, Pierside can bring its own Docker engine: a small WSL 2 distro called `pierside-engine` (Alpine Linux with Docker Engine, Compose and Buildx), used only by Pierside. You don't need Docker Desktop, Rancher Desktop or a `docker` command on Windows. Choose **Pierside's engine** at the top of the list (**Choose another engine** on the start screen, or **About → Local engine → Change…**), then **Use this engine**.
 
 - **Choosing it the first time downloads it** (about 110 MB, from the same GitHub release as the app, checked against a checksum the app carries) and sets it up with `wsl --import`, without administrator rights. The start screen shows the progress.
 - **It runs while Pierside runs.** Closing the app stops its containers cleanly, as `docker stop` would; containers with a restart policy come back at the next start. The backend and port forwards also stop with it.
@@ -145,7 +147,7 @@ The [AI access](ai-access.md) command then starts with `wsl.exe -d <distro> --ex
 
 ## Updating
 
-When a newer release exists, the footer shows **Update available**. In **About**, **Update and restart** downloads the new version, installs it and starts it again. The backend follows on that start, and your settings are kept.
+When a newer release exists, the footer shows **Update available**. In **About**, **Update and restart** downloads the new version, installs it and starts it again. The backend follows on that start, and your settings are kept. Afterwards the notification center says so once, and About links to what's new in your version.
 
 - The **.deb** package doesn't update itself: download and install the new package the same way.
 - The check for a newer version can be switched off in **About**. The app then never asks for updates either.
@@ -180,9 +182,9 @@ The app and the extensions can be installed together, on the same engine. Each h
 
 When the start screen reports a problem, **Copy details** copies everything a bug report needs (the message, the steps so far, the app's version).
 
-- **Waiting for the Docker engine** doesn't end: start the engine (the start screen's button, or Rancher Desktop / Docker Desktop yourself), or **Choose another context**. On Linux with Docker Engine: `sudo systemctl start docker`.
+- **Waiting for the Docker engine** doesn't end: start the engine (the start screen's button, or Rancher Desktop / Docker Desktop yourself), or **Choose another engine**. On Linux with Docker Engine: `sudo systemctl start docker`.
 - **Your user may not use the Docker socket** (Linux): add yourself to the `docker` group (`sudo usermod -aG docker $USER`), log out and in again.
-- **The Docker engine of context "…" isn't reachable**: the context's settings are wrong or it no longer exists. **Choose another context**, or check `docker context ls`.
+- **The Docker engine of context "…" isn't reachable**: the context's settings are wrong or it no longer exists. **Choose another engine**, or check `docker context ls`.
 - **Docker in WSL: Couldn't download … (`docker-credential-…`)**: WSL adds Windows' `PATH` to the distro's, and the distro's `docker` command then finds a credential helper of a Windows program (Rancher Desktop's, for example) that can't run there. Add `appendWindowsPath=false` under `[interop]` in the distro's `/etc/wsl.conf` and run `wsl --terminate <distro>`. Your own `docker pull` in the distro fails the same way until then.
 - **Pierside's engine: WSL isn't installed / needs the Virtual Machine Platform**: see [Pierside's own engine](#piersides-own-engine-windows). After **Install WSL…** and a restart, choose the engine again.
 - **Pierside's engine didn't start**: the details show what it said. Its own log: `wsl -d pierside-engine cat /var/log/pierside-engine.log`. Containers without internet while published ports work: another program removed the engine's firewall rules; they come back within 30 seconds (About shows it).

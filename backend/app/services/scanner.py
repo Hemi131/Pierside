@@ -29,6 +29,7 @@ their call's.
 """
 
 import asyncio
+import base64
 import io
 import json
 import logging
@@ -42,12 +43,12 @@ import time
 from collections.abc import AsyncIterator, Awaitable
 from datetime import datetime
 from typing import NamedTuple, TypeVar
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import aiodocker
 import aiohttp
 
-from app.services import hostenv, registry
+from app.services import credentials, hostenv, registry
 from app.services.docker_client import STREAM_TIMEOUT
 from app.services.engines import DATA_DIR
 from app.services.helper import HELPER_LABEL, OWNER_LABEL, install_id
@@ -289,9 +290,18 @@ async def ensure_scanner(docker: aiodocker.Docker, engine_id: str) -> bool:
     """Pull the scanner by digest if it isn't there, and tag it (so the Images list names it). True if pulled."""
     if await scanner_present(docker, engine_id):
         return False
+    from app.ws.pull import PullError, pull_with_progress  # late: ws.pull imports the routers
+
     repo, image = scanner_repo(engine_id), scanner_image(engine_id)
+
+    async def ignore(_msg: dict) -> None:
+        return None
+
     try:
-        await bounded(docker.images.pull(repo, tag=SCANNER_DIGEST), PULL_S, f"to download the scanner ({repo})")
+        # With the engine's docker login when the scanner repository wants one (services/credentials.py).
+        await bounded(pull_with_progress(image, ignore, docker=docker, engine_id=engine_id), PULL_S, f"to download the scanner ({repo})")
+    except PullError as e:
+        raise ScanError(f"Can't download the scanner {repo}:{SCANNER_TAG}: {e}") from None
     except aiodocker.DockerError as e:
         raise ScanError(f"Can't download the scanner {repo}:{SCANNER_TAG}: {_docker_message(e)}") from None
     if not await scanner_present(docker, engine_id):  # a failed pull can end without an error status
@@ -347,11 +357,11 @@ def _dir_tar(path: str) -> bytes:
     return buf.getvalue()
 
 
-def file_tar(name: str, data: bytes) -> bytes:
+def file_tar(name: str, data: bytes, mode: int = 0o644) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as t:
         info = tarfile.TarInfo(name)
-        info.size, info.mode, info.mtime = len(data), 0o644, int(time.time())
+        info.size, info.mode, info.mtime = len(data), mode, int(time.time())
         t.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
@@ -511,6 +521,52 @@ rm -rf {CACHE}/next
 """
 
 
+AUTH_DIR = "/pierside-auth"  # an anonymous volume of the run's own, removed with it
+LOGIN_WAIT_S = 20
+
+
+def docker_config(server: str, cred: registry.Credential) -> bytes:
+    """A config.json holding one login, as Trivy's registry library reads it (DOCKER_CONFIG)."""
+    entry = {"identitytoken": cred.secret} if cred.kind == "identitytoken" else {
+        "auth": base64.b64encode(f"{cred.username}:{cred.secret}".encode()).decode()}
+    return json.dumps({"auths": {credentials.helper_key(server): entry}}).encode()
+
+
+def _repo_server(repo: str | None) -> str | None:
+    """The registry of a configured repository ("host[:port]/path[:tag]"), or None (Trivy's defaults)."""
+    if not repo:
+        return None
+    host = repo.split("/", 1)[0]
+    return host if "/" in repo and credentials.valid_server(host) else None
+
+
+async def _run_with_login(docker: aiodocker.Docker, engine_id: str, repo: str | None, config: dict, timeout: float, what: str) -> tuple[int, bytes, bytes]:
+    """`run` a database download; when its configured repository wants a login, once more with the
+    engine's (services/credentials.py). The login goes in as a config.json on an anonymous volume of the
+    run's own (the archive API doesn't reach a tmpfs, the root is read-only), never in Env, which
+    `docker inspect` shows; the volume goes with the container."""
+    server = _repo_server(repo)
+    cred = credentials.cached(engine_id, server) if server else None
+    for attempt in range(2):
+        conf = json.loads(json.dumps(config))
+        uploads = []
+        if cred is not None and server:
+            conf["HostConfig"]["Mounts"] = [*conf["HostConfig"]["Mounts"], {"Type": "volume", "Target": AUTH_DIR}]
+            conf["Env"] = [*(conf.get("Env") or []), f"DOCKER_CONFIG={AUTH_DIR}"]
+            uploads = [(AUTH_DIR, file_tar("config.json", docker_config(server, cred), 0o600))]
+        code, out, err = await run(docker, conf, timeout, what, uploads)
+        if code == 0 or not server or attempt or not credentials.AUTH_ERROR.search(_trivy_error(err)):
+            if code != 0 and cred is not None and server and credentials.AUTH_ERROR.search(_trivy_error(err)):
+                credentials.refused(engine_id, server, cred)
+            return code, out, err
+        if cred is not None:
+            credentials.refused(engine_id, server, cred)
+        cred = await credentials.get(engine_id, server, wait=LOGIN_WAIT_S)
+        if cred is None:
+            return code, out, err
+    return code, out, err
+
+
 async def update_db(docker: aiodocker.Docker, engine_id: str, force: bool = False) -> None:
     """Download the vulnerability database into the cache volume (needs the engine to reach mirror.gcr.io /
     ghcr.io, or its configured repository). Without `force`, Trivy downloads only when its database is due;
@@ -520,7 +576,7 @@ async def update_db(docker: aiodocker.Docker, engine_id: str, force: bool = Fals
     if force:
         config["Entrypoint"] = ["sh", "-c"]
         config["Cmd"] = [_forced_update(args)]
-    code, _out, err = await run(docker, config, DB_S, "to download the vulnerability database")
+    code, _out, err = await _run_with_login(docker, engine_id, settings(engine_id)["dbRepository"], config, DB_S, "to download the vulnerability database")
     if code != 0:
         raise ScanError(f"Can't download the vulnerability database: {_trivy_error(err)}")
 
@@ -549,7 +605,7 @@ async def update_java_db(docker: aiodocker.Docker, engine_id: str) -> None:
     ghcr.io, or its configured repository). A failed download keeps the old one."""
     config = _base(engine_id, [_java_update(_java_db_args(engine_id))], network=True, mounts=[_cache(False)], read_only=True)
     config["Entrypoint"] = ["sh", "-c"]
-    code, _out, err = await run(docker, config, JAVA_DB_S, "to download the Java database")
+    code, _out, err = await _run_with_login(docker, engine_id, settings(engine_id)["javaDbRepository"], config, JAVA_DB_S, "to download the Java database")
     if code != 0:
         raise ScanError(f"Can't download the Java database: {_trivy_error(err)}")
 
@@ -596,8 +652,13 @@ def db_manifest_urls(engine_id: str) -> tuple[str, ...]:
     return (f"https://{url}", f"http://{url}") if s["insecure"] or _http_allowed(host) else (f"https://{url}",)
 
 
-async def _manifest(http: aiohttp.ClientSession, url: str) -> dict:
-    return await registry.get_manifest(http, url, _MANIFEST)
+async def _manifest(http: aiohttp.ClientSession, url: str, engine_id: str | None = None) -> dict:
+    """A database artifact's manifest; from a configured repository with the engine's login when it
+    wants one (only a login already read: this check never waits for one)."""
+    host = urlsplit(url).netloc
+    if engine_id is None or not settings(engine_id)["dbRepository"] or not credentials.valid_server(host):
+        return await registry.get_manifest(http, url, _MANIFEST)
+    return await credentials.with_login(engine_id, host, lambda cred: registry.get_manifest(http, url, _MANIFEST, cred), wait=0)
 
 
 async def published_db(engine_id: str) -> tuple[float, float] | None:
@@ -613,7 +674,7 @@ async def published_db(engine_id: str) -> tuple[float, float] | None:
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), connector=connector) as http:
         for url in urls:
             try:
-                created = _ts(((await _manifest(http, url)).get("annotations") or {}).get("org.opencontainers.image.created"))
+                created = _ts(((await _manifest(http, url, engine_id)).get("annotations") or {}).get("org.opencontainers.image.created"))
             except (aiohttp.ClientError, TimeoutError, ValueError, registry.RegistryError) as e:
                 log.debug("can't read %s: %s", url, e)
                 continue
@@ -816,17 +877,24 @@ def parse_report(report: bytes | dict) -> dict:
 # ---- leftovers ---------------------------------------------------------------------------------------
 
 
-async def sweep(docker: aiodocker.Docker) -> None:
-    """Remove scanner containers this install left behind (a backend stopped mid-scan), and unlabelled old ones."""
-    try:
-        found = await bounded(
-            docker._query_json("containers/json", params={"all": "1", "filters": json.dumps({"label": [f"{HELPER_LABEL}={SCAN_LABEL}"]})}),
-            API_S,
-            "to list containers",
-        )
-    except Exception as e:  # never hold anything up for this
-        log.debug("can't sweep scanner containers: %s", e)
-        return
-    for c in found:
-        if (c.get("Labels") or {}).get(OWNER_LABEL) in (None, install_id()):
-            await _remove(docker, c["Id"])
+async def stale(docker: aiodocker.Docker) -> list[str]:
+    """The ids of scanner containers of this install (and unlabelled old ones)."""
+    found = await bounded(
+        docker._query_json("containers/json", params={"all": "1", "filters": json.dumps({"label": [f"{HELPER_LABEL}={SCAN_LABEL}"]})}),
+        API_S,
+        "to list containers",
+    )
+    return [c["Id"] for c in found if (c.get("Labels") or {}).get(OWNER_LABEL) in (None, install_id())]
+
+
+async def sweep(docker: aiodocker.Docker, only: list[str] | None = None) -> None:
+    """Remove scanner containers this install left behind (a backend stopped mid-scan), and unlabelled old ones.
+    `only`: just these (found by `stale` at startup), so a scan started since goes on."""
+    if only is None:
+        try:
+            only = await stale(docker)
+        except Exception as e:  # never hold anything up for this
+            log.debug("can't sweep scanner containers: %s", e)
+            return
+    for cid in only:
+        await _remove(docker, cid)

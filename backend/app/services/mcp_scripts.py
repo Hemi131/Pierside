@@ -285,17 +285,23 @@ async def _reap(task: asyncio.Task) -> None:
         pass
 
 
-async def remove_sandboxes() -> None:
+async def stale_sandboxes(docker: aiodocker.Docker) -> list[str]:
+    """The ids of this install's script sandboxes (and unlabelled old ones); never another install's."""
+    found = await docker._query_json("containers/json", params={"all": "1", "filters": json.dumps({"label": [f"{HELPER_LABEL}={SANDBOX_LABEL}"]})})
+    return [c["Id"] for c in found if (c.get("Labels") or {}).get(OWNER_LABEL) in (None, install_id())]
+
+
+async def remove_sandboxes(only: list[str] | None = None) -> None:
     """Remove script sandboxes this install left behind (startup, shutdown), and unlabelled old ones;
-    never another install's. On the local engine, where they always run, whatever engine is active."""
+    never another install's. On the local engine, where they always run, whatever engine is active.
+    `only`: just these (found by `stale_sandboxes` at startup), so a script started since keeps running."""
+    if only == []:
+        return
     try:
         async with aiodocker.Docker(url=LOCAL_URL) as docker:
-            found = await docker._query_json("containers/json", params={"all": "1", "filters": json.dumps({"label": [f"{HELPER_LABEL}={SANDBOX_LABEL}"]})})
-            for c in found:
-                if (c.get("Labels") or {}).get(OWNER_LABEL) not in (None, install_id()):
-                    continue
+            for cid in only if only is not None else await stale_sandboxes(docker):
                 try:
-                    await docker._query_json(f"containers/{c['Id']}", method="DELETE", params={"force": "true", "v": "true"})
+                    await docker._query_json(f"containers/{cid}", method="DELETE", params={"force": "true", "v": "true"})
                 except aiodocker.DockerError:
                     pass
     except Exception as e:  # never hold up startup or shutdown for this

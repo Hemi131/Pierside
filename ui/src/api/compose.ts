@@ -6,9 +6,10 @@
  * Every command runs detached (`up -d`): the output is shown while it runs, the logs afterwards.
  */
 import { api } from "./ddclient";
-import { markJobSeen } from "./notifications";
-import { host, type CliRun } from "../host";
+import { CANCELLED, pollJob, runDockerCli, type OutputLine, type Run } from "./cli";
+import { host } from "../host";
 import { hostInfo } from "../hooks/useHostInfo";
+import { quoteArg, resolveIn, splitArgs } from "./cliArgs";
 
 export interface UpOptions {
   build?: boolean;
@@ -49,26 +50,8 @@ export interface ComposeProjects {
   keepRemoved?: boolean;
 }
 
-export interface OutputLine {
-  s: "stdout" | "stderr";
-  m: string;
-}
-
-/** Split a free-text argument string, honouring "double" and 'single' quotes. */
-export function splitArgs(text: string): string[] {
-  const out: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text))) out.push(m[1] ?? m[2] ?? m[3]);
-  return out;
-}
-
-/** `file` relative to `dir` (Windows or POSIX style, following `dir`); absolute paths unchanged. */
-function resolveIn(dir: string, file: string): string {
-  if (!dir || /^([a-zA-Z]:[\\/]|[\\/])/.test(file)) return file;
-  const sep = dir.includes("\\") ? "\\" : "/";
-  return dir.replace(/[\\/]+$/, "") + sep + file.replace(/^\.[\\/]/, "");
-}
+export { CANCELLED, type OutputLine, type Run };
+export { resolveIn, splitArgs };
 
 /** Global args selecting the project: its files, name, profiles and env file. */
 export function projectArgs(p: ComposeProject, o: { profiles?: string[]; envFile?: string } = {}): string[] {
@@ -103,79 +86,21 @@ export function downArgs(p: ComposeProject, o: DownOptions, up: UpOptions = {}):
 
 /** For display and copying: `docker compose …` with arguments quoted where needed. */
 export function commandLine(args: string[]): string {
-  const q = (a: string) => (/^[\w@%+=:,./\\-]+$/.test(a) ? a : `"${a.replace(/(["\\$`])/g, "\\$1")}"`);
-  return ["docker", "compose", ...args].map(q).join(" ");
-}
-
-/** Exit code reported for a command stopped with cancel() (never mistaken for success). */
-export const CANCELLED = -2;
-
-export interface Run {
-  done: Promise<number>; // exit code, or CANCELLED
-  cancel: () => void;
+  return ["docker", "compose", ...args].map(quoteArg).join(" ");
 }
 
 /** Local engine: only where the host runs the user's docker CLI (not in the separate window). */
 export const canRunLocal = () => !!host.dockerCli;
 
-function runLocal(args: string[], cwd: string, onLine: (l: OutputLine) => void): Run {
-  let proc: CliRun | null = null;
-  let cancelled = false;
-  const done = new Promise<number>((resolve) => {
-    proc = host.dockerCli!(["compose", ...args], {
-      ...(cwd ? { cwd } : {}),
-      onLine,
-      // A killed process may report no code (or 0): it did not succeed.
-      onClose: (code) => resolve(cancelled ? CANCELLED : code),
-    });
-  });
-  return {
-    done,
-    cancel: () => {
-      cancelled = true;
-      proc?.close();
-    },
-  };
-}
-
-function runRemote(args: string[], cwd: string, onLine: (l: OutputLine) => void): Run {
-  let jobId: string | null = null;
-  let stopped = false;
-  const done = (async () => {
-    const { id } = await api.post<{ id: string }>("/compose/run", { args, cwd });
-    jobId = id;
-    // Cancel pressed before the job had an id: cancel it now that it has one.
-    if (stopped) void api.del(`/compose/run/${id}`);
-    let since = 0;
-    for (;;) {
-      const r = await api.get<{ state: string; code: number | null; lines: OutputLine[]; next: number }>(`/compose/run/${id}?since=${since}`);
-      r.lines.forEach(onLine);
-      since = r.next;
-      if (r.state !== "running") {
-        markJobSeen(`compose:${id}`); // watched to its end: the notification center's entry is read
-        return r.state === "cancelled" || stopped ? CANCELLED : (r.code ?? -1);
-      }
-      await new Promise((res) => setTimeout(res, stopped ? 200 : 500));
-    }
-  })();
-  return {
-    done,
-    cancel: () => {
-      stopped = true;
-      if (jobId) void api.del(`/compose/run/${jobId}`);
-    },
-  };
-}
-
 export function runCompose(engine: "local" | "ssh", args: string[], cwd: string, onLine: (l: OutputLine) => void): Run {
-  if (engine === "ssh") return runRemote(args, cwd, onLine);
+  if (engine === "ssh") return pollJob(() => api.post<{ id: string }>("/compose/run", { args, cwd }), "/compose/run", "compose:", onLine);
   if (!canRunLocal()) {
     return { done: Promise.reject(new Error(`Running docker compose on the local engine works inside ${hostInfo().hostName} only`)), cancel: () => undefined };
   }
   // No working directory locally: compose resolves paths relative to the compose file, and a folder
   // that no longer exists would make the process fail to start with a misleading "docker not found".
   void cwd;
-  return runLocal(args, "", onLine);
+  return runDockerCli(["compose", ...args], onLine);
 }
 
 /** Run to completion and collect stdout (e.g. `config --services`). Rejects with stderr on failure. */

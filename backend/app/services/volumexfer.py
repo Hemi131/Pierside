@@ -192,18 +192,25 @@ async def _drop_created(docker: aiodocker.Docker, creating: asyncio.Future) -> N
     await _remove(docker, c.id)
 
 
-async def sweep(docker: aiodocker.Docker) -> None:
-    """Remove transfer helpers this install left behind (a backend stopped mid-transfer)."""
-    try:
-        found = await asyncio.wait_for(
-            docker._query_json("containers/json", params={"all": "1", "filters": json.dumps({"label": [f"{HELPER_LABEL}={XFER_LABEL}"]})}), API_S
-        )
-    except Exception as e:  # never hold anything up for this
-        log.debug("can't sweep transfer helpers: %s", e)
-        return
-    for c in found:
-        if (c.get("Labels") or {}).get(OWNER_LABEL) in (None, install_id()):
-            await _remove(docker, c["Id"])
+async def stale(docker: aiodocker.Docker) -> list[str]:
+    """The ids of transfer helpers of this install (and unlabelled old ones)."""
+    found = await asyncio.wait_for(
+        docker._query_json("containers/json", params={"all": "1", "filters": json.dumps({"label": [f"{HELPER_LABEL}={XFER_LABEL}"]})}), API_S
+    )
+    return [c["Id"] for c in found if (c.get("Labels") or {}).get(OWNER_LABEL) in (None, install_id())]
+
+
+async def sweep(docker: aiodocker.Docker, only: list[str] | None = None) -> None:
+    """Remove transfer helpers this install left behind (a backend stopped mid-transfer).
+    `only`: just these (found by `stale` at startup), so a transfer started since goes on."""
+    if only is None:
+        try:
+            only = await stale(docker)
+        except Exception as e:  # never hold anything up for this
+            log.debug("can't sweep transfer helpers: %s", e)
+            return
+    for cid in only:
+        await _remove(docker, cid)
 
 
 def _runner(docker: aiodocker.Docker, cid: str) -> fsbrowse.Runner:

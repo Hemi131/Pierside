@@ -18,5 +18,6 @@ def set_public_port(port: int) -> None:
     global _public_port
     _public_port = port
 
-# Random per-process token; the UI fetches it via vm.service and passes it on WS URLs.
+# Random per-process token; the UI fetches it via vm.service and passes it on WS URLs. The desktop app
+# gives its container one in PIERSIDE_WS_TOKEN instead (security.py).
 WS_TOKEN = os.environ.get("PIERSIDE_WS_TOKEN") or secrets.token_urlsafe(24)

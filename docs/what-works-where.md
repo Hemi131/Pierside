@@ -15,6 +15,9 @@ The differences come from one rule: only the desktop app, Rancher Desktop or Doc
 | The same Compose commands on an **SSH engine** | Yes | Yes | Yes | Yes | They run on the server, over Pierside's SSH connection. |
 | **Open compose file** on the local engine | Yes | Yes | Yes | No | It uses a file dialog on your computer and then runs Compose there. |
 | Terminal: Docker console (local engine) | Yes | Yes | Yes | No | It runs `docker` commands on your computer. |
+| Image **Push…** on the local engine | Yes | Yes | Yes | No | Pierside runs `docker push` on your computer, so your registry logins (`docker login`) apply. **Add tag…** works everywhere. |
+| **Builds** on the local engine (New build, Bake, the list of builds) | Yes | Yes | Yes | No | Pierside runs `docker buildx` on your computer, where your files and logins are. |
+| Your `docker login` for **private images** on the local engine (pulls, update checks, tag lists, the scanner) | Yes | Yes | Yes | No | Pierside reads it from your computer's docker configuration and credential helpers. |
 | Terminal: shell on the server (SSH engine) | Yes | Yes | Yes | Yes | It goes over the SSH connection. |
 | AI access: **Add to Claude Code / Devin CLI** and the folder chooser | Yes | Yes | Yes | No | The button runs the assistant's own command on your computer. In the separate window, copy the command and run it yourself. |
 | AI access: everything else (connections, approvals, activity) | Yes | Yes | Yes | Yes | |
@@ -40,6 +43,9 @@ The local engine is the Docker on your computer: Rancher Desktop's, Docker Deskt
 |---|---|---|---|
 | Compose Up, Down, Pull, View configuration | Runs `docker compose` on your computer (not in the separate window) | Runs `docker compose` on the server | Compose needs the project's files, so it runs where they are. The server needs the `docker compose` plugin. |
 | Open compose file | A file dialog on your computer | You type the file's path on the server | Same reason: the file is on the server. |
+| Image **Push…** | Runs `docker push` on your computer (not in the separate window), with your logins; see [Push](images.md#push) | Runs `docker push` on the server, with the server user's logins | Pierside never sees or keeps registry passwords: the push runs where you logged in with `docker login`. On a server, log in there as the SSH user. |
+| **Builds** | Runs `docker buildx build` or `bake` on your computer (not in the separate window), from a folder you choose | Runs it on the server, from a folder on the server you type, with the server user's logins | The build needs the folder's files, so it runs where they are. The server needs Docker Buildx for the list of builds and bake. |
+| Logins for **private images** (pulls, update checks, tag lists, the scanner) | Your `docker login` on your computer (not in the separate window) | The server user's `docker login` | Pierside reads the login only when a registry asks for one and keeps it in memory, like the `docker` command where the engine is used. |
 | Terminal in the bottom bar | Docker console: `docker …` commands only | A full shell on the server, as your SSH user | Locally there is no server to log in to; the Docker commands run on your computer. |
 | **Server files** | Not available | Browse and edit the server's own files, with Docker as a fallback where your user has no permission | Locally the "server" would be Rancher Desktop's or Docker Desktop's internal Linux VM, and your own files are already on your computer. |
 | **Server disk** | Not available | See how full the server's filesystems are and which folders take the space | Same reason. Docker's own data is on the Disk usage page for both kinds of engine. |

@@ -10,7 +10,11 @@ Live updates use a WebSocket to Pierside's backend on a localhost port. If that 
 
 ### A container has no shell
 
-Minimal images have no `sh`. The Exec tab offers a **debug shell**: a helper container that shares the container's processes and network and starts in its filesystem. It is removed when you close the session.
+Minimal images have no `sh`. The Exec tab offers a **debug shell**: a helper container that shares the container's processes and network, with Pierside's own tools (busybox: `ls`, `ps`, `top`, `vi`, `wget`, `nc` and more). In it, `/` is the container's filesystem, a tmpfs included, and the container's own programs run as you type them. It is removed when you close the session. The Files tab works on such containers too, through the same kind of helper.
+
+A stopped container has no processes to join: its Files tab reads from a snapshot instead, and its Exec tab offers a **snapshot shell** in a copy of it. See [Stopped containers](files-and-volumes.md#stopped-containers).
+
+The helper needs a running container. It can't reach one that shares the host's process namespace (`--pid host`), nor, on some engines, one whose security settings (SELinux, AppArmor, user namespaces) keep containers apart; Pierside then says why.
 
 ### Compose actions are greyed out
 
@@ -22,7 +26,7 @@ The server has no `docker compose` plugin. Install it on the server.
 
 ### "Podman isn't supported"
 
-The engine Pierside reached is Podman, through its Docker-compatible socket. Pierside works with Docker Engine (moby) only: Rancher Desktop with dockerd (moby), Docker Desktop, or Docker Engine on Linux or in WSL. In the desktop app, choose another engine on the start screen (**Choose another context**) or unset `DOCKER_HOST`. For a server over SSH, switch to another engine in the engine switcher.
+The engine Pierside reached is Podman, through its Docker-compatible socket. Pierside works with Docker Engine (moby) only: Rancher Desktop with dockerd (moby), Docker Desktop, or Docker Engine on Linux or in WSL. In the desktop app, choose another engine on the start screen (**Choose another engine**) or unset `DOCKER_HOST`. For a server over SSH, switch to another engine in the engine switcher.
 
 ### Backend logs
 
@@ -39,7 +43,7 @@ Include these when you [report a problem](https://github.com/Hemi131/Pierside/is
 
 ### The start screen says the engine isn't running
 
-The app uses the engine your `docker` command uses (`DOCKER_HOST`, or the current docker context), unless you chose another one in Pierside. Start that engine, check that `docker info` works in a terminal, then click **Try again**. If it reaches the wrong engine, click **Choose another context** and pick the right one; this doesn't change your `docker` command's context.
+The app uses the engine your `docker` command uses (`DOCKER_HOST`, or the current docker context), unless you chose another one in Pierside. Start that engine, check that `docker info` works in a terminal, then click **Try again**. If it reaches the wrong engine, click **Choose another engine** and pick the right one; this doesn't change your `docker` command's context.
 
 ### Windows: Pierside's own engine
 
@@ -47,7 +51,7 @@ If its line on the start screen says WSL isn't installed or not ready, **Install
 
 ### Windows: Docker Engine in WSL
 
-Choose the distro under **Docker Engine in WSL** (**Choose another context** on the start screen, or **About → Local engine → Change…**). If downloads fail with `docker-credential-…`, or the backend doesn't answer, see [Desktop app: Troubleshooting](desktop-app.md#troubleshooting). What the distro needs is in [Docker Engine in WSL](desktop-app.md#docker-engine-in-wsl).
+Choose the distro under **Docker Engine in WSL** (**Choose another engine** on the start screen, or **About → Local engine → Change…**). If downloads fail with `docker-credential-…`, or the backend doesn't answer, see [Desktop app: Troubleshooting](desktop-app.md#troubleshooting). What the distro needs is in [Docker Engine in WSL](desktop-app.md#docker-engine-in-wsl).
 
 ### Windows says it "protected your PC"
 

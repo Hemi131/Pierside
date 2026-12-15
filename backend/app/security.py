@@ -24,6 +24,10 @@ Rules (both doors unless noted):
 How the UI gets the token: the backend writes it to TOKEN_FILE (root-only, inside its container);
 the extension UI reads it with Rancher's *local* docker CLI (`docker exec <backend> cat ...`), a
 channel only the local user with Docker access has. See ui/src/api/ddclient.ts.
+The desktop app creates its backend container with the token in its environment (PIERSIDE_WS_TOKEN,
+app/src-tauri/src/backend.rs) and reads it back with `docker inspect`, saving a `docker exec` per start.
+That is no weaker: whoever may inspect the container may exec into it. Such a token stays the same
+across restarts of the container; only a new container gets a new one.
 """
 
 import logging
@@ -31,6 +35,7 @@ import os
 import secrets
 from urllib.parse import parse_qs
 
+from app import timing
 from app.config import WS_TOKEN, public_port
 from app.services import hostenv
 
@@ -79,6 +84,7 @@ class Guard:
             or (http and method == "OPTIONS")  # CORS preflight (dev origins only, see CORS config); the request itself needs the token
         )
         if allowed:
+            timing.mark("first request", once=True)
             return await self.app(scope, receive, send)
 
         log.warning("rejected %s %s %s via %s (origin=%r, token=%s)", scope["type"], method, path, self.door, origin, "present" if token else "missing")

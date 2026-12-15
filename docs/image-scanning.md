@@ -40,7 +40,7 @@ If your engines can't reach ghcr.io and mirror.gcr.io, or shouldn't, point Piers
 - **Java database repository** (shown when Java archives are checked): where the Java database comes from, e.g. `nexus.example.com:8443/aquasec/trivy-java-db`. Without a tag, `:1` is used.
 - **Skip TLS verification for the database:** for a registry with a company certificate. Trivy's container doesn't know your company's certificate authority; with this on, the database download (Trivy's `--insecure`) and Pierside's check for a newer database don't verify the certificate, and plain HTTP is allowed too. A registry at `localhost` or a private IP address may use plain HTTP even without it.
 
-The registry must allow pulling without a login.
+If the registry wants a login, Pierside uses your `docker login` for it, as for [private images](image-updates.md#private-images): from your computer for the local engine, from the server for an SSH engine. Trivy gets it for that one download, in a file that is removed with its container.
 
 ## How the scan works
 

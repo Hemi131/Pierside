@@ -2942,6 +2942,7 @@ name = "pierside-app"
 version = "0.0.0"
 dependencies = [
  "auto-launch",
+ "getrandom 0.3.4",
  "notify-rust",
  "reqwest",
  "rustls",

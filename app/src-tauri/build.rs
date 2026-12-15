@@ -13,6 +13,8 @@ fn main() {
                 "start_engine",
                 "start_installed",
                 "contexts",
+                "choosing",
+                "backend_logs",
                 "use_context",
                 "use_wsl",
                 "use_own_engine",
@@ -31,6 +33,8 @@ fn main() {
                 "update_install",
                 "autostart_get",
                 "autostart_set",
+                "window_theme",
+                "saved_theme",
             ]),
         ),
     )

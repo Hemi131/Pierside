@@ -35,6 +35,7 @@ import tarfile
 import time
 from collections import deque
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
@@ -48,7 +49,7 @@ from app.services.docker_client import STREAM_TIMEOUT
 from app.services.engines import LOCAL_ID, engines
 from app.services.forwards import ForwardError, forwards
 from app.services.fsbrowse import exit_code
-from app.services import hostenv
+from app.services import debughelper, hostenv
 from app.services.helper import HELPER_IMAGE, HELPER_LABEL
 from app.services.hub import cpu_percent, mem_usage
 from app.services.mcp_access import ACTIONS, REFUSAL_PAUSE_S, Profile, approvals, children_allowed, name_allowed, path_allowed, tree_allowed
@@ -878,8 +879,16 @@ async def _exec_raw(cx: Ctx, cid: str, cmd: list[str], timeout: float = EXEC_TIM
     """_exec_cut with stdout and stderr as the bytes the command wrote. `env`: variables set for this
     exec, over the container's own (_ROOT_ENV). `stdin`: bytes written to the command's input once it
     has started; the input isn't closed after them, so the command must read exactly that many
-    (`head -c N`, as _WRITE_FILE does)."""
-    exe = await cx.docker.containers.container(cid).exec(cmd, stdout=True, stderr=True, stdin=stdin is not None, tty=False, privileged=privileged, user=user, workdir=workdir, environment=env)
+    (`head -c N`, as _WRITE_FILE does).
+
+    A container without `sh` that this call reaches through Pierside's helper (_without_sh) runs `cmd`
+    there instead, inside its own filesystem (_through_helper); stopping it (`stop`) still goes by the
+    container's PID namespace, which the helper shares."""
+    on = cid
+    if via := _VIA_HELPER.get().get(cid):
+        on, cmd, user, env = via[0], _through_helper(via, cmd, user), "0", _helper_env(env)
+        privileged, workdir = False, None
+    exe = await cx.docker.containers.container(on).exec(cmd, stdout=True, stderr=True, stdin=stdin is not None, tty=False, privileged=privileged, user=user, workdir=workdir, environment=env)
     out, err = bytearray(), bytearray()  # grown in place: `bytes +=` copies everything per frame
     cut = False
 
@@ -1049,7 +1058,138 @@ def _can_walk(cx: Ctx, path: str) -> None:
         raise Denied(f"Not everything below {path} is a path this connection may use ({', '.join(patterns) or 'none are set'}); deleting or changing a whole folder needs a pattern that allows everything below it, e.g. {path.rstrip('/')}/**")
 
 
+# ---- containers without `sh`, through Pierside's helper (services/debughelper.py) ---------------------
+# A running container without `sh` is reached, for one file tool's call, through a helper that joins its
+# PID namespace and runs Pierside's own busybox inside the container's filesystem: the same checked
+# scripts run there, a tmpfs is seen as the container sees it, and only busybox's applets run (PATH leads
+# nowhere), never a program of the container's. The container's own user (exec user "") is kept: the
+# scripts run as its uid:gid with no groups and no capabilities (debughelper.as_user); root ("0") as
+# root. Where the helper can't be used (debughelper.Unavailable), the tools go their old ways (the
+# archive API, uncheckedWrites).
+
+# container id -> (helper id, the container's own uid:gid, or None when it couldn't be read)
+_VIA_HELPER: ContextVar[dict[str, tuple[str, tuple[int, int] | None]]] = ContextVar("pierside_mcp_via_helper", default={})
+_HAS_SH: dict[tuple[str, str], bool] = {}  # (engine, container id) -> whether it has `sh`, once known
+_HAS_SH_MAX = 2000
+
+
+def _through_helper(via: tuple[str, tuple[int, int] | None], cmd: list[str], user: str) -> list[str]:
+    """`cmd` as the helper runs it for exec user `user` ("" = the container's own, "0" = root, or uid[:gid])."""
+    _hid, own = via
+    if user in ("0", "0:0", "root"):
+        return debughelper.chrooted(cmd)
+    if user == "":
+        ids = own
+    elif re.fullmatch(r"\d+(:\d+)?", user):
+        uid, _, gid = user.partition(":")
+        ids = (int(uid), int(gid or uid))
+    else:
+        ids = None
+    if ids is None:
+        raise ToolError("Pierside couldn't tell which user this container runs as, so it can't act as that user here")
+    return debughelper.as_user(cmd, *ids)
+
+
+def _helper_env(env: list[str] | None) -> list[str]:
+    """The exec's variables, with a PATH that leads nowhere: only busybox's applets run."""
+    return [e for e in env or [] if not e.startswith("PATH=")] + [debughelper.NO_PATH]
+
+
+async def _has_sh(cx: Ctx, cid: str) -> bool | None:
+    """Whether the running container has `sh` (None: not known now, e.g. it stopped). Remembered per
+    container: a container's image doesn't change."""
+    key = (cx.engine, cid)
+    if key in _HAS_SH:
+        return _HAS_SH[key]
+    try:
+        code, out, err, _cut, _ = await _exec_raw(cx, cid, ["sh", "-c", "exit 0"], timeout=15, env=_ROOT_ENV)
+    except aiodocker.DockerError as e:
+        if not _NO_SH.search(str(e.message or "")):
+            return None
+        found = False
+    else:
+        text = out.decode("utf-8", "replace")
+        if code == 0:
+            found = True
+        elif not err.strip() and text.startswith("OCI runtime exec failed") and _NO_SH.search(text):
+            found = False
+        else:
+            return None
+    if len(_HAS_SH) >= _HAS_SH_MAX:
+        _HAS_SH.clear()
+    _HAS_SH[key] = found
+    return found
+
+
+@asynccontextmanager
+async def _without_sh(cx: Ctx, c: dict):
+    """For the call within: a running container `c` without `sh` is reached through a helper of its own,
+    removed afterwards. A container with `sh`, one that isn't running, or one the helper can't reach
+    (debughelper.Unavailable, logged): nothing changes."""
+    cid = c["Id"]
+    if c.get("State") != "running" or cid in _VIA_HELPER.get() or await _has_sh(cx, cid) is not False:
+        yield
+        return
+    await _ensure_helper_image(cx)  # also the sweep of never-started MCP helpers, which this label is
+    try:
+        hid, _info = await debughelper.create(cx.docker, cid, labels={HELPER_LABEL: "mcp", f"{HELPER_LABEL}.debug": cid})
+    except debughelper.Unavailable as e:
+        log.info("no helper for container %s without sh on engine %s: %s", cid[:12], cx.engine, e)
+        yield
+        return
+    try:
+        own = await debughelper.owner(cx.docker, hid)
+        token = _VIA_HELPER.set({**_VIA_HELPER.get(), cid: (hid, own)})
+        try:
+            yield
+        finally:
+            _VIA_HELPER.reset(token)
+    finally:
+        # Its own task: also when the call is cancelled. AutoRemove + its `sleep` are the backstop.
+        removal = _in_background(cx, debughelper.remove(cx.docker, hid))
+        await asyncio.wait({removal}, timeout=10)
+
+
+# The type bits of Go's os.FileMode (what the archive API's stat gives), from a Unix st_mode.
+_GO_TYPES = {0o040000: 1 << 31, 0o120000: 1 << 27, 0o010000: 1 << 25, 0o140000: 1 << 24, 0o060000: 1 << 26, 0o020000: (1 << 26) | (1 << 21)}
+# lstat of "$1" (never following a link): "<st_mode hex> <size> <mtime>", then the link's target.
+_STAT_ONE = '[ -e "$1" ] || [ -L "$1" ] || exit 2; stat -c "%f %s %Y" -- "$1" || exit 1; if [ -L "$1" ]; then readlink -- "$1"; fi'
+
+
+def _go_mode(st_mode: int) -> int:
+    mode = (st_mode & 0o777) | _GO_TYPES.get(st_mode & 0o170000, 0)
+    for bit, go in ((0o4000, 1 << 23), (0o2000, 1 << 22), (0o1000, 1 << 20)):
+        if st_mode & bit:
+            mode |= go
+    return mode
+
+
+async def _stat_via_helper(cx: Ctx, cid: str, path: str) -> dict | None:
+    """_stat inside the container, as root, through its helper: the same fields the archive API gives."""
+    code, out, err, _cut, _ = await _exec_raw(cx, cid, ["sh", "-c", _STAT_ONE, "sh", path], user="0", env=_ROOT_ENV)
+    if code == 2:
+        return None
+    first, _, link = out.decode("utf-8", "surrogateescape").partition("\n")
+    parts = first.split()
+    if code != 0 or len(parts) != 3:
+        raise ToolError(f"Couldn't look at {path}: {err.decode('utf-8', 'replace').strip() or 'no answer'}")
+    raw, size, mtime = parts
+    st_mode = int(raw, 16)
+    stat = {
+        "name": posixpath.basename(path) or "/",
+        "size": int(size),
+        "mode": _go_mode(st_mode),
+        "mtime": datetime.fromtimestamp(int(mtime), timezone.utc).isoformat(),
+        "linkTarget": "",
+    }
+    if st_mode & 0o170000 == 0o120000:
+        stat["linkTarget"] = link[:-1] if link.endswith("\n") else link
+    return stat
+
+
 async def _stat(cx: Ctx, cid: str, path: str) -> dict | None:
+    if cid in _VIA_HELPER.get():
+        return await _stat_via_helper(cx, cid, path)
     try:
         async with cx.docker._query(f"containers/{cid}/archive", method="HEAD", params={"path": path}) as resp:
             header = resp.headers.get("X-Docker-Container-Path-Stat")
@@ -1476,9 +1616,11 @@ async def connection_info(cx: Ctx, args: dict) -> Out:
                 "appliesTo": "the file tools, in containers and inside volumes",
                 "maxFileBytes": MAX_FILE_BYTES,
                 "writesWithoutSh": (
-                    "allowed: in a running container without sh, write_file and make_folder write through Docker without the check for a folder swapped for a link"
+                    "allowed: a running container without sh is reached through Pierside's own tools, with the usual checks; where those can't "
+                    "reach it, write_file and make_folder write through Docker without the check for a folder swapped for a link"
                     if p.unchecked_writes()
-                    else "refused: in a running container without sh, writing files needs the container stopped first"
+                    else "refused where Pierside's own tools can't reach a running container without sh (usually they can, with the usual "
+                    "checks); then writing files there needs the container stopped first"
                 ),
             },
             "logs": {"defaultLines": min(200, limit), "maxLinesPerRequest": limit, "containsSearchesOnly": f"the newest {limit} lines of the window"},
@@ -2516,6 +2658,11 @@ _LISTING = {"total": _I, "lines": _strs(), "lsErrors": _opt(_S), "truncated": _T
 )
 async def list_files(cx: Ctx, args: dict) -> Out:
     c = await _resolve(cx, args.get("container"))
+    async with _without_sh(cx, c):  # no `sh` in it: through Pierside's helper
+        return await _list_files_in(cx, c, args)
+
+
+async def _list_files_in(cx: Ctx, c: dict, args: dict) -> Out:
     _refuse_paused(c)
     path = _norm_path(args.get("path"))
     _can_list(cx, path)
@@ -2552,6 +2699,11 @@ _FILE_TEXT = _obj(path=_S, **_TEXT_FIELDS)
 )
 async def read_file(cx: Ctx, args: dict) -> Out:
     c = await _resolve(cx, args.get("container"))
+    async with _without_sh(cx, c):  # no `sh` in it: through Pierside's helper
+        return await _read_file_in(cx, c, args)
+
+
+async def _read_file_in(cx: Ctx, c: dict, args: dict) -> Out:
     _refuse_paused(c)
     path = _norm_path(args.get("path"))
     _can_read(cx, path)
@@ -2653,6 +2805,11 @@ def _grep_match(line: str, files: set[str], longest: int | None = None) -> dict 
 )
 async def search_files(cx: Ctx, args: dict) -> Out:
     c = await _resolve(cx, args.get("container"))
+    async with _without_sh(cx, c):  # no `sh` in it: through Pierside's helper
+        return await _search_files_in(cx, c, args)
+
+
+async def _search_files_in(cx: Ctx, c: dict, args: dict) -> Out:
     _refuse_paused(c)
     path = _norm_path(args.get("path"))
     pattern = _text(args, "pattern")
@@ -2899,8 +3056,8 @@ WRITE_TREE_TIMEOUT_S = 120  # delete_path / change_permissions of a whole folder
 # The answer when a running container has no sh and the connection hasn't allowed writing without the checks.
 # request_access can't grant this, so the assistant is told to tell the user, and where the setting is.
 _NO_SH_WRITE = (
-    "This container has no `sh`, which Pierside needs to write files safely while it runs (to make sure a folder on the way "
-    "wasn't just replaced by a link). Tell the user, so they can choose: either the container is stopped and the write tried "
+    "This container has no `sh`, and Pierside's own tools couldn't reach it here, so it can't write files safely while it runs "
+    "(making sure a folder on the way wasn't just replaced by a link). Tell the user, so they can choose: either the container is stopped and the write tried "
     "again, or they allow such writes for this connection in Pierside: AI access, edit the connection, tick \"Also write to "
     "running containers that have no shell\" under \"Change files\" (with \"Allow everything\", it is under that switch). "
     "request_access can't ask for this"
@@ -2954,7 +3111,7 @@ def _refused_whole(err: str, path: str) -> bool:
 
 # delete_path / change_permissions have no unchecked way (uncheckedWrites is for writing only), and act in running containers only.
 _NO_SH_TREE = (
-    "This container has no `sh`, which {what} needs. Stopping the container won't help: {done} only in running "
+    "This container has no `sh`, and Pierside's own tools couldn't reach it here, which {what} needs. Stopping the container won't help: {done} only in running "
     "containers. Tell the user, if it still has to be done"
 )
 
@@ -3014,6 +3171,11 @@ async def _write_archive(cx: Ctx, c: dict, path: str, raw: bytes, stat: dict | N
 )
 async def write_file(cx: Ctx, args: dict) -> Out:
     c = await _resolve(cx, args.get("container"))
+    async with _without_sh(cx, c):  # no `sh` in it: through Pierside's helper
+        return await _write_file_in(cx, c, args)
+
+
+async def _write_file_in(cx: Ctx, c: dict, args: dict) -> Out:
     _refuse_paused(c)
     path = _norm_path(args.get("path"))
     content = args.get("content")
@@ -3076,6 +3238,11 @@ async def _missing_folders(cx: Ctx, cid: str, path: str) -> list[str]:
 )
 async def make_folder(cx: Ctx, args: dict) -> Out:
     c = await _resolve(cx, args.get("container"))
+    async with _without_sh(cx, c):  # no `sh` in it: through Pierside's helper
+        return await _make_folder_in(cx, c, args)
+
+
+async def _make_folder_in(cx: Ctx, c: dict, args: dict) -> Out:
     _refuse_paused(c)
     path = _norm_path(args.get("path"))
     _can_read(cx, path)
@@ -3125,6 +3292,11 @@ async def make_folder(cx: Ctx, args: dict) -> Out:
 )
 async def delete_path(cx: Ctx, args: dict) -> Out:
     c = await _resolve(cx, args.get("container"))
+    async with _without_sh(cx, c):  # no `sh` in it: through Pierside's helper
+        return await _delete_path_in(cx, c, args)
+
+
+async def _delete_path_in(cx: Ctx, c: dict, args: dict) -> Out:
     _refuse_paused(c)
     path = _norm_path(args.get("path"))
     _can_read(cx, path)
@@ -3161,6 +3333,11 @@ async def delete_path(cx: Ctx, args: dict) -> Out:
 )
 async def change_permissions(cx: Ctx, args: dict) -> Out:
     c = await _resolve(cx, args.get("container"))
+    async with _without_sh(cx, c):  # no `sh` in it: through Pierside's helper
+        return await _change_permissions_in(cx, c, args)
+
+
+async def _change_permissions_in(cx: Ctx, c: dict, args: dict) -> Out:
     _refuse_paused(c)
     path = _norm_path(args.get("path"))
     mode = _text(args, "mode")

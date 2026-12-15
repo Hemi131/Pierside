@@ -25,7 +25,7 @@ from contextvars import ContextVar
 from typing import TypeVar
 
 import aiodocker
-import asyncssh
+from app.lazy import asyncssh
 
 from app.services import fsbrowse, fswrite
 from app.services.docker_client import get_docker, query_json

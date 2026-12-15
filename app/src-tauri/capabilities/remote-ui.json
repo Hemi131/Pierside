@@ -9,6 +9,7 @@
   "permissions": [
     "core:default",
     "core:window:allow-set-theme",
+    "allow-window-theme",
     "allow-reconnect",
     "allow-choose-context",
     "allow-app-engine",

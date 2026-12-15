@@ -202,18 +202,31 @@ async def _reap_loop() -> None:
 
 
 def forget_helpers() -> None:
-    """After an engine switch: the volume helpers known belong to the engine left."""
+    """After an engine switch: the volume helpers known belong to the engine left (and the debug
+    helpers of the Files tab, with the containers routed to them)."""
+    from app.services import debughelper, snapshot
+
     _helpers.clear()
+    debughelper.forget()
+    snapshot.forget()
 
 
-async def remove_all_helpers() -> None:
-    """Remove every helper container of this install on the active engine (see the module's docstring)."""
-    _helpers.clear()
-    try:
-        stale = await query_json("containers/json", params={"all": "1", "filters": f'{{"label":["{HELPER_LABEL}=true"]}}'})
-    except Exception:
-        return
-    await asyncio.gather(*(_remove(c["Id"]) for c in stale if _ours(c.get("Labels"))), return_exceptions=True)
+async def stale_helpers() -> list[str]:
+    """The ids of every helper container of this install (and unlabelled old ones) on the active engine."""
+    found = await query_json("containers/json", params={"all": "1", "filters": f'{{"label":["{HELPER_LABEL}=true"]}}'})
+    return [c["Id"] for c in found if _ours(c.get("Labels"))]
+
+
+async def remove_all_helpers(only: list[str] | None = None) -> None:
+    """Remove every helper container of this install on the active engine (see the module's docstring).
+    `only`: just these (the ones `stale_helpers` found at startup), so a helper made since then stays."""
+    if only is None:
+        _helpers.clear()
+        try:
+            only = await stale_helpers()
+        except Exception:
+            return
+    await asyncio.gather(*(_remove(cid) for cid in only), return_exceptions=True)
 
 
 async def remove_idle_volume_helpers() -> None:

@@ -12,6 +12,7 @@
  * The only file that may use window.__TAURI__ (dev/tests/test_host_imports.mjs checks).
  */
 import { browserHost } from "./browser";
+import { registryLogins } from "./registryLogins";
 import type { CliHandlers, CliRun, Host, OwnEngineStatus, Severity } from "./types";
 
 interface TauriChannel<T> {
@@ -97,6 +98,17 @@ export function tauriHost(): Host {
     };
   }
 
+  // Pierside's host helper (app/src-tauri/src/hostbin.rs): the Claude Code / Devin CLI setup and the
+  // docker logins. Rejects like Rancher's host.cli.exec, with {stderr, message}, which api/assistants.ts shows.
+  async function runHostBinary(name: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+    try {
+      return await invoke<{ stdout: string; stderr: string }>("run_host_binary", { name, args });
+    } catch (e) {
+      const message = String((e as Error)?.message ?? e);
+      throw { stderr: message, message };
+    }
+  }
+
   return {
     ...base,
     kind: "app",
@@ -118,16 +130,12 @@ export function tauriHost(): Host {
       return Array.isArray(r) ? r : [r];
     },
     dockerCli,
-    // The Claude Code / Devin CLI setup helper (app/src-tauri/src/hostbin.rs). Rejects like Rancher's
-    // host.cli.exec, with {stderr, message}, which api/assistants.ts shows.
-    async runHostBinary(name, args) {
-      try {
-        return await invoke<{ stdout: string; stderr: string }>("run_host_binary", { name, args });
-      } catch (e) {
-        const message = String((e as Error)?.message ?? e);
-        throw { stderr: message, message };
-      }
-    },
+    runHostBinary,
+    // The user's docker logins, where the app's docker CLI keeps them (inside the WSL distro when it runs there).
+    registryCredentials: registryLogins(runHostBinary, platform(), async () => {
+      const p = await prefix;
+      return p[0] === "wsl.exe" && p[1] === "-d" ? p[2] : null;
+    }),
     appUpdate: {
       check: () => invoke<{ version: string } | null>("update_check"),
       async install(onProgress) {
@@ -145,7 +153,10 @@ export function tauriHost(): Host {
       set: (s) => invoke<void>("autostart_set", { enabled: s.enabled, minimized: s.minimized }),
     },
     // The title bar (and, on Windows, the webview's prefers-color-scheme) of the one window "main".
-    setWindowTheme: (mode) => void invoke("plugin:window|set_theme", { label: "main", value: mode }).catch(() => undefined),
+    // The app also keeps the choice, so its start screen opens in it next time; an app without that
+    // command (older than this UI) still gets the frame's colours.
+    setWindowTheme: (mode) =>
+      void invoke("window_theme", { mode }).catch(() => invoke("plugin:window|set_theme", { label: "main", value: mode }).catch(() => undefined)),
     reconnect,
     chooseContext: () => void invoke("choose_context").catch(() => undefined),
     ownEngine: {

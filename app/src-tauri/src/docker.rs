@@ -220,18 +220,36 @@ pub fn cli_default_command(docker: &Path, args: &[&str]) -> Command {
 
 /// Run to completion (or `timeout`), collecting the output.
 pub fn run(docker: &Cli, args: &[&str], timeout: Duration) -> Output {
+    run_c(docker, args, timeout, &|| false)
+}
+
+/// `run` that ends early when `cancel` says so (the start screen's Change while a read waits on a
+/// slow engine). Only for reads: a write cut in the middle may have half happened. A cancelled run
+/// looks like a timeout (code None).
+pub fn run_c(docker: &Cli, args: &[&str], timeout: Duration, cancel: &dyn Fn() -> bool) -> Output {
     let started = Instant::now();
-    let out = run_untimed(command(docker, args), &docker.display(), timeout);
+    let out = run_untimed(command(docker, args), &docker.display(), timeout, cancel);
     // PIERSIDE_TIMING=1 (development): how long each call of the start took.
     if std::env::var_os("PIERSIDE_TIMING").is_some() {
-        eprintln!("{:>6} ms  docker {}", started.elapsed().as_millis(), args.join(" "));
+        eprintln!("{:>6} ms  docker {}", started.elapsed().as_millis(), shown_args(args));
     }
     out
 }
 
+/// The arguments as the timing lines show them: never the backend's session token (`docker run -e`).
+pub fn shown_args(args: &[&str]) -> String {
+    let secret = format!("{}=", crate::backend::TOKEN_ENV);
+    args.iter().map(|a| if a.starts_with(&secret) { format!("{secret}***") } else { a.to_string() }).collect::<Vec<_>>().join(" ")
+}
+
 /// `run` without the app's chosen context: the CLI as the user's terminal has it.
 pub fn run_cli_default(docker: &Path, args: &[&str], timeout: Duration) -> Output {
-    run_untimed(cli_default_command(docker, args), &docker.display().to_string(), timeout)
+    run_untimed(cli_default_command(docker, args), &docker.display().to_string(), timeout, &|| false)
+}
+
+/// `run_cli_default` against one named context (the start screen's check of each context in the list).
+pub fn probe_context(docker: &Path, context: &str, timeout: Duration) -> Output {
+    run_cli_default(docker, &["--context", context, "version", "--format", "{{.Server.Version}}"], timeout)
 }
 
 /// Any program, without a console window (wsl.exe for the list of distros).
@@ -239,10 +257,10 @@ pub fn run_program(mut cmd: Command, timeout: Duration) -> Output {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let what = cmd.get_program().to_string_lossy().into_owned();
-    run_untimed(cmd, &what, timeout)
+    run_untimed(cmd, &what, timeout, &|| false)
 }
 
-fn run_untimed(mut cmd: Command, what: &str, timeout: Duration) -> Output {
+fn run_untimed(mut cmd: Command, what: &str, timeout: Duration, cancel: &dyn Fn() -> bool) -> Output {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -250,12 +268,12 @@ fn run_untimed(mut cmd: Command, what: &str, timeout: Duration) -> Output {
     };
     let out = reader(child.stdout.take());
     let err = reader(child.stderr.take());
-    let code = wait(&mut child, timeout);
+    let code = wait(&mut child, timeout, cancel);
     Output { code, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() }
 }
 
 /// Like `run`, with each stdout line handed to `on_line` as it comes (on this thread).
-pub fn run_lines(docker: &Cli, args: &[&str], timeout: Duration, on_line: &mut dyn FnMut(&str)) -> Output {
+pub fn run_lines(docker: &Cli, args: &[&str], timeout: Duration, cancel: &dyn Fn() -> bool, on_line: &mut dyn FnMut(&str)) -> Output {
     let mut cmd = command(docker, args);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
@@ -279,6 +297,9 @@ pub fn run_lines(docker: &Cli, args: &[&str], timeout: Duration, on_line: &mut d
     let err = reader(child.stderr.take());
     let deadline = Instant::now() + timeout;
     loop {
+        if cancel() {
+            break; // wait ends it
+        }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) if Instant::now() < deadline => on_line(&line),
             Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
@@ -286,7 +307,7 @@ pub fn run_lines(docker: &Cli, args: &[&str], timeout: Duration, on_line: &mut d
             Ok(_) | Err(_) => break,
         }
     }
-    let code = wait(&mut child, deadline.saturating_duration_since(Instant::now()));
+    let code = wait(&mut child, deadline.saturating_duration_since(Instant::now()), cancel);
     Output { code, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() }
 }
 
@@ -326,12 +347,12 @@ fn reader<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Strin
     })
 }
 
-fn wait(child: &mut Child, timeout: Duration) -> Option<i32> {
+fn wait(child: &mut Child, timeout: Duration, cancel: &dyn Fn() -> bool) -> Option<i32> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status.code().unwrap_or(-1)),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) if Instant::now() < deadline && !cancel() => thread::sleep(Duration::from_millis(50)),
             _ => {
                 kill_tree(child.id());
                 let _ = child.kill();

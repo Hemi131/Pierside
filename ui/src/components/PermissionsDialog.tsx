@@ -31,9 +31,12 @@ export interface PermissionsTarget {
 export function PermissionsDialog({
   target,
   onClose,
+  noRecursive,
 }: {
   target: PermissionsTarget | null;
   onClose: (change: { mode: string; recursive: boolean } | null) => void;
+  /** Why "everything inside" isn't possible here (a stopped container), if it isn't. */
+  noRecursive?: string;
 }) {
   const [octal, setOctal] = useState("644");
   const [recursive, setRecursive] = useState(false);
@@ -46,7 +49,7 @@ export function PermissionsDialog({
   const bits = valid ? parseInt(octal.slice(-3), 8) : 0;
   const special = octal.length === 4 ? octal[0] : "";
   const toggle = (bit: number) => setOctal((special === "0" ? "" : special) + (bits ^ bit).toString(8).padStart(3, "0"));
-  const submit = () => valid && onClose({ mode: octal, recursive });
+  const submit = () => valid && onClose({ mode: octal, recursive: recursive && !noRecursive });
 
   return (
     <Dialog open={!!target} onClose={() => onClose(null)} maxWidth="xs" fullWidth>
@@ -97,8 +100,9 @@ export function PermissionsDialog({
         {target?.isDir && (
           <FormControlLabel
             sx={{ display: "flex" }}
-            control={<Checkbox size="small" checked={recursive} onChange={(e) => setRecursive(e.target.checked)} />}
+            control={<Checkbox size="small" checked={recursive && !noRecursive} disabled={!!noRecursive} onChange={(e) => setRecursive(e.target.checked)} />}
             label="Also apply to everything inside this folder"
+            title={noRecursive}
           />
         )}
       </DialogContent>

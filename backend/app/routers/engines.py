@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, field_validator
 
 from app.services import containers as containers_svc
-from app.services import docker_client, imageupdates, scanner
+from app.services import builds, credentials, docker_client, imageupdates, scanner
 from app.services.mcp_access import clients as mcp_clients, profiles as mcp_profiles
 from app.services.engines import LOCAL_ID, EngineConfig, EngineError, engines, probe, server_host_key
 from app.services.helper import forget_helpers, remove_all_helpers
@@ -149,6 +149,8 @@ async def remove_engine(engine_id: str):
     await watch.forget(engine_id)  # and its background watching
     scanner.forget_engine(engine_id)  # and where its scanner came from
     imageupdates.forget_engine(engine_id)  # and its image update results
+    builds.forget_engine(engine_id)  # and the builds Pierside ran there
+    credentials.forget_engine(engine_id)  # and the server's docker logins read for it (memory only)
     return {"ok": True}
 
 
@@ -156,10 +158,11 @@ async def _before_switch() -> None:
     """Runs while the Docker client still points at the engine being left: end its open shells (their
     clean-up kills the processes there) and remove Pierside's helpers there."""
     from app.ws.exec import close_all_sessions  # late: the ws modules import routers' helpers
-    from app.services import hostperf
+    from app.services import hostperf, snapshot
 
     try:
         await asyncio.gather(close_all_sessions(), hostperf.release_for_switch())
+        await snapshot.drop_all()  # stopped containers' snapshots there (after their shells ended)
         await remove_all_helpers()
     finally:
         # Cut short (the engine being left is unreachable, see EngineManager.activate): what was left

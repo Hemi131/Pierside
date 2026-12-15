@@ -10,21 +10,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app import timing
 from app.config import WS_TOKEN, public_port
 from app.security import DEV_ORIGINS
 from app.routers import downloads as downloads_router
-from app.routers import commands, compose, glance, hostperf, containers, imageupdates as imageupdates_router, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, notifications as notifications_router, projects, scans, standalone, swarm, system, volumes
-from app.services import hostenv, scanjobs, scanner, scanstore, volumecopy, volumexfer
+from app.routers import builds as builds_router, commands, compose, glance, hostperf, containers, imageupdates as imageupdates_router, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, notifications as notifications_router, projects, registries, scans, standalone, swarm, system, volumes
+from app.services import hostenv, scanjobs, scanner, scanstore, snapshot, volumecopy, volumexfer
 from app.services.docker_client import close_docker, get_docker
 from app.services.engines import LOCAL_URL, engines
 from app.services.hub import hub
 from app.services.forwards import forwards
 from app.services.selfport import discover_public_port
-from app.services.helper import remove_all_helpers
+from app.services.helper import remove_all_helpers, stale_helpers
 from app.services.mcp_access import clients as mcp_clients
-from app.services.mcp_scripts import remove_sandboxes
+from app.services.mcp_scripts import remove_sandboxes, stale_sandboxes
 from app.services.notifications import notifications
-from app.services.updates import start_image_cleanup
+from app.services.updates import note_version, start_image_cleanup
 from app.services.watch import watch
 from app.ws import events, exec as exec_ws, hostshell, logs, pull, stats, update as update_ws
 
@@ -40,25 +41,100 @@ async def _sweep_scans() -> None:
         log.debug("can't sweep scanner containers: %s", e)
 
 
+# ---- startup clean-up ------------------------------------------------------------------------------
+# What a previous run left behind is listed before the backend serves (a few quick list calls), and
+# removed afterwards in the background, so the first answer doesn't wait for it. Only what was listed
+# goes: a helper, script sandbox, scan or transfer this run starts in its first seconds stays.
+# The lifespan runs once per uvicorn server (socket and TCP), concurrently: both wait for the one listing.
+
+_leftovers: asyncio.Task | None = None
+_cleanup: asyncio.Task | None = None
+
+
+async def _quietly(what: str, coro) -> list[str]:
+    try:
+        return await coro
+    except Exception as e:  # never hold up startup for this
+        log.debug("can't list %s: %s", what, e)
+        return []
+
+
+async def _find_leftovers() -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    async with aiodocker.Docker(url=LOCAL_URL) as docker:
+        found = await asyncio.gather(
+            _quietly("helpers", stale_helpers()),  # stale helpers from a previous run (active engine)
+            _quietly("script sandboxes", stale_sandboxes(docker)),  # on the local engine, whatever engine is active
+            _quietly("scanner containers", scanner.stale(docker)),  # a scan cut short (SSH engines: before their first scan)
+            _quietly("transfer helpers", volumexfer.stale(docker)),  # volume backup / copy helpers
+            _quietly("snapshot images", snapshot.stale_images()),  # stopped containers' snapshots (active engine)
+        )
+    return found[0], found[1], found[2], found[3], found[4]
+
+
+
+async def _clean_up(found: tuple[list[str], list[str], list[str], list[str], list[str]]) -> None:
+    helpers, sandboxes, scans, transfers, snapshot_images = found
+    async with timing.step("startup clean-up"):
+        await remove_all_helpers(only=helpers)
+        await snapshot.sweep_images(only=snapshot_images)  # after their throwaways went with the helpers
+        await remove_sandboxes(only=sandboxes)
+        if scans or transfers:
+            try:
+                async with aiodocker.Docker(url=LOCAL_URL) as docker:
+                    await scanner.sweep(docker, only=scans)
+                    await volumexfer.sweep(docker, only=transfers)
+            except Exception as e:
+                log.debug("can't sweep scanner containers: %s", e)
+        await asyncio.to_thread(scanstore.prune)
+        start_image_cleanup()  # images left behind by earlier versions
+        # Once per process (this task runs once): "Pierside updated" after an update.
+        try:
+            await asyncio.to_thread(note_version)
+        except Exception as e:
+            log.debug("can't note the version: %s", e)
+
+
+async def _start_clean_up() -> None:
+    global _leftovers, _cleanup
+    if _leftovers is None:
+        _leftovers = asyncio.ensure_future(_find_leftovers())
+    found = await _leftovers
+    if _cleanup is None:
+        _cleanup = asyncio.create_task(_clean_up(found))
+
+
+async def _stop_clean_up() -> None:
+    if _cleanup is not None and not _cleanup.done():
+        _cleanup.cancel()
+        try:
+            await _cleanup
+        except BaseException:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    await discover_public_port()
-    await hostenv.detect_local_engine()  # names the local engine before anything lists it
-    await engines.startup()
-    await forwards.startup()
-    await remove_all_helpers()  # stale helpers from a previous run
-    await remove_sandboxes()  # script sandboxes (on the local engine, whatever engine is active)
-    await _sweep_scans()  # scanner containers of a scan cut short (SSH engines: before their first scan)
-    await asyncio.to_thread(scanstore.prune)
-    start_image_cleanup()  # images left behind by earlier versions
+    async with timing.step("discover_public_port"):
+        await discover_public_port()
+    async with timing.step("detect_local_engine"):
+        await hostenv.detect_local_engine()  # names the local engine before anything lists it
+    async with timing.step("engines.startup"):
+        await engines.startup()
+    async with timing.step("forwards.startup"):
+        await forwards.startup()
+    async with timing.step("leftovers listed"):
+        await _start_clean_up()
     watch.start()
+    timing.mark("lifespan done")
     yield
+    await _stop_clean_up()
     await watch.stop()
     await scanjobs.shutdown()
     await volumecopy.shutdown()
     await hub.shutdown()
     await forwards.shutdown()
     await mcp_clients.shutdown()
+    await snapshot.drop_all()
     await remove_all_helpers()
     await remove_sandboxes()
     await _sweep_scans()
@@ -144,6 +220,7 @@ app.include_router(hostdisk.router)
 app.include_router(networks.router)
 app.include_router(system.router)
 app.include_router(images.router)
+app.include_router(builds_router.router)
 app.include_router(scans.router)
 app.include_router(swarm.router)
 app.include_router(engines_router.router)
@@ -151,6 +228,7 @@ app.include_router(standalone.router)
 app.include_router(commands.router)
 app.include_router(glance.router)
 app.include_router(imageupdates_router.router)
+app.include_router(registries.router)
 app.include_router(notifications_router.router)
 app.include_router(hostperf.router)
 app.include_router(mcp.router)

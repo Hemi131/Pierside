@@ -8,6 +8,7 @@ when they don't run as root: the server-files feature then retries through a hel
 
 import asyncio
 import posixpath
+import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -59,9 +60,24 @@ async def _exec(cid: str, cmd: list[str], user: str = "", stdin: bytes | AsyncIt
     read. Docker's input can't be half-closed without closing the output too, so the command must read
     exactly as many bytes as it is given (`head -c N`). If `stdin` itself fails (an upload broke off),
     the connection is closed, which ends the command's input early so its script can clean up; that is
-    waited for, then the error is raised."""
-    c = get_docker().containers.container(cid)
-    exe = await c.exec(cmd, stdout=True, stderr=True, stdin=stdin is not None, tty=False, user=user)
+    waited for, then the error is raised.
+
+    A container without a shell that the Files tab routed through the debug helper (debughelper.route)
+    runs `cmd` there instead, inside its filesystem, always as root (`user` doesn't apply; owners of
+    new entries are given by the scripts)."""
+    from app.services import debughelper, snapshot
+
+    if snapshot.routed(cid):  # stopped: its Files snapshot (services/snapshot.py), as root
+        return await snapshot.run_files(cid, cmd, stdin)
+    if debughelper.routed(cid):
+        return await debughelper.run_files(cid, cmd, stdin)
+    return await exec_with(get_docker(), cid, cmd, user=user, stdin=stdin)
+
+
+async def exec_with(docker: aiodocker.Docker, cid: str, cmd: list[str], user: str = "", stdin: bytes | AsyncIterator[bytes] | None = None, env: list[str] | None = None) -> tuple[int | None, bytes, bytes]:
+    """`_exec` on a given engine, never routed (see _exec). `env`: added to the exec's environment."""
+    c = docker.containers.container(cid)
+    exe = await c.exec(cmd, stdout=True, stderr=True, stdin=stdin is not None, tty=False, user=user, environment=env)
     out, err = bytearray(), bytearray()  # grown in place: `bytes +=` copies everything per frame
     failed: Exception | None = None
     async with exe.start(detach=False) as stream:
@@ -112,6 +128,13 @@ DENIED = 3  # the scripts' exit code for "no permission"
 NO_TOOLS = 4  # the scripts' exit code for "find / stat missing"
 _NO_TOOLS_TEXT = "no find or stat here"
 NO_SHELL = "This container has no shell tools (sh/find/stat), so its files can't be browsed."
+# The runtime's words when a container has no `sh` (also MCP's): exec's error, or the stream's text.
+NO_SH = re.compile(r'"sh": executable file not found|exec: "sh": stat [^:]*: no such file or directory|exec: "sh": no such file or directory|executable file `sh` not found')
+
+
+def lacks_shell(text: str) -> bool:
+    """Whether an exec failure says the container has no `sh` (see NO_SH)."""
+    return bool(NO_SH.search(text or ""))
 # Run first by scripts that list with find + stat: without them a listing would just come out empty.
 _NEED_FIND_STAT = (
     'command -v find >/dev/null 2>&1 && command -v stat >/dev/null 2>&1 || { echo "' + _NO_TOOLS_TEXT + '" >&2; exit 4; }; '
@@ -228,9 +251,17 @@ async def list_dir(cid: str | None, root: str, path: str, run: Runner | None = N
     for e in entries:
         e["linkToDir"] = e["type"] == "link" and e.pop("_full") in link_dirs
         e.pop("_full", None)
+    if cid is not None and full == "/" and _snapshot_routed(cid):  # Pierside's tools in the snapshot
+        entries = [e for e in entries if e["name"] != ".pierside"]
     entries.sort(key=lambda e: (not (e["type"] == "dir" or e["linkToDir"]), e["name"].lower()))
     rel = "/" + posixpath.relpath(full, root) if full != root else "/"
     return {"path": rel, "entries": entries}
+
+
+def _snapshot_routed(cid: str) -> bool:
+    from app.services import snapshot
+
+    return snapshot.routed(cid)
 
 
 SEARCH_LIMIT = 500  # most matches returned
@@ -338,9 +369,33 @@ async def file_size(cid: str, root: str, path: str, run: Runner | None = None) -
 
 
 async def stream_file(cid: str, root: str, path: str) -> AsyncIterator[bytes]:
+    from app.services import debughelper, snapshot
+    from app.services.helper import lease
+
     full = confine(root, path)
+    if snapshot.routed(cid):  # see _exec; the snapshot is kept while the download runs
+        sid = snapshot.files_sid(cid)
+        if sid is None:
+            raise FsError("Pierside's snapshot of this container has gone; try again", 409)
+        async with lease(sid, "download"):
+            async for chunk in _cat(sid, [snapshot.BUSYBOX, "cat", full], "0", [snapshot.NO_PATH]):
+                yield chunk
+        return
+    if debughelper.routed(cid):  # see _exec; the helper is kept while the download runs
+        hid = debughelper.helper_of(cid)
+        if hid is None:
+            raise FsError("Pierside's helper for this container has gone; try again", 409)
+        async with lease(hid, "download"):
+            async for chunk in _cat(hid, debughelper.chrooted(["cat", full]), "0", [debughelper.NO_PATH]):
+                yield chunk
+        return
+    async for chunk in _cat(cid, ["cat", full], "", None):
+        yield chunk
+
+
+async def _cat(cid: str, cmd: list[str], user: str, env: list[str] | None) -> AsyncIterator[bytes]:
     c = get_docker().containers.container(cid)
-    exe = await c.exec(["cat", full], stdout=True, stderr=False, stdin=False, tty=False)
+    exe = await c.exec(cmd, stdout=True, stderr=False, stdin=False, tty=False, user=user, environment=env)
     async with exe.start(detach=False) as stream:
         while True:
             msg = await stream.read_out()

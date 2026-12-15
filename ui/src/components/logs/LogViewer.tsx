@@ -27,13 +27,16 @@ import { copyText } from "../../utils/format";
 import { MONO } from "../../theme";
 import { fg, logSafe, stripAnsi } from "./ansi";
 import { inInteractiveTerminal } from "../../utils/keys";
-import { LogLine, MAX_LINES, useLogStream } from "./useLogStream";
+import { LogLine, MAX_LINES, useLogStream, type LogFeed } from "./useLogStream";
 import { xtermTheme } from "./xtermTheme";
 import { attachClipboardKeys } from "./clipboardKeys";
 import { markdownSnippet, selectedEntries } from "./snippet";
 
 export interface LogViewerProps {
+  /** The log WebSocket to read; "" with a `feed`. */
   path: string;
+  /** Lines from elsewhere instead of the WebSocket (a build's output); keep it the same object while shown. */
+  feed?: LogFeed;
   params?: Record<string, string>;
   /** ANSI-formatted prefix per line (e.g. coloured service name). */
   prefix?: (l: LogLine) => string;
@@ -58,7 +61,7 @@ function fmtTs(l: LogLine): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
 }
 
-export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filterKey, toolbarExtra, downloadName, active = true, stoppedLabel }: LogViewerProps) {
+export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter, filterKey, toolbarExtra, downloadName, active = true, stoppedLabel }: LogViewerProps) {
   const theme = useTheme();
   const { toast } = useFeedback();
   const host = useRef<HTMLDivElement>(null);
@@ -69,6 +72,8 @@ export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filte
   const searchInput = useRef<HTMLInputElement>(null);
 
   const [showTs, setShowTs] = usePersistentState("logs.timestamps", false);
+  const showTsRef = useRef(showTs);
+  showTsRef.current = showTs;
   const [streamSel, setStreamSel] = useState<StreamSel>("all");
   const [query, setQuery] = useState("");
   const [filterMode, setFilterMode] = useState(false);
@@ -78,10 +83,14 @@ export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filte
   const [truncated, setTruncated] = useState(0);
   const [lineCount, setLineCount] = useState(0);
   const [hasSelection, setHasSelection] = useState(false);
+  // A feed may bring lines without times (a finished build's record): then Timestamps has nothing to show.
+  const [timed, setTimed] = useState(!feed);
+  const timedRef = useRef(!feed);
+  const useTs = showTs && timed;
 
   // Settings read from inside WS callbacks.
-  const settings = useRef({ showTs, streamSel, query, filterMode, lineFilter, prefix, atBottom });
-  settings.current = { showTs, streamSel, query, filterMode, lineFilter, prefix, atBottom };
+  const settings = useRef({ showTs: useTs, timed, streamSel, query, filterMode, lineFilter, prefix, atBottom });
+  settings.current = { showTs: useTs, timed, streamSel, query, filterMode, lineFilter, prefix, atBottom };
 
   const passes = useCallback((l: LogLine) => {
     const s = settings.current;
@@ -219,7 +228,7 @@ export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filte
   useEffect(() => {
     rerender();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showTs, streamSel, filterMode, filterKey, filterMode ? query : ""]);
+  }, [useTs, streamSel, filterMode, filterKey, filterMode ? query : ""]);
 
   // Search highlighting.
   useEffect(() => {
@@ -244,6 +253,12 @@ export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filte
   const onLines = useCallback(
     (lines: LogLine[]) => {
       const b = buf.current;
+      if (!timedRef.current && lines.some((l) => l.k)) {
+        timedRef.current = true;
+        settings.current.showTs = showTsRef.current;
+        settings.current.timed = true;
+        setTimed(true);
+      }
       b.push(...lines);
       if (b.length > MAX_LINES) {
         const over = b.length - MAX_LINES;
@@ -261,13 +276,19 @@ export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filte
   );
 
   const onReset = useCallback(() => {
+    if (feed && timedRef.current) {
+      timedRef.current = false;
+      settings.current.showTs = false;
+      settings.current.timed = false;
+      setTimed(false);
+    }
     buf.current = [];
     setLineCount(0);
     setTruncated(0);
     term.current?.reset();
-  }, []);
+  }, [feed]);
 
-  const { state, error, dropped } = useLogStream(path, params ?? {}, { onLines, onReset });
+  const { state, error, dropped } = useLogStream(path, params ?? {}, { onLines, onReset }, feed);
 
   // Ctrl/Cmd+F focuses log search while this viewer is visible.
   useEffect(() => {
@@ -306,7 +327,7 @@ export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filte
       toast("info", "Select some log lines first", { keep: false });
       return;
     }
-    const lines = entries.map((l) => `${fmtTs(l)} ${plainPrefix ? plainPrefix(l) : ""}${stripAnsi(l.m)}`);
+    const lines = entries.map((l) => `${settings.current.timed ? fmtTs(l) + " " : ""}${plainPrefix ? plainPrefix(l) : ""}${stripAnsi(l.m)}`);
     const withTs = entries.filter((l) => l.k);
     const md = markdownSnippet(downloadName, lines, withTs.length ? fmtTs(withTs[0]) : undefined, withTs.length ? fmtTs(withTs[withTs.length - 1]) : undefined);
     await copyText(md);
@@ -396,8 +417,12 @@ export function LogViewer({ path, params, prefix, plainPrefix, lineFilter, filte
         {toolbarExtra}
         <Box sx={{ flex: 1 }} />
         <FormControlLabel
-          control={<Switch size="small" checked={showTs} onChange={(e) => setShowTs(e.target.checked)} />}
-          label={<Typography variant="body1">Timestamps</Typography>}
+          control={<Switch size="small" checked={useTs} disabled={!timed} onChange={(e) => setShowTs(e.target.checked)} />}
+          label={
+            <Tooltip title={timed ? "" : "This log has no times: it was kept without them"}>
+              <Typography variant="body1">Timestamps</Typography>
+            </Tooltip>
+          }
           sx={{ mr: 0.5 }}
         />
         <Divider orientation="vertical" flexItem />

@@ -12,7 +12,26 @@ A running container's **Files** tab is a file browser for its filesystem:
 
 Edits keep the file's owner and permissions. New files belong to the container's user.
 
-These actions use tools inside the container (`ls`, `rm`, `chmod`), so they need a container that has them. For minimal images without a shell, use the **debug shell** in the Exec tab.
+These actions use tools inside the container (`ls`, `rm`, `chmod`). A minimal image without a shell (distroless, `scratch`) works too: Pierside then reaches its files with its own tools, from a short-lived helper container that shares the container's processes, and the Files tab says **No shell: through Pierside's helper**. You see the files as the container does, a tmpfs included. The helper works as root, so it can open and change files the container's own user can't. New files still get the container's user. This needs a running container that has its own process namespace (not `--pid host`).
+
+### Stopped containers
+
+The Files tab works on a stopped container too, without starting it. Pierside takes a snapshot of it (a copy of what the container changed, as an image Pierside removes a minute after you leave) and shows the files from there, as they are stored. The tab says **Stopped: read from a snapshot**. When the container changed more than 1 GB, Pierside asks before copying it.
+
+Changes go into the container itself: uploads, edits, new folders and permissions of one file or folder, with owners and permissions kept. A stopped container has no tmpfs, so Pierside refuses to write where one is mounted when the container runs (it would be hidden then). Deleting and changing a whole folder's permissions need the container running.
+
+**Snapshot shell.** The Exec tab of a stopped container offers **Open snapshot shell**: a shell in a copy of the container, with Pierside's tools (busybox) and the container's own programs, without network, and with its volumes and bind mounts read-only, so nothing you do there reaches real data. **Changes…** lists what you changed (added, modified, deleted) and writes the ones you choose into the container: a new folder comes with the files you chose in it, owners and permissions are kept. **Leave snapshot** with changes not written yet asks what to do with them: write the ones you choose and leave, discard them and leave, or stay; leaving removes the copy. The same is asked when you exit the shell. If you go elsewhere in Pierside instead, the copy is kept for 10 minutes, and opening the snapshot shell again in that time continues it, with your changes (the Exec tab also offers **Review**).
+
+Pierside keeps the container safe from an outdated copy:
+
+- It takes a snapshot only while the container is stopped, and checks again afterwards: if the container started meanwhile, the snapshot is thrown away.
+- It writes only while the container is still stopped as it was when the snapshot was taken. Once it has run since, even if it stopped again, nothing is written: open a new snapshot shell. If it starts while the snapshot shell is open, the shell goes on and says so, with **Open live shell**.
+- A file that changed in the container since the snapshot (with `docker cp`, or from the Files tab) isn't overwritten: it is listed as a conflict.
+- If the container starts while Pierside writes, the writing stops, and Pierside says what was written.
+
+Deletions can't be written back (Docker can't delete files in a stopped container), nor can files on a tmpfs.
+
+**Images.** An image's ⋮ menu and its page have **Shell** too: a throwaway container from the image, without network, with Pierside's tools. Nothing you change there is kept.
 
 ## Volume contents
 

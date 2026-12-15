@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Alert, Box, Button, CircularProgress, IconButton, Link, Paper, Stack, Tab, Table, TableBody, TableCell, TableHead, TableRow, Tabs, Tooltip, Typography } from "@mui/material";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Alert, Box, Button, Chip, CircularProgress, IconButton, Link, Paper, Stack, Tab, Table, TableBody, TableCell, TableHead, TableRow, Tabs, Tooltip, Typography } from "@mui/material";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import StopIcon from "@mui/icons-material/Stop";
 import PlayArrowIcon from "@mui/icons-material/PlayArrow";
@@ -11,6 +11,7 @@ import RefreshIcon from "@mui/icons-material/Refresh";
 import ViewInArOutlinedIcon from "@mui/icons-material/ViewInArOutlined";
 import ArrowRightAltIcon from "@mui/icons-material/ArrowRightAlt";
 import SearchOffIcon from "@mui/icons-material/SearchOff";
+import CameraAltOutlinedIcon from "@mui/icons-material/CameraAltOutlined";
 import type { Container } from "../../api/types";
 import { api } from "../../api/ddclient";
 import { useEngine } from "../../hooks/useEngine";
@@ -24,7 +25,8 @@ import { ShellView } from "../../components/shell/ShellView";
 import { FileBrowser, containerFsApi } from "../../components/FileBrowser";
 import { StatsTab } from "./StatsTab";
 import { HealthTab } from "./HealthTab";
-import { relativeTime } from "../../utils/format";
+import { formatBytes, relativeTime } from "../../utils/format";
+import { snapshotSize } from "../../api/snapshots";
 import { isActive, statusLabel } from "./model";
 
 export const CONTAINER_TABS = [
@@ -194,15 +196,69 @@ function MountsTab({ c }: { c: Container }) {
   );
 }
 
+const STOPPED_CANNOT = {
+  delete: "Docker can't delete files in a stopped container. Start it to delete.",
+  chmodRecursive: "In a stopped container permissions change one entry at a time. Start it to change a whole folder.",
+};
+
+/** Before the first snapshot of a stopped container whose changes are large: ask (it copies them). */
+function StoppedFiles({ id, children }: { id: string; children: ReactNode }) {
+  const [size, setSize] = useState<number | null | "ok">(null);
+  useEffect(() => {
+    let stop = false;
+    snapshotSize(id)
+      .then((s) => !stop && setSize(s.large && s.sizeRw ? s.sizeRw : "ok"))
+      .catch(() => !stop && setSize("ok"));
+    return () => {
+      stop = true;
+    };
+  }, [id]);
+  if (size === "ok") return <>{children}</>;
+  if (size === null)
+    return (
+      <Box sx={{ display: "flex", justifyContent: "center", py: 4 }}>
+        <CircularProgress size={24} />
+      </Box>
+    );
+  return (
+    <EmptyState title="The container is stopped">
+      <Typography variant="body1" sx={{ mb: 2 }}>
+        Pierside shows a stopped container's files from a snapshot, which copies everything it changed: {formatBytes(size)} here. That takes a while and needs as much disk
+        space; the copy is removed a minute after you leave.
+      </Typography>
+      <Button variant="contained" startIcon={<CameraAltOutlinedIcon />} onClick={() => setSize("ok")}>
+        Browse its files
+      </Button>
+    </EmptyState>
+  );
+}
+
 export function ContainerDetail({ id, tab }: { id: string; tab?: string }) {
   const { containers } = useEngine();
   const { containerAction } = useActions();
   const c = findContainer(containers, id);
   const cid = c?.id;
-  const fs = useMemo(() => (cid ? containerFsApi(cid) : null), [cid]);
+  // A container without a shell: its files are reached through Pierside's helper (the backend says so).
+  const [viaHelper, setViaHelper] = useState(false);
+  useEffect(() => setViaHelper(false), [cid]);
+  const live = c?.state === "running" || c?.state === "paused";
+  // Stopped (exited / never started): its files come from a snapshot, changes go into the container.
+  const stopped = c?.state === "exited" || c?.state === "created";
+  const fs = useMemo(
+    () =>
+      cid
+        ? {
+            ...containerFsApi(cid),
+            onResult: (r: unknown) => {
+              if (r && typeof r === "object" && (r as { via?: string }).via === "helper") setViaHelper(true);
+            },
+            cannot: stopped ? STOPPED_CANNOT : undefined,
+          }
+        : null,
+    [cid, stopped],
+  );
   const tabs = CONTAINER_TABS.filter((t) => t.key !== "health" || c?.health);
   const active = tabs.some((t) => t.key === tab) ? tab! : "logs";
-  const live = c?.state === "running" || c?.state === "paused";
 
   if (!c) {
     return (
@@ -246,7 +302,15 @@ export function ContainerDetail({ id, tab }: { id: string; tab?: string }) {
           mounts: () => <MountsTab c={c} />,
           // Paused keeps the shell session and the file browser (with any unsaved edit); they carry on after Resume.
           exec: (visible) => (
-            <ShellView containerId={c.id} target={c} running={live} paused={c.state === "paused"} active={visible} onStart={() => void containerAction(c, "start")} />
+            <ShellView
+              containerId={c.id}
+              target={c}
+              running={live}
+              paused={c.state === "paused"}
+              active={visible}
+              onStart={() => void containerAction(c, "start")}
+              canSnapshot={stopped}
+            />
           ),
           files: () =>
             live ? (
@@ -256,8 +320,29 @@ export function ContainerDetail({ id, tab }: { id: string; tab?: string }) {
                     The container is paused: opening, saving and other file actions work again once it is resumed. Unsaved changes are kept.
                   </Alert>
                 )}
-                <FileBrowser key={c.startedAt ?? ""} fs={fs!} />
+                <FileBrowser
+                  key={c.startedAt ?? ""}
+                  fs={fs!}
+                  toolbar={
+                    viaHelper && (
+                      <Tooltip title="This container has no shell. Pierside reaches its files with its own tools from a helper container that shares its processes, as root: what you see is what the container sees, its tmpfs included. New files get the container's user.">
+                        <Chip size="small" variant="outlined" icon={<ViewInArOutlinedIcon />} label="No shell: through Pierside's helper" sx={{ ml: 1 }} />
+                      </Tooltip>
+                    )
+                  }
+                />
               </>
+            ) : stopped ? (
+              <StoppedFiles key={`${c.id}:${c.startedAt ?? ""}`} id={c.id}>
+                <FileBrowser
+                  fs={fs!}
+                  toolbar={
+                    <Tooltip title="The container is stopped. Pierside shows its files from a snapshot (a copy it removes later) and writes your changes into the container while it stays stopped. Deleting needs it running.">
+                      <Chip size="small" variant="outlined" icon={<CameraAltOutlinedIcon />} label="Stopped: read from a snapshot" sx={{ ml: 1 }} />
+                    </Tooltip>
+                  }
+                />
+              </StoppedFiles>
             ) : (
               <EmptyState title="The container isn't running">
                 <Typography variant="body1">Start it to browse its filesystem.</Typography>

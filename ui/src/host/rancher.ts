@@ -14,6 +14,7 @@
  */
 import { createDockerDesktopClient } from "@docker/extension-api-client";
 import { ApiError, fromDetail } from "./errors";
+import { registryLogins } from "./registryLogins";
 import type { CliHandlers, CliRun, Host, Severity } from "./types";
 
 type DD = ReturnType<typeof createDockerDesktopClient>;
@@ -133,9 +134,17 @@ export function rancherHost(): Host {
     return { close: () => proc.close() };
   }
 
+  async function runHostBinary(name: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+    const host = dd.extension.host;
+    if (!host) throw new Error("Pierside's host binaries aren't available");
+    const r = await host.cli.exec(name, args);
+    return { stdout: r.stdout, stderr: r.stderr };
+  }
+  const platform = (dd.host as { platform?: string }).platform ?? null;
+
   return {
     kind: dockerDesktop ? "docker-desktop" : "rancher",
-    platform: (dd.host as { platform?: string }).platform ?? null,
+    platform,
     request,
     token,
     diag(body) {
@@ -159,12 +168,9 @@ export function rancherHost(): Host {
       })) as { canceled: boolean; filePaths: string[] };
       return res.canceled ? null : res.filePaths;
     },
-    async runHostBinary(name, args) {
-      const host = dd.extension.host;
-      if (!host) throw new Error("Pierside's host binaries aren't available");
-      const r = await host.cli.exec(name, args);
-      return { stdout: r.stdout, stderr: r.stderr };
-    },
+    runHostBinary,
+    // The user's docker logins on this computer (the extension's engine uses the computer's docker CLI).
+    registryCredentials: registryLogins(runHostBinary, platform),
     dockerCli,
     canOpenSeparateWindow: true,
     // Inside Rancher, Ctrl+V goes to the app's Edit menu and never reaches the page as a paste event.

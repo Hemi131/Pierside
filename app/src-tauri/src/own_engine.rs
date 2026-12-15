@@ -305,14 +305,14 @@ fn dir_hint() -> PathBuf {
 }
 
 fn fail(title: &str, detail: String, hint: Option<&str>) -> Problem {
-    Problem { title: title.into(), detail, hint: hint.map(Into::into), installed: None }
+    Problem { title: title.into(), detail, hint: hint.map(Into::into), installed: None, retry: false }
 }
 
 /// A WSL failure: when only a change to Windows fixes it, say that (the start screen then offers
 /// Install WSL next to Pierside's engine), else the usual hint.
 fn wsl_fail(title: &str, detail: String, hint: &str) -> Problem {
     match blocked(&detail) {
-        Some(b) if b.can_install => fail(title, detail, Some(&format!("{} Choose another context: Install WSL is offered there, under Pierside's own engine.", b.text))),
+        Some(b) if b.can_install => fail(title, detail, Some(&format!("{} Choose another engine: Install WSL is offered there, under Pierside's own engine.", b.text))),
         Some(b) => fail(title, detail, Some(&b.text)),
         None => fail(title, detail, Some(hint)),
     }
@@ -322,7 +322,8 @@ fn wsl_fail(title: &str, detail: String, hint: &str) -> Problem {
 /// called once it exists. Steps go to the start screen.
 pub fn ensure(report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool, keep: &dyn Fn()) -> Result<(), Problem> {
     let dir = dir_hint();
-    let step = |text: &str| report(Step { text: text.into(), detail: None });
+    let step = |text: &str| report(Step::new(text));
+    let slow = "Setting up and starting Pierside's engine usually takes under a minute. A busy disk, or antivirus software scanning the engine's files, can slow it down.";
     let there = listed().map_err(|e| wsl_fail("WSL doesn't answer", e, "Check that WSL works (wsl --status in a terminal), then try again."))?;
     let rf = rootfs();
     let current = read_installed(&dir);
@@ -336,7 +337,7 @@ pub fn ensure(report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool, keep: &dyn Fn
         }
         (None, Some(rf)) => {
             let (tar, downloaded) = fetch(rf, &dir, "Downloading Pierside's engine", report, cancelled)?;
-            step("Setting up Pierside's engine");
+            report(Step::new("Setting up Pierside's engine").slow(60, slow, false));
             let done = import(&dir, &tar);
             if downloaded {
                 let _ = std::fs::remove_file(&tar);
@@ -361,7 +362,7 @@ pub fn ensure(report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool, keep: &dyn Fn
         (Some(_), _) => {}
     }
     keep();
-    step("Starting Pierside's engine");
+    report(Step::new("Starting Pierside's engine").slow(30, slow, false));
     start()
 }
 
@@ -398,6 +399,42 @@ pub fn progress(got: u64, total: Option<u64>) -> String {
     }
 }
 
+/// `progress` with the speed (bytes a second, None until it is known) and, with a total, the time left.
+pub fn progress_line(got: u64, total: Option<u64>, rate: Option<f64>) -> String {
+    let mut s = progress(got, total);
+    let Some(r) = rate.filter(|r| *r >= 1.0) else { return s };
+    s.push_str(&format!(" · {:.1} MB/s", r / 1_000_000.0));
+    if let Some(t) = total.filter(|t| *t > got) {
+        let left = ((t - got) as f64 / r).ceil() as u64;
+        s.push_str(&match left {
+            0..=59 => format!(" · about {left} s left"),
+            _ => format!(" · about {} min left", left.div_ceil(60)),
+        });
+    }
+    s
+}
+
+/// The download's speed over the last few seconds (a moment's stall or burst doesn't swing it).
+#[derive(Default)]
+pub struct Rate {
+    samples: std::collections::VecDeque<(Instant, u64)>,
+}
+
+impl Rate {
+    const WINDOW: Duration = Duration::from_secs(5);
+
+    pub fn add(&mut self, at: Instant, got: u64) -> Option<f64> {
+        self.samples.push_back((at, got));
+        while self.samples.len() > 2 && at.duration_since(self.samples[0].0) > Self::WINDOW {
+            self.samples.pop_front();
+        }
+        let (t0, b0) = *self.samples.front()?;
+        let secs = at.duration_since(t0).as_secs_f64();
+        // Under a second of samples says little.
+        (secs >= 1.0).then(|| (got - b0) as f64 / secs)
+    }
+}
+
 fn download(url: &str, sha256: &str, dir: &Path, text: &str, report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool) -> Result<PathBuf, String> {
     // As the updater does: rustls needs a crypto provider installed once per process.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
@@ -418,7 +455,11 @@ fn download(url: &str, sha256: &str, dir: &Path, text: &str, report: &dyn Fn(Ste
         let mut h = Sha256::new();
         let mut got = 0u64;
         let mut shown = Instant::now() - Duration::from_secs(1);
-        report(Step { text: text.into(), detail: Some(progress(0, total)) });
+        let mut rate = Rate::default();
+        let fraction = |got: u64| total.filter(|t| *t > 0).map(|t| (got as f64 / t as f64).min(1.0) as f32);
+        let at = |got: u64, r: Option<f64>| Step { detail: Some(progress_line(got, total, r)), fraction: fraction(got), ..Step::new(text) };
+        report(at(0, None));
+        rate.add(Instant::now(), 0);
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
             if cancelled() {
                 drop(f);
@@ -430,7 +471,8 @@ fn download(url: &str, sha256: &str, dir: &Path, text: &str, report: &dyn Fn(Ste
             got += chunk.len() as u64;
             if shown.elapsed() >= Duration::from_millis(250) {
                 shown = Instant::now();
-                report(Step { text: text.into(), detail: Some(progress(got, total)) });
+                let r = rate.add(shown, got);
+                report(at(got, r));
             }
         }
         f.flush().map_err(|e| e.to_string())?;
@@ -696,6 +738,27 @@ Trvalé trasy:
         assert_eq!(progress(34_500_000, Some(107_000_000)), "34 of 107 MB");
         assert_eq!(progress(5_000_000, None), "5 MB");
         assert_eq!(progress(0, Some(10)), "0 of 1 MB");
+        // With the speed: the time left in seconds, then in minutes (rounded up).
+        assert_eq!(progress_line(100_000_000, Some(400_000_000), Some(12_000_000.0)), "100 of 400 MB · 12.0 MB/s · about 25 s left");
+        assert_eq!(progress_line(0, Some(450_000_000), Some(2_500_000.0)), "0 of 450 MB · 2.5 MB/s · about 3 min left");
+        assert_eq!(progress_line(5_000_000, None, Some(1_000_000.0)), "5 MB · 1.0 MB/s");
+        assert_eq!(progress_line(5_000_000, Some(9_000_000), None), "5 of 9 MB");
+        assert_eq!(progress_line(9_000_000, Some(9_000_000), Some(3_000_000.0)), "9 of 9 MB · 3.0 MB/s");
+    }
+
+    #[test]
+    fn download_rate() {
+        let t0 = Instant::now();
+        let mut r = Rate::default();
+        assert_eq!(r.add(t0, 0), None);
+        // Under a second of samples: not known yet.
+        assert_eq!(r.add(t0 + Duration::from_millis(500), 5_000_000), None);
+        assert_eq!(r.add(t0 + Duration::from_secs(2), 20_000_000), Some(10_000_000.0));
+        // Only the last few seconds count: an early burst is forgotten.
+        r.add(t0 + Duration::from_secs(4), 22_000_000);
+        r.add(t0 + Duration::from_secs(8), 26_000_000);
+        let now = r.add(t0 + Duration::from_secs(9), 27_000_000).unwrap();
+        assert!((now - 1_000_000.0).abs() < 1.0, "{now}");
     }
 
     #[test]

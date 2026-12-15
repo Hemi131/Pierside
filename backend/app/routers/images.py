@@ -6,12 +6,13 @@ import aiodocker
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.services import hostenv, imagecopy
+from app.services import hostenv, imagecopy, registry, remotecli
 from app.services.conflicts import docker_message, safe_start
 from app.services.containers import PROJECT_LABEL
 from app.services.docker_client import get_docker, query_json
 from app.services.engines import EngineError, engines
 from app.services.helper import HELPER_LABEL
+from app.services.notifications import notifications
 
 router = APIRouter(prefix="/images", tags=["images"])
 
@@ -50,6 +51,8 @@ async def list_images():
     images, usage = await asyncio.gather(query_json("images/json", params={"all": "0"}), _usage())
     rows = []
     for img in images:
+        if (img.get("Labels") or {}).get(HELPER_LABEL) == "snapshot":
+            continue  # a stopped container's snapshot (services/snapshot.py), Pierside's own
         users = usage.get(img["Id"], [])
         base = {
             "id": img["Id"],
@@ -111,8 +114,15 @@ class PullBody(BaseModel):
 @router.post("/pull")
 async def pull_image(body: PullBody):
     """Blocking pull (the UI uses WS /ws/images/pull for progress)."""
-    repo, tag = split_ref(body.ref)
-    await get_docker().images.pull(repo, tag=None if tag == "<digest>" else tag)
+    from app.ws.pull import PullError, pull_with_progress  # late: ws.pull imports this module
+
+    async def ignore(_msg: dict) -> None:
+        return None
+
+    try:
+        await pull_with_progress(body.ref, ignore)
+    except PullError as e:
+        raise HTTPException(502, str(e)) from None
     return {"ok": True}
 
 
@@ -144,6 +154,71 @@ async def prune_images(mode: Literal["dangling", "unused"] = "dangling"):
             failed.append(f"{', '.join(e['tags']) or e['id']}: {err.message}")
     kept = [", ".join(e["tags"]) or e["id"] for e in plan if e["kind"] == "protected"]
     return {"deleted": deleted, "spaceReclaimed": reclaimed, "failed": failed, "kept": kept}
+
+
+class TagBody(BaseModel):
+    target: str  # the new name, `repo[:tag]`
+
+
+def _pushable(text: str) -> str:
+    """A tag reference (`name:tag`, registry allowed), or 400: no digest, id, option or `<none>`."""
+    ref = text.strip()
+    parsed = registry.parse_ref(ref)
+    if not ref or ref.startswith("-") or parsed is None or parsed.digest or "<none>" in ref:
+        raise HTTPException(400, f"Not an image name with a tag: {ref or '(empty)'}")
+    return ref
+
+
+@router.post("/{ref:path}/tag")
+async def tag_image(ref: str, body: TagBody):
+    """Adds the name `target` to the image `ref` (Docker's `docker tag`). Removing a tag is DELETE of that tag."""
+    target = _pushable(body.target)
+    repo, tag = split_ref(target)
+    if repo.startswith(hostenv.SYSTEM_IMAGE_REPOS):
+        raise HTTPException(400, f"{repo}: names like this belong to Rancher Desktop's and Kubernetes' own images, which Pierside hides. Choose another name.")
+    await query_json(f"images/{ref}/tag", method="POST", params={"repo": repo, "tag": tag})
+    return {"ok": True, "ref": target if ":" in target.rsplit("/", 1)[-1] else f"{target}:latest"}
+
+
+# ---- Push (SSH engines; on the local engine the UI runs the user's own docker CLI) -----------
+# Before the /{ref:path} routes, which would otherwise match /push/...
+
+
+class PushBody(BaseModel):
+    ref: str
+
+
+def _record_push(job: dict) -> None:
+    """A push's result in the notification center (read once the dialog showed its end: ref)."""
+    if job["state"] != "done":
+        return
+    link = {"route": ["images", job["image"]], "engineId": job["engine"]}
+    if job["code"] == 0:
+        notifications.add("job", "success", "Image pushed", f"{job['image']} was pushed from {job['where']}.", engine_id=job["engine"], link=link, ref=f"push:{job['id']}")
+    else:
+        tail = "\n".join(line["m"] for line in job["lines"][-8:])
+        notifications.add("job", "error", "Push failed", f"docker push {job['image']} exited with code {job['code']}.\n{tail}".strip(),
+                          engine_id=job["engine"], link=link, ref=f"push:{job['id']}")
+
+
+@router.post("/push")
+async def push_image(body: PushBody):
+    """`docker push` on the SSH engine's server, so the server's registry logins apply."""
+    if engines.is_local or engines.tunnel is None:
+        raise HTTPException(400, "On the local engine, Pierside pushes with your own docker CLI from the UI")
+    ref = _pushable(body.ref)
+    command = remotecli.docker_command(["push", ref])
+    return {"id": remotecli.start(command, _record_push, kind="push", image=ref, where=engines.active_meta()["name"])}
+
+
+@router.get("/push/{jid}")
+async def push_status(jid: str, since: int = 0):
+    return remotecli.status(jid, since, "push")
+
+
+@router.delete("/push/{jid}")
+async def push_cancel(jid: str):
+    return remotecli.cancel(jid, "push")
 
 
 @router.delete("/{ref:path}")

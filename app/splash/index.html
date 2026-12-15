@@ -12,85 +12,177 @@
         --text: #17191e;
         --muted: #5a6070;
         --blue: #1d63ed;
+        --blue-hover: #1653cc;
         --error: #c62828;
+        --green: #2e7d32;
+        --amber: #b26a00;
         --border: #dfe1e6;
+        --hover: #eef0f4;
+        --shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 4px 16px rgba(16, 24, 40, 0.08);
         font-family: "Segoe UI", system-ui, sans-serif;
       }
+      /* data-theme = the UI's last choice (About → Appearance, saved_theme); else the system's. */
+      :root[data-theme="light"] { color-scheme: light; }
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --bg: #1b1d22;
+        --card: #24272e;
+        --text: #e8eaed;
+        --muted: #9aa0ab;
+        --blue: #6a9cff;
+        --blue-hover: #8bb2ff;
+        --error: #ff7b72;
+        --green: #5fbf6a;
+        --amber: #e0a33a;
+        --border: #353943;
+        --hover: #2c3038;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 20px rgba(0, 0, 0, 0.35);
+      }
       @media (prefers-color-scheme: dark) {
-        :root {
+        :root:not([data-theme="light"]) {
           --bg: #1b1d22;
           --card: #24272e;
           --text: #e8eaed;
           --muted: #9aa0ab;
           --blue: #6a9cff;
+          --blue-hover: #8bb2ff;
           --error: #ff7b72;
+          --green: #5fbf6a;
+          --amber: #e0a33a;
           --border: #353943;
+          --hover: #2c3038;
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 20px rgba(0, 0, 0, 0.35);
         }
       }
       html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); }
       body { display: flex; align-items: center; justify-content: center; }
-      main { width: min(560px, 90vw); background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 28px 32px; }
-      h1 { font-size: 20px; margin: 0 0 18px; display: flex; align-items: center; gap: 10px; }
+      /* Hidden at first: a start that reuses a running backend is over before the card would show
+         (no flash). Shown after a moment, or at once for a wait, a problem or the list (`reveal`). */
+      main { width: min(580px, 90vw); background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 26px 32px 28px; box-shadow: var(--shadow); opacity: 0; transition: opacity 0.2s ease; }
+      main.shown { opacity: 1; }
+      header { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+      header svg { width: 40px; height: 40px; flex: none; }
+      h1 { font-size: 20px; margin: 0; line-height: 1.2; }
+      .version { font-size: 12px; color: var(--muted); margin-top: 2px; }
+      .version:empty { display: none; }
+      .engine { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: 13px; color: var(--muted); margin: -4px 0 14px; padding: 8px 10px; background: var(--bg); border-radius: 6px; }
+      .engine[hidden] { display: none; }
+      .engine strong { color: var(--text); font-weight: 600; }
+      .engine .change { margin-left: auto; }
       ol { list-style: none; padding: 0; margin: 0; }
-      li { padding: 5px 0 5px 26px; position: relative; color: var(--muted); font-size: 14px; }
-      li::before { content: "✓"; position: absolute; left: 4px; color: var(--blue); }
-      li.current { color: var(--text); }
-      li.current::before { content: ""; width: 12px; height: 12px; left: 3px; top: 8px; border: 2px solid var(--blue); border-right-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; }
+      #steps li { padding: 5px 0 5px 26px; position: relative; color: var(--muted); font-size: 14px; }
+      #steps li::before { content: "✓"; position: absolute; left: 4px; color: var(--blue); }
+      #steps li.current { color: var(--text); }
+      #steps li.current::before { content: ""; width: 12px; height: 12px; left: 3px; top: 8px; border: 2px solid var(--blue); border-right-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; }
+      #steps li.placeholder { color: var(--muted); }
       @keyframes spin { to { transform: rotate(360deg); } }
-      li .detail { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
-      li .detail:empty { display: none; }
+      @keyframes pulse { 50% { opacity: 0.35; } }
+      .elapsed { color: var(--muted); font-size: 12px; margin-left: 6px; }
+      .elapsed:empty { display: none; }
+      #steps .detail { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
+      #steps .detail:empty { display: none; }
+      .bar { height: 4px; border-radius: 2px; background: var(--border); margin-top: 6px; overflow: hidden; }
+      .bar > div { height: 100%; width: 0; background: var(--blue); border-radius: 2px; transition: width 0.25s ease; }
+      .slow { margin-top: 8px; padding: 10px 12px; border-radius: 6px; background: var(--bg); color: var(--text); font-size: 13px; }
+      .slow p { margin: 0 0 8px; }
+      .slow .buttons { margin-bottom: 0; }
+      .slow pre { margin: 8px 0 0; }
       .problem, .waiting { display: none; margin-top: 18px; }
       .problem.shown, .waiting.shown { display: block; }
       .waiting h2 { font-size: 15px; margin: 0 0 6px; }
       .waiting p { font-size: 14px; margin: 0 0 12px; color: var(--muted); }
       .buttons { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
       .buttons:empty { display: none; }
-      button:disabled { opacity: 0.6; cursor: default; }
       .note { font-size: 13px; color: var(--muted); }
+      .note:empty { display: none; }
       .note.error { color: var(--error); }
-      details { margin-bottom: 12px; font-size: 13px; }
       .problem h2 { font-size: 15px; color: var(--error); margin: 0 0 6px; }
       .problem p { font-size: 14px; margin: 0 0 12px; }
       details { font-size: 12px; margin-bottom: 14px; }
-      pre { white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; background: var(--bg); padding: 8px; border-radius: 4px; }
-      button { background: var(--blue); color: #fff; border: 0; border-radius: 4px; padding: 7px 18px; font: inherit; font-size: 14px; cursor: pointer; }
-      a { color: var(--blue); }
+      summary { cursor: pointer; }
+      pre { white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; background: var(--bg); padding: 8px; border-radius: 4px; font-size: 12px; }
+      .slow pre { background: var(--card); }
+      button { background: var(--blue); color: #fff; border: 0; border-radius: 4px; padding: 7px 18px; font: inherit; font-size: 14px; cursor: pointer; transition: background 0.15s ease; }
+      button:hover:not(:disabled) { background: var(--blue-hover); }
+      button:disabled { opacity: 0.6; cursor: default; }
       button[hidden] { display: none; }
       button.secondary { background: transparent; color: var(--blue); border: 1px solid var(--border); }
-      .choose { display: none; }
+      button.secondary:hover:not(:disabled) { background: var(--hover); }
+      button.link { background: none; border: 0; padding: 0; color: var(--blue); font-size: 13px; text-decoration: underline; }
+      button.link:hover:not(:disabled) { background: none; color: var(--blue-hover); }
+      button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+      a { color: var(--blue); }
+      .choose { display: none; margin-top: 4px; }
       .choose.shown { display: block; }
-      .choose h2 { font-size: 15px; margin: 0 0 6px; }
-      .choose p { font-size: 13px; margin: 0 0 12px; color: var(--muted); }
-      .contexts { list-style: none; padding: 0; margin: 0 0 14px; max-height: 300px; overflow: auto; }
-      .contexts li { padding: 0; color: var(--text); }
-      .contexts li::before { content: none; }
-      .contexts li.group { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; padding: 10px 8px 4px; }
-      .contexts label { display: flex; gap: 10px; align-items: flex-start; padding: 7px 8px; border-radius: 4px; cursor: pointer; }
-      .contexts label:hover { background: var(--bg); }
-      .contexts input { margin-top: 3px; }
-      .contexts .name { font-weight: 600; font-size: 14px; }
-      .contexts .about { display: block; font-size: 12px; color: var(--muted); word-break: break-all; }
-      .contexts .bad { display: block; font-size: 12px; color: var(--error); }
+      .choose h2 { font-size: 15px; margin: 0 0 4px; }
+      .choose > p { font-size: 13px; margin: 0 0 10px; color: var(--muted); }
+      .contexts { list-style: none; padding: 0; margin: 0 0 14px; max-height: 340px; overflow: auto; }
+      .contexts li.group { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; padding: 10px 2px 4px; }
+      .contexts li.wait { font-size: 13px; color: var(--muted); padding: 6px 2px; }
+      .contexts li.wait::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--muted); animation: pulse 1.2s ease-in-out infinite; }
+      .card { display: flex; gap: 12px; align-items: flex-start; padding: 10px 12px; margin: 0 0 6px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease; }
+      .card:hover { background: var(--hover); }
+      .card:has(input:checked) { border-color: var(--blue); box-shadow: inset 0 0 0 1px var(--blue); }
+      .card:has(input:focus-visible) { outline: 2px solid var(--blue); outline-offset: 2px; }
+      .card:has(input:disabled) { cursor: default; opacity: 0.75; }
+      .card input { position: absolute; opacity: 0; pointer-events: none; }
+      .card .icon { flex: none; width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; border-radius: 6px; background: var(--bg); color: var(--muted); }
+      .card .icon svg { width: 18px; height: 18px; }
+      .card .text { flex: 1; min-width: 0; }
+      .card .title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .card .name { font-weight: 600; font-size: 14px; }
+      .card .about { display: block; font-size: 12px; color: var(--muted); word-break: break-all; margin-top: 2px; }
+      .card .bad { display: block; font-size: 12px; color: var(--error); margin-top: 2px; word-break: break-word; }
+      .badge { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 10px; background: var(--blue); color: #fff; }
+      .dot { flex: none; display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); margin-left: auto; white-space: nowrap; }
+      .dot::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+      .dot.ok::before { background: var(--green); }
+      .dot.warn::before { background: var(--amber); }
+      .dot.err::before { background: var(--error); }
+      .dot.checking::before { animation: pulse 1.2s ease-in-out infinite; }
+      .card .extra { padding: 0 12px 8px 52px; margin-top: -2px; }
     </style>
   </head>
   <body>
-    <main>
-      <h1>Starting Pierside</h1>
-      <ol id="steps"></ol>
-      <section class="waiting" id="waiting">
+    <main id="card">
+      <header>
+        <!-- Pierside's icon (icon.svg at the repo root): a pier with three stacked boxes. -->
+        <svg viewBox="0 0 64 64" aria-hidden="true">
+          <rect x="4" y="46" width="56" height="6" rx="2" fill="#1f6feb" />
+          <rect x="10" y="52" width="4" height="8" fill="#1f6feb" />
+          <rect x="30" y="52" width="4" height="8" fill="#1f6feb" />
+          <rect x="50" y="52" width="4" height="8" fill="#1f6feb" />
+          <rect x="10" y="30" width="18" height="14" rx="2" fill="#58a6ff" />
+          <rect x="32" y="30" width="18" height="14" rx="2" fill="#58a6ff" />
+          <rect x="21" y="14" width="18" height="14" rx="2" fill="#79c0ff" />
+        </svg>
+        <div>
+          <h1 id="heading">Starting Pierside</h1>
+          <div class="version" id="version"></div>
+        </div>
+      </header>
+      <div class="engine" id="engine" hidden>
+        <span>on <strong id="e-label"></strong></span>
+        <span id="e-sub"></span>
+        <button class="link change" id="e-change">Change</button>
+      </div>
+      <ol id="steps" aria-live="polite"></ol>
+      <section class="waiting" id="waiting" aria-live="polite">
         <h2 id="w-title"></h2>
         <p id="w-hint"></p>
         <div class="buttons" id="w-starters"></div>
         <details><summary>Details</summary><pre id="w-detail"></pre></details>
       </section>
-      <section class="problem" id="problem">
+      <section class="problem" id="problem" role="alert">
         <h2 id="title"></h2>
         <p id="hint"></p>
+        <p class="note" id="retry-note"></p>
         <details><summary>Details</summary><pre id="detail"></pre></details>
         <div class="buttons">
           <button id="retry">Try again</button>
+          <button class="secondary" id="retry-stop" hidden>Stop retrying</button>
           <button class="secondary" id="installed" hidden>Continue with the installed version</button>
-          <button class="secondary choose-open">Choose another context</button>
+          <button class="secondary choose-open">Choose another engine</button>
         </div>
         <div class="buttons">
           <button class="secondary" id="copy">Copy details</button>
@@ -101,8 +193,7 @@
       <section class="choose" id="choose">
         <h2>Which engine should Pierside use?</h2>
         <p>
-          Pierside runs its backend on the engine you choose: Pierside's own engine (Windows), a docker context's, or Docker Engine installed in a WSL distro. The choice is Pierside's own: your docker
-          command keeps its current context. Each engine's backend keeps its own settings.
+          Pierside runs its backend there; your docker command keeps its own context.
           <a href="https://pierside.dev/desktop-app/#which-engine-to-choose" target="_blank">Which engine should I choose?</a>
         </p>
         <p class="note error" id="c-error"></p>
@@ -114,39 +205,152 @@
       </section>
     </main>
     <script>
-      const { invoke } = window.__TAURI__.core;
+      const { invoke, Channel } = window.__TAURI__.core;
       const { listen } = window.__TAURI__.event;
-      const steps = document.getElementById("steps");
-      const problem = document.getElementById("problem");
+      const $ = (id) => document.getElementById(id);
+      // The UI's last choice of colours (the window already opens with it; this covers a WebView that
+      // doesn't pass the window's theme on to the page).
+      invoke("saved_theme").then((t) => { if (t) document.documentElement.dataset.theme = t; }).catch(() => undefined);
 
-      const waiting = document.getElementById("waiting");
+      const card = $("card");
+      const steps = $("steps");
+      const problem = $("problem");
+      const waiting = $("waiting");
+      const choose = $("choose");
+
+      // ---- showing the card: after a moment, or at once when there is something to read or do ----
+      function reveal() {
+        card.classList.add("shown");
+      }
+      const revealTimer = setTimeout(reveal, 400);
+
+      let appVersion = "?";
+      invoke("plugin:app|version")
+        .then((v) => {
+          appVersion = v;
+          $("version").textContent = v === "0.0.0" ? "Development build" : "Version " + v;
+        })
+        .catch(() => undefined);
+
+      // ---- the engine in the header ----
+      let engineText = "";
+      function engine(s) {
+        $("e-label").textContent = s.label;
+        $("e-sub").textContent = s.sub ? "· " + s.sub : "";
+        engineText = s.label + (s.sub ? " (" + s.sub + ")" : "");
+        $("engine").hidden = false;
+      }
+      $("e-change").onclick = () => void openChoose();
+
+      // ---- steps ----
+      function current() {
+        return steps.querySelector("li.current");
+      }
+      function endCurrent() {
+        steps.querySelectorAll("li.current").forEach((x) => x.classList.remove("current"));
+        steps.querySelectorAll("li.placeholder").forEach((x) => x.remove());
+      }
 
       function step(s) {
         problem.classList.remove("shown");
         waiting.classList.remove("shown");
+        // The list is open over a wait that is now over: Cancel goes back to the start going on.
+        if (back === waiting || back === problem) back = "running";
+        steps.querySelectorAll("li.placeholder").forEach((x) => x.remove());
         let li = steps.lastElementChild;
         // The same step again: only its progress changed.
         if (!li || !li.classList.contains("current") || li.dataset.text !== s.text) {
-          steps.querySelectorAll("li.current").forEach((x) => x.classList.remove("current"));
+          endCurrent();
           li = document.createElement("li");
           li.className = "current";
           li.dataset.text = s.text;
+          li.dataset.since = String(Date.now());
           const text = document.createElement("span");
           text.textContent = s.text;
+          const elapsed = document.createElement("span");
+          elapsed.className = "elapsed";
           const detail = document.createElement("span");
           detail.className = "detail";
-          li.append(text, detail);
+          li.append(text, elapsed, detail);
           steps.appendChild(li);
         }
         li.querySelector(".detail").textContent = s.detail || "";
+        li.slow = s.slow || null;
+        let bar = li.querySelector(".bar");
+        if (typeof s.fraction === "number") {
+          if (!bar) {
+            bar = document.createElement("div");
+            bar.className = "bar";
+            bar.setAttribute("role", "progressbar");
+            bar.setAttribute("aria-valuemin", "0");
+            bar.setAttribute("aria-valuemax", "100");
+            bar.appendChild(document.createElement("div"));
+            li.querySelector(".detail").before(bar);
+          }
+          const pct = Math.round(Math.min(1, Math.max(0, s.fraction)) * 100);
+          bar.firstChild.style.width = pct + "%";
+          bar.setAttribute("aria-valuenow", String(pct));
+        } else if (bar) {
+          bar.remove();
+        }
       }
 
+      // A step past its usual time: how long it has taken, why that may be, and a way out.
+      function tick() {
+        const li = current();
+        if (!li || !li.slow) return;
+        const secs = Math.floor((Date.now() - Number(li.dataset.since)) / 1000);
+        if (secs < li.slow.afterS) return;
+        reveal();
+        li.querySelector(".elapsed").textContent = "(" + secs + " s)";
+        if (li.querySelector(".slow")) return;
+        const box = document.createElement("div");
+        box.className = "slow";
+        const p = document.createElement("p");
+        p.textContent = li.slow.hint;
+        const buttons = document.createElement("div");
+        buttons.className = "buttons";
+        const other = document.createElement("button");
+        other.className = "secondary";
+        other.textContent = "Choose another engine";
+        other.onclick = () => void openChoose();
+        buttons.appendChild(other);
+        if (li.slow.logs) {
+          const logs = document.createElement("button");
+          logs.className = "secondary";
+          logs.textContent = "Show backend logs";
+          const pre = document.createElement("pre");
+          pre.hidden = true;
+          logs.onclick = async () => {
+            logs.disabled = true;
+            pre.hidden = false;
+            pre.textContent = "Reading the log…";
+            try {
+              pre.textContent = await invoke("backend_logs");
+            } catch (e) {
+              pre.textContent = "The log couldn't be read: " + e;
+            }
+            logs.disabled = false;
+            logs.textContent = "Show again";
+          };
+          buttons.appendChild(logs);
+          box.append(p, buttons, pre);
+        } else {
+          box.append(p, buttons);
+        }
+        li.appendChild(box);
+      }
+      setInterval(tick, 1000);
+
+      // ---- waiting for the engine ----
       function wait(s) {
-        document.getElementById("w-title").textContent = s.title;
-        document.getElementById("w-hint").textContent = s.hint;
-        document.getElementById("w-detail").textContent = s.detail;
-        const box = document.getElementById("w-starters");
+        $("w-title").textContent = s.title;
+        $("w-hint").textContent = s.hint;
+        $("w-detail").textContent = s.detail;
+        const box = $("w-starters");
         box.textContent = "";
+        const note = document.createElement("span");
+        note.className = "note";
         for (const st of s.starters) {
           const b = document.createElement("button");
           b.textContent = "Start " + st.label;
@@ -166,22 +370,117 @@
           box.appendChild(b);
         }
         const other = document.createElement("button");
-        other.className = "secondary choose-open";
-        other.textContent = "Choose another context";
-        other.onclick = openChoose;
+        other.className = "secondary";
+        other.textContent = "Choose another engine";
+        other.onclick = () => void openChoose();
         box.appendChild(other);
-        const note = document.createElement("span");
-        note.className = "note";
         if (s.starters.length) box.appendChild(note);
-        waiting.classList.add("shown");
+        showSection(waiting);
       }
 
-      // ---- choosing the docker context ----
-      const choose = document.getElementById("choose");
-      const cList = document.getElementById("c-list");
-      const cError = document.getElementById("c-error");
-      // The section to show again on Cancel (a wait still going on, or a problem); none: start again.
+      // Shows a wait or a problem, unless the list is open: then Cancel there comes back to it.
+      function showSection(section) {
+        reveal();
+        if (choose.classList.contains("shown")) {
+          back = section;
+          return;
+        }
+        section.classList.add("shown");
+      }
+
+      // ---- a problem, and trying again by itself when it may pass ----
+      // Seconds before each automatic retry; the last one repeats.
+      const RETRY_AFTER = [10, 20, 40, 60];
+      let retries = 0;
+      let retryTimer = null;
+      let retryAt = 0;
+
+      function stopRetry() {
+        clearInterval(retryTimer);
+        retryTimer = null;
+        $("retry-note").textContent = "";
+        $("retry-stop").hidden = true;
+        $("retry").textContent = "Try again";
+      }
+
+      function scheduleRetry() {
+        stopRetry();
+        const wait = RETRY_AFTER[Math.min(retries, RETRY_AFTER.length - 1)];
+        retries += 1;
+        retryAt = Date.now() + wait * 1000;
+        $("retry").textContent = "Try again now";
+        $("retry-stop").hidden = false;
+        const show = () => {
+          const left = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
+          $("retry-note").textContent = "Trying again in " + left + " s.";
+          if (left === 0) {
+            stopRetry();
+            again();
+          }
+        };
+        show();
+        retryTimer = setInterval(show, 1000);
+      }
+
+      function failed(s) {
+        waiting.classList.remove("shown");
+        steps.querySelectorAll("li.current, li.placeholder").forEach((li) => li.remove());
+        $("title").textContent = s.title;
+        $("hint").textContent = s.hint || "";
+        $("detail").textContent = s.detail || "";
+        const inst = $("installed");
+        inst.hidden = s.installed === null || s.installed === undefined;
+        inst.textContent = "Continue with the installed version" + (s.installed ? " (" + s.installed + ")" : "");
+        $("copied").textContent = "";
+        if (s.retry) {
+          scheduleRetry();
+        } else {
+          retries = 0;
+          stopRetry();
+        }
+        showSection(problem);
+      }
+
+      function again() {
+        stopRetry();
+        steps.textContent = "";
+        problem.classList.remove("shown");
+        void invoke("start");
+      }
+      $("retry").onclick = () => {
+        retries = 0;
+        again();
+      };
+      $("retry-stop").onclick = () => {
+        retries = 0;
+        stopRetry();
+      };
+      $("installed").onclick = () => {
+        stopRetry();
+        steps.textContent = "";
+        problem.classList.remove("shown");
+        void invoke("start_installed");
+      };
+
+      // ---- choosing the engine ----
+      const cList = $("c-list");
+      const cError = $("c-error");
+      // What Cancel goes back to: a wait or a problem (section), a start still going on ("running"),
+      // or nothing (null: start again).
       let back = null;
+      // The list's data as its parts arrive (contexts command), and what is selected in it.
+      let data = null;
+      let picked = null; // { kind, value }
+      let generation = 0;
+      // An automatic retry was counting down when the list opened: Cancel resumes it.
+      let retrying = false;
+
+      const ICONS = {
+        context:
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>',
+        wsl: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 10l3 2-3 2M12 15h5"/></svg>',
+        own: '<svg viewBox="0 0 64 64"><rect x="4" y="46" width="56" height="6" rx="2" fill="#1f6feb"/><rect x="10" y="30" width="18" height="14" rx="2" fill="#58a6ff"/><rect x="32" y="30" width="18" height="14" rx="2" fill="#58a6ff"/><rect x="21" y="14" width="18" height="14" rx="2" fill="#79c0ff"/></svg>',
+      };
 
       function heading(text) {
         const li = document.createElement("li");
@@ -190,34 +489,89 @@
         cList.appendChild(li);
       }
 
+      function pending(text) {
+        const li = document.createElement("li");
+        li.className = "wait";
+        li.textContent = text;
+        cList.appendChild(li);
+      }
+
       // kind: "context" (value = its name, "" = the CLI's current), "wsl" (value = the distro), "own"
-      // (Pierside's own engine) or "none" (a line that can't be chosen).
-      function option(value, title, about, checked, bad, kind = "context") {
+      // (Pierside's own engine) or "none" (a line that can't be chosen). o: { title, about, bad,
+      // badge, dot: { cls, text } }.
+      function option(kind, value, o) {
         const li = document.createElement("li");
         const label = document.createElement("label");
+        label.className = "card";
         const input = document.createElement("input");
         input.type = "radio";
         input.name = "context";
         input.value = value;
         input.dataset.kind = kind;
-        input.checked = checked;
+        input.disabled = kind === "none";
+        input.checked = !!picked && picked.kind === kind && picked.value === value;
+        input.onchange = () => {
+          if (input.checked) picked = { kind, value };
+        };
+        const icon = document.createElement("span");
+        icon.className = "icon";
+        icon.innerHTML = ICONS[kind === "none" ? "own" : kind];
         const text = document.createElement("span");
+        text.className = "text";
+        const title = document.createElement("span");
+        title.className = "title";
         const name = document.createElement("span");
         name.className = "name";
-        name.textContent = title;
+        name.textContent = o.title;
+        title.appendChild(name);
+        if (o.badge) {
+          const b = document.createElement("span");
+          b.className = "badge";
+          b.textContent = o.badge;
+          title.appendChild(b);
+        }
+        if (o.dot) {
+          const d = document.createElement("span");
+          d.className = "dot " + o.dot.cls;
+          d.textContent = o.dot.text;
+          title.appendChild(d);
+        }
         const sub = document.createElement("span");
         sub.className = "about";
-        sub.textContent = about;
-        text.append(name, sub);
-        if (bad) {
+        sub.textContent = o.about || "";
+        text.append(title, sub);
+        if (o.bad) {
           const b = document.createElement("span");
           b.className = "bad";
-          b.textContent = bad;
+          b.textContent = o.bad;
           text.appendChild(b);
         }
-        label.append(input, text);
+        label.append(input, icon, text);
+        // Double-click: choose it at once.
+        label.ondblclick = () => {
+          if (input.disabled) return;
+          input.checked = true;
+          picked = { kind, value };
+          void use();
+        };
         li.appendChild(label);
         cList.appendChild(li);
+        return li;
+      }
+
+      // A context's engine, from its check (probe).
+      function contextDot(name, lsError) {
+        if (lsError) return { cls: "err", text: "Error" };
+        const p = data.probes[name];
+        if (!p) return data.done ? null : { cls: "checking", text: "Checking…" };
+        if (p.version) return { cls: "ok", text: "Docker " + p.version };
+        if (p.down) return { cls: "", text: "Not answering" };
+        return { cls: "err", text: "Error" };
+      }
+
+      function probeError(name) {
+        const p = data.probes[name];
+        return p && p.error ? p.error : "";
       }
 
       // What WSL lacks for Pierside's engine: Microsoft's setup (Windows asks for permission; it may
@@ -225,8 +579,7 @@
       function wslHelp(own) {
         const li = document.createElement("li");
         const box = document.createElement("div");
-        box.className = "buttons";
-        box.style.padding = "0 8px 6px 32px";
+        box.className = "buttons extra";
         const note = document.createElement("span");
         note.className = "note";
         if (own.canInstallWsl) {
@@ -245,7 +598,7 @@
               } else {
                 note.textContent = "WSL is installed.";
                 await invoke("use_own_engine");
-                choose.classList.remove("shown");
+                closeChoose();
                 steps.textContent = "";
                 back = null;
               }
@@ -270,177 +623,280 @@
         cList.appendChild(li);
       }
 
-      async function openChoose() {
-        back = [waiting, problem].find((x) => x.classList.contains("shown")) || null;
-        waiting.classList.remove("shown");
-        problem.classList.remove("shown");
-        cList.textContent = "";
-        document.getElementById("c-cancel").hidden = false;
-        cError.textContent = "Reading the docker contexts and WSL distros…";
-        cError.className = "note";
-        choose.classList.add("shown");
-        let c;
-        try {
-          c = await invoke("contexts");
-        } catch (e) {
-          cError.className = "note error";
-          cError.textContent = String(e);
-          return;
+      // The selection the app's choice implies, once enough of the list is known to say.
+      function defaultPick() {
+        const c = data.choice;
+        if (!c) return null;
+        if (c.chosenOwn) return { kind: "own", value: "" };
+        if (c.chosenWsl) {
+          const w = data.wsl && data.wsl.wsl.find((x) => x.distro.toLowerCase() === c.chosenWsl.toLowerCase());
+          return w ? { kind: "wsl", value: w.distro } : null;
         }
-        cError.className = "note error";
-        const wslChosen = c.chosenWsl || null;
+        // No docker CLI: Pierside's own engine is the one choice that works.
+        if (c.noCli) return data.own && data.own.own && data.own.own.available ? { kind: "own", value: "" } : null;
+        return { kind: "context", value: c.chosen || "" };
+      }
+
+      function render() {
+        const c = data.choice;
+        if (!c) return;
+        if (!picked) picked = defaultPick();
+        const scroll = cList.scrollTop;
+        cList.textContent = "";
+        const docker = data.docker;
+        const own = data.own ? data.own.own : undefined; // undefined: not known yet; null: none
         const noCli = c.noCli;
-        cError.textContent = noCli
-          ? c.own
-            ? "No Docker was found on this computer. Pierside's engine sets one up for you, with nothing else to install."
-            : ""
-          : c.error
-            ? "docker context ls failed: " + c.error
-            : c.dockerHost && !wslChosen
-              ? "DOCKER_HOST is set (" + c.dockerHost + "). It wins over every context, so a choice here takes effect only once DOCKER_HOST is unset."
-              : "";
+
+        // The note above the list.
+        let note = "";
+        let isError = true;
+        if (noCli) {
+          note = own ? "No Docker was found on this computer. Pierside's engine sets one up for you, with nothing else to install." : "";
+          isError = false;
+        } else if (docker && docker.error) {
+          note = "docker context ls failed: " + docker.error;
+        } else if (c.dockerHost && !c.chosenWsl && !c.chosenOwn) {
+          note = "DOCKER_HOST is set (" + c.dockerHost + "). It wins over every context, so a choice here takes effect only once DOCKER_HOST is unset.";
+        } else if (c.firstStart && !back) {
+          note = "Welcome to Pierside. Choose the Docker engine it should use; you can change it later in About → Local engine.";
+          isError = false;
+        }
+        cError.className = isError ? "note error" : "note";
+        cError.textContent = note;
+        // The first start: nothing behind the list to go back to.
+        $("c-cancel").hidden = c.firstStart && !back;
+
         // The two usual choices first: the docker command's current context (Docker Desktop, Rancher
         // Desktop, Docker Engine on Linux) and Pierside's own engine (Windows, also with no docker CLI).
-        const own = c.own;
-        if (noCli) cError.className = "note";
-        // The first start: nothing behind the list to go back to.
-        if (c.firstStart && !back) {
-          document.getElementById("c-cancel").hidden = true;
-          if (!cError.textContent) {
-            cError.className = "note";
-            cError.textContent = "Welcome to Pierside. Choose the Docker engine it should use; you can change it later in About → Local engine.";
+        if (!noCli || c.wslPossible) heading("Recommended");
+        if (!noCli) {
+          if (!docker) {
+            pending("Reading the docker contexts…");
+          } else {
+            const cur = docker.items.find((x) => x.current);
+            option("context", "", {
+              title: "The docker command's current context" + (cur ? " (" + cur.name + ")" : ""),
+              about: "The engine you already use: Docker Desktop, Rancher Desktop or Docker Engine. Follows docker context use.",
+              badge: "Recommended",
+              dot: cur ? contextDot(cur.name, cur.error) : null,
+              bad: cur ? cur.error || probeError(cur.name) : "",
+            });
           }
         }
-        if (!noCli || own) heading("Recommended");
-        if (!noCli) {
-          const current = c.items.find((x) => x.current);
-          option(
-            "",
-            "The docker command's current context" + (current ? " (" + current.name + ")" : ""),
-            "The engine you already use: Docker Desktop, Rancher Desktop or Docker Engine. Follows docker context use.",
-            !c.chosen && !wslChosen && !c.chosenOwn,
-            "",
-          );
-        }
-        if (own) {
-          const about = !own.available
-            ? "A WSL2 distro just for Pierside, with Docker Engine in it."
-            : own.installed
-              ? "Installed" + (own.version ? " (" + own.version + ")" : "") + ". A WSL2 distro just for Pierside; it runs while Pierside runs."
-              : "Downloads " + (own.downloadMb ? "about " + own.downloadMb + " MB" : "Docker Engine") +
-                " and sets up a WSL2 distro just for Pierside. No Docker Desktop or Rancher Desktop needed.";
-          // With no docker CLI it is the one choice that works: selected already, unless another is chosen.
-          const pick = c.chosenOwn || (noCli && own.available && !wslChosen);
-          option("", "Pierside's engine", about, pick, own.problem || "", own.available ? "own" : "none");
-          if (own.canInstallWsl || own.link) wslHelp(own);
+        if (c.wslPossible) {
+          if (own === undefined) {
+            pending("Checking Pierside's engine…");
+          } else if (own) {
+            const about = !own.available
+              ? "A WSL2 distro just for Pierside, with Docker Engine in it."
+              : own.installed
+                ? "Installed" + (own.version ? " (" + own.version + ")" : "") + ". A WSL2 distro just for Pierside; it runs while Pierside runs."
+                : "Downloads " + (own.downloadMb ? "about " + own.downloadMb + " MB" : "Docker Engine") +
+                  " and sets up a WSL2 distro just for Pierside. No Docker Desktop or Rancher Desktop needed.";
+            option(own.available ? "own" : "none", "", {
+              title: "Pierside's engine",
+              about,
+              badge: noCli ? "Recommended" : "",
+              dot: own.installed ? { cls: "ok", text: "Installed" } : null,
+              bad: own.problem || "",
+            });
+            if (own.canInstallWsl || own.link) wslHelp(own);
+          }
         }
         // Every context by its name, the current one too: choosing one here pins it, whatever
         // `docker context use` says later (the first line follows it).
-        const named = noCli ? [] : c.items;
-        if (named.length) {
+        if (!noCli && docker && docker.items.length) {
           heading("Docker contexts (Pierside stays on the one chosen)");
-          for (const x of named) {
+          for (const x of docker.items) {
             const about = [x.current ? "Current now" : "", x.description, x.endpoint].filter(Boolean).join(" · ");
-            option(x.name, x.name, about, !wslChosen && !c.chosenOwn && c.chosen === x.name, x.error);
+            option("context", x.name, { title: x.name, about, dot: contextDot(x.name, x.error), bad: x.error || probeError(x.name) });
           }
         }
-        // WSL itself failing is already said on Pierside's engine's line.
-        const wslError = own && !own.available ? null : c.wslError;
-        if (c.wsl.length || wslError) heading("Docker Engine in WSL");
-        for (const w of c.wsl) {
-          const about = !w.running
-            ? "Not running, so not checked for Docker Engine. Choosing it starts the distro and checks."
-            : w.version
-              ? "Docker Engine " + w.version
-              : "Docker Engine is installed; it didn't answer (it can be started on the next screen)";
-          option(w.distro, w.distro, about, wslChosen !== null && wslChosen.toLowerCase() === w.distro.toLowerCase(), "", "wsl");
+        if (c.wslPossible) {
+          const w = data.wsl;
+          // WSL itself failing is already said on Pierside's engine's line.
+          const wslError = w && !(own && !own.available) ? w.wslError : null;
+          if (!w) {
+            heading("Docker Engine in WSL");
+            pending("Reading the WSL distros…");
+          } else if (w.wsl.length || wslError) {
+            heading("Docker Engine in WSL");
+            for (const d of w.wsl) {
+              const about = !d.running
+                ? "Not running, so not checked for Docker Engine. Choosing it starts the distro and checks."
+                : d.version
+                  ? "Docker Engine " + d.version
+                  : "Docker Engine is installed; it didn't answer (it can be started on the next screen)";
+              const dot = !d.running ? { cls: "", text: "Stopped" } : d.version ? { cls: "ok", text: "Running" } : { cls: "warn", text: "Not answering" };
+              option("wsl", d.distro, { title: d.distro, about, dot, bad: d.error || "" });
+            }
+            if (wslError) option("none", "", { title: "WSL", bad: "Reading the WSL distros failed: " + wslError });
+          }
         }
-        if (wslError) option("", "", "", false, "Reading the WSL distros failed: " + wslError, "none");
-        cList.querySelectorAll('input[data-kind="none"]').forEach((x) => (x.disabled = true));
+        // The selection may have pointed at something that turned out not to be there.
+        if (!cList.querySelector("input:checked")) {
+          const p = defaultPick();
+          const match = p && [...cList.querySelectorAll("input")].find((x) => x.dataset.kind === p.kind && x.value === p.value);
+          if (match) {
+            match.checked = true;
+            picked = p;
+          }
+        }
+        cList.scrollTop = scroll;
       }
 
-      document.getElementById("c-use").onclick = async () => {
-        const picked = cList.querySelector("input:checked");
-        if (!picked || picked.dataset.kind === "none") return;
+      async function openChoose() {
+        if (!choose.classList.contains("shown")) {
+          back = [waiting, problem].find((x) => x.classList.contains("shown")) || (current() ? "running" : null);
+          retrying = retryTimer !== null;
+        }
+        stopRetry();
+        waiting.classList.remove("shown");
+        problem.classList.remove("shown");
+        reveal();
+        void invoke("choosing", { on: true }).catch(() => undefined);
+        cList.textContent = "";
+        cError.className = "note";
+        cError.textContent = "";
+        $("c-cancel").hidden = false;
+        choose.classList.add("shown");
+        data = { choice: null, docker: null, own: null, wsl: null, probes: {}, done: false };
+        picked = null;
+        const mine = ++generation;
+        const ch = new Channel();
+        ch.onmessage = (p) => {
+          if (mine !== generation) return;
+          switch (p.part) {
+            case "choice": data.choice = p; break;
+            case "docker": data.docker = p; break;
+            case "own": data.own = p; break;
+            case "wsl": data.wsl = p; break;
+            case "probe": data.probes[p.name] = p; break;
+            case "done": data.done = true; break;
+          }
+          render();
+        };
         try {
-          if (picked.dataset.kind === "own") {
+          await invoke("contexts", { onPart: ch });
+        } catch (e) {
+          if (mine !== generation) return;
+          cError.className = "note error";
+          cError.textContent = String(e);
+        }
+      }
+
+      function closeChoose() {
+        generation++;
+        choose.classList.remove("shown");
+        void invoke("choosing", { on: false }).catch(() => undefined);
+      }
+
+      async function use() {
+        const input = cList.querySelector("input:checked");
+        if (!input || input.dataset.kind === "none") return;
+        const was = back;
+        $("c-use").disabled = true;
+        try {
+          if (input.dataset.kind === "own") {
             await invoke("use_own_engine");
-          } else if (picked.dataset.kind === "wsl") {
+          } else if (input.dataset.kind === "wsl") {
             cError.className = "note";
             cError.textContent = "Checking the distro…";
-            await invoke("use_wsl", { distro: picked.value });
+            await invoke("use_wsl", { distro: input.value });
           } else {
-            await invoke("use_context", { name: picked.value || null });
+            await invoke("use_context", { name: input.value || null });
           }
         } catch (e) {
           cError.className = "note error";
           cError.textContent = String(e);
           return;
+        } finally {
+          $("c-use").disabled = false;
         }
-        choose.classList.remove("shown");
+        closeChoose();
         steps.textContent = "";
+        $("engine").hidden = true;
         back = null;
-      };
-      document.getElementById("c-cancel").onclick = () => {
-        choose.classList.remove("shown");
-        if (back) {
+        retries = 0;
+        // A start that was going on ends first; a write in it (creating the backend) isn't cut.
+        if (was === "running") {
+          const li = document.createElement("li");
+          li.className = "current placeholder";
+          li.textContent = "Switching engine (after the current step)…";
+          steps.appendChild(li);
+        }
+      }
+      $("c-use").onclick = () => void use();
+
+      function cancelChoose() {
+        closeChoose();
+        if (back === "running") {
+          // The start goes on (the hold is released).
+        } else if (back) {
           back.classList.add("shown");
+          if (back === problem && retrying) scheduleRetry();
         } else {
           steps.textContent = "";
           void invoke("start");
         }
         back = null;
-      };
-      document.querySelectorAll(".choose-open").forEach((b) => (b.onclick = openChoose));
+      }
+      $("c-cancel").onclick = cancelChoose;
+      document.querySelectorAll(".choose-open").forEach((b) => (b.onclick = () => void openChoose()));
 
+      // ---- keyboard: Enter = the main button of what is shown, Esc = Cancel in the list ----
+      document.addEventListener("keydown", (e) => {
+        const t = e.target;
+        if (e.key === "Enter" && !(t instanceof HTMLButtonElement) && !(t instanceof HTMLAnchorElement) && !(t instanceof HTMLElement && t.tagName === "SUMMARY")) {
+          if (choose.classList.contains("shown")) {
+            e.preventDefault();
+            void use();
+          } else if (problem.classList.contains("shown")) {
+            e.preventDefault();
+            $("retry").click();
+          }
+        } else if (e.key === "Escape" && choose.classList.contains("shown") && !$("c-cancel").hidden) {
+          e.preventDefault();
+          cancelChoose();
+        }
+      });
+
+      // ---- what the app reports ----
       function show(s) {
-        if (s.type === "step") {
+        if (s.type === "engine") {
+          engine(s);
+        } else if (s.type === "step") {
           step(s);
         } else if (s.type === "waiting") {
           wait(s);
         } else if (s.type === "failed") {
-          waiting.classList.remove("shown");
-          steps.querySelectorAll("li.current").forEach((li) => li.remove());
-          document.getElementById("title").textContent = s.title;
-          document.getElementById("hint").textContent = s.hint || "";
-          document.getElementById("detail").textContent = s.detail || "";
-          const inst = document.getElementById("installed");
-          inst.hidden = s.installed === null || s.installed === undefined;
-          inst.textContent = "Continue with the installed version" + (s.installed ? " (" + s.installed + ")" : "");
-          document.getElementById("copied").textContent = "";
-          problem.classList.add("shown");
+          failed(s);
         } else if (s.type === "ready") {
-          steps.querySelectorAll("li.current").forEach((li) => li.classList.remove("current"));
+          endCurrent();
+          retries = 0;
+          stopRetry();
+          clearTimeout(revealTimer);
+          $("heading").textContent = "Opening Pierside";
         } else if (s.type === "choose") {
           // A step before it (removing Pierside's engine) is over.
-          steps.querySelectorAll("li.current").forEach((li) => li.classList.remove("current"));
+          endCurrent();
           void openChoose();
         }
       }
 
-      document.getElementById("retry").onclick = () => {
-        steps.textContent = "";
-        problem.classList.remove("shown");
-        void invoke("start");
-      };
-      document.getElementById("installed").onclick = () => {
-        steps.textContent = "";
-        problem.classList.remove("shown");
-        void invoke("start_installed");
-      };
       // Everything a bug report needs, as text.
-      document.getElementById("copy").onclick = async () => {
-        const version = await invoke("plugin:app|version").catch(() => "?");
+      $("copy").onclick = async () => {
         const text = [
-          document.getElementById("title").textContent,
-          document.getElementById("hint").textContent,
+          $("title").textContent,
+          $("hint").textContent,
           "",
-          document.getElementById("detail").textContent,
+          $("detail").textContent,
           "",
-          "Steps: " + [...steps.querySelectorAll("li")].map((li) => li.dataset.text).join(" → "),
-          "Pierside app " + version + " · " + navigator.userAgent,
+          "Engine: " + (engineText || "?"),
+          "Steps: " + [...steps.querySelectorAll("li")].map((li) => li.dataset.text).filter(Boolean).join(" → "),
+          "Pierside app " + appVersion + " · " + navigator.userAgent,
         ].join("\n");
-        const copied = document.getElementById("copied");
+        const copied = $("copied");
         try {
           await navigator.clipboard.writeText(text);
         } catch {
@@ -459,7 +915,9 @@
         copied.textContent = "Copied.";
       };
       // What happened before this page listened, then what comes.
-      listen("status", (e) => show(e.payload)).then(() => invoke("status")).then((all) => all.forEach(show));
+      listen("status", (e) => show(e.payload))
+        .then(() => invoke("status"))
+        .then((all) => all.forEach(show));
     </script>
   </body>
 </html>

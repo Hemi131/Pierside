@@ -13,7 +13,7 @@ import time
 
 import aiodocker
 
-from app.services import scanner, scanstore
+from app.services import credentials, scanner, scanstore
 from app.services.engine_client import close_engine, open_engine
 from app.services.scanner import ScanError
 
@@ -215,6 +215,8 @@ async def _run(job: dict) -> None:
             job["state"] = "running"
             job["phase"] = "connecting"
             docker, tunnel = await open_engine(job["engine"], f"scan-{job['id']}")
+            # The server's docker logins (a private scanner / database repository) over this job's own connection.
+            credentials.use_ssh(job["engine"], tunnel._connection if tunnel else None)
             if job["kind"] == "database":
                 job["database"] = await _update_locked(docker, job["engine"], job)
             elif job["kind"] == "java-db":

@@ -9,6 +9,8 @@ from app.services.engines import engines
 
 router = APIRouter(prefix="/image-updates", tags=["image-updates"])
 
+CHECK_NOW_LOGIN_WAIT_S = 5  # a private image's registry: how long Check now waits for the engine's login
+
 
 class Settings(BaseModel):
     enabled: bool
@@ -33,7 +35,7 @@ async def check_now():
     engine_id = engines.active_id
     if not imageupdates.enabled():
         raise HTTPException(409, "Image update checks are switched off")
-    await imageupdates.check_engine(engine_id, get_docker(), force=True)
+    await imageupdates.check_engine(engine_id, get_docker(), force=True, wait=CHECK_NOW_LOGIN_WAIT_S)
     return _answer(engine_id)
 
 

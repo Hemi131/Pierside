@@ -27,11 +27,15 @@ pub struct Settings {
     /// first. None: settings from before this was kept (`first_start`).
     #[serde(default, rename = "startedOnce", skip_serializing_if = "Option::is_none")]
     pub started_once: Option<bool>,
+    /// The UI's choice of colours (About → Appearance): "light" / "dark"; None = the system's. The window
+    /// opens with it, so the start screen and the frame match the UI before it has loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { context: None, wsl: None, own_engine: false, start_minimized: true, started_once: None }
+        Settings { context: None, wsl: None, own_engine: false, start_minimized: true, started_once: None, theme: None }
     }
 }
 
@@ -119,58 +123,134 @@ pub fn parse_contexts(out: &str) -> Vec<Context> {
     out.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).collect()
 }
 
-/// What the start screen's list shows.
+/// What the start screen's list shows, sent in parts as each is known (`contexts`): the choice at
+/// once, then the docker contexts, Pierside's own engine and the WSL distros as each answers, then a
+/// check of each context, then `Done`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "part", rename_all = "camelCase")]
+pub enum ContextsPart {
+    Choice(ChoicePart),
+    Docker(DockerPart),
+    Own(OwnPart),
+    Wsl(WslPart),
+    Probe(Probe),
+    Done,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Contexts {
-    pub items: Vec<Context>,
+pub struct ChoicePart {
     /// The app's choice; None = the CLI's current (or a WSL distro is chosen).
     pub chosen: Option<String>,
-    /// Set: it wins over every context, so choosing one does nothing.
-    pub docker_host: Option<String>,
-    /// `docker context ls` failed (or there is no docker CLI on this computer): its words.
-    pub error: Option<String>,
-    /// WSL distros with docker installed (Windows).
-    pub wsl: Vec<wsl::Item>,
     /// The chosen distro, when the app uses one.
     pub chosen_wsl: Option<String>,
-    /// Reading the WSL distros failed: its words (None also when there is no WSL).
-    pub wsl_error: Option<String>,
-    /// Pierside's own engine (Windows only).
-    pub own: Option<own_engine::Offer>,
-    /// The app uses it.
+    /// The app uses Pierside's own engine.
     pub chosen_own: bool,
+    /// Set: it wins over every context, so choosing one does nothing.
+    pub docker_host: Option<String>,
     /// There is no docker CLI on this computer (so no docker context either).
     pub no_cli: bool,
     /// No start has reached the backend yet: the list is the first screen, with nothing to cancel to.
     pub first_start: bool,
+    /// Windows: Pierside's own engine and WSL distros are asked (their parts follow).
+    pub wsl_possible: bool,
 }
 
-pub fn contexts(dk: Option<&Path>) -> Contexts {
-    // The distros and Pierside's own engine are asked while the contexts are read.
-    let ((wsl, wsl_error), own, (items, error)) = std::thread::scope(|s| {
-        let w = s.spawn(|| if wsl::exe().is_some() { wsl::items() } else { Ok(Vec::new()) });
-        let o = s.spawn(own_engine::offer);
-        let listed = match dk {
-            Some(dk) => {
-                let out = docker::run_cli_default(dk, &["context", "ls", "--format", "{{json .}}"], Duration::from_secs(20));
-                (parse_contexts(&out.stdout), (!out.ok()).then(|| out.problem()))
-            }
-            None => (Vec::new(), Some("The docker CLI wasn't found on this computer".into())),
-        };
-        let found = match w.join().unwrap_or_else(|_| Err("reading the WSL distros failed".into())) {
-            Ok(v) => (v, None),
-            Err(e) => (Vec::new(), Some(e)),
-        };
-        (found, o.join().ok().flatten(), listed)
-    });
+#[derive(Debug, Serialize)]
+pub struct DockerPart {
+    pub items: Vec<Context>,
+    /// `docker context ls` failed (or there is no docker CLI on this computer): its words.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OwnPart {
+    /// Pierside's own engine (Windows only).
+    pub own: Option<own_engine::Offer>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WslPart {
+    /// WSL distros with docker installed (Windows).
+    pub wsl: Vec<wsl::Item>,
+    /// Reading the WSL distros failed: its words (None also when there is no WSL).
+    pub wsl_error: Option<String>,
+}
+
+/// One context's engine, asked with `docker --context <name> version`: answers (`version`), isn't
+/// running or doesn't answer in time (`down`), or fails otherwise (`error`).
+#[derive(Debug, Serialize)]
+pub struct Probe {
+    pub name: String,
+    pub version: Option<String>,
+    pub down: bool,
+    pub error: Option<String>,
+}
+
+/// How long a context's check may take: a remote context over SSH needs a moment, a stopped desktop
+/// program answers at once.
+const PROBE: Duration = Duration::from_secs(8);
+
+pub fn probe(dk: &Path, name: &str) -> Probe {
+    let out = docker::probe_context(dk, name, PROBE);
+    let version = out.stdout.trim();
+    if out.ok() && !version.is_empty() {
+        return Probe { name: name.into(), version: Some(version.into()), down: false, error: None };
+    }
+    let down = docker::engine_down(&out);
+    Probe { name: name.into(), version: None, down, error: (!down).then(|| out.problem()) }
+}
+
+/// Reads everything the list shows, side by side, and `send`s each part as soon as it is known.
+pub fn contexts(dk: Option<&Path>, first_start: bool, send: &(dyn Fn(ContextsPart) + Sync)) {
     let choice = docker::choice();
     let chosen_own = own_engine::is_own(&choice);
-    let chosen_wsl = match choice {
-        Choice::Wsl(d) if !chosen_own => Some(d),
+    let chosen_wsl = match &choice {
+        Choice::Wsl(d) if !chosen_own => Some(d.clone()),
         _ => None,
     };
-    Contexts { items, chosen: docker::context(), docker_host: docker::docker_host(), error, wsl, chosen_wsl, wsl_error, own, chosen_own, no_cli: dk.is_none(), first_start: false }
+    let wsl_possible = cfg!(windows);
+    send(ContextsPart::Choice(ChoicePart {
+        chosen: docker::context(),
+        chosen_wsl,
+        chosen_own,
+        docker_host: docker::docker_host(),
+        no_cli: dk.is_none(),
+        first_start,
+        wsl_possible,
+    }));
+    std::thread::scope(|s| {
+        if wsl_possible {
+            s.spawn(|| {
+                let found = if wsl::exe().is_some() { wsl::items() } else { Ok(Vec::new()) };
+                send(match found {
+                    Ok(wsl) => ContextsPart::Wsl(WslPart { wsl, wsl_error: None }),
+                    Err(e) => ContextsPart::Wsl(WslPart { wsl: Vec::new(), wsl_error: Some(e) }),
+                });
+            });
+            s.spawn(|| send(ContextsPart::Own(OwnPart { own: own_engine::offer() })));
+        }
+        let items = match dk {
+            Some(dk) => {
+                let out = docker::run_cli_default(dk, &["context", "ls", "--format", "{{json .}}"], Duration::from_secs(20));
+                let items = parse_contexts(&out.stdout);
+                send(ContextsPart::Docker(DockerPart { items: items.clone(), error: (!out.ok()).then(|| out.problem()) }));
+                items
+            }
+            None => {
+                send(ContextsPart::Docker(DockerPart { items: Vec::new(), error: Some("The docker CLI wasn't found on this computer".into()) }));
+                Vec::new()
+            }
+        };
+        // Each context's engine, all at once (a context `context ls` already reports broken isn't asked).
+        if let Some(dk) = dk {
+            for c in items.into_iter().filter(|c| c.error.is_empty()) {
+                s.spawn(move || send(ContextsPart::Probe(probe(dk, &c.name))));
+            }
+        }
+    });
+    send(ContextsPart::Done);
 }
 
 /// Docker's own rule for context names; also what host/mcpsetup accepts after `--context`.
@@ -211,8 +291,9 @@ not json"#;
         let dir = std::env::temp_dir().join(format!("pierside-settings-test-{}", std::process::id()));
         assert_eq!(load(&dir).context, None, "missing file");
         assert!(load(&dir).start_minimized, "missing file");
-        save(&dir, &Settings { context: Some("desktop-linux".into()), wsl: None, own_engine: false, start_minimized: false, started_once: None }).unwrap();
+        save(&dir, &Settings { context: Some("desktop-linux".into()), wsl: None, own_engine: false, start_minimized: false, started_once: None, theme: Some("dark".into()) }).unwrap();
         assert!(!load(&dir).start_minimized);
+        assert_eq!(load(&dir).theme.as_deref(), Some("dark"));
         assert_eq!(load(&dir).context.as_deref(), Some("desktop-linux"));
         assert_eq!(load(&dir).choice(), Choice::Context(Some("desktop-linux".into())));
         // A WSL distro replaces the context, and the other way round.

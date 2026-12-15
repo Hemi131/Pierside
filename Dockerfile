@@ -79,8 +79,29 @@ LABEL org.opencontainers.image.title="Pierside" \
       com.docker.extension.screenshots='[{"alt":"Containers grouped by Compose project","url":"https://raw.githubusercontent.com/Hemi131/Pierside/main/docs/images/containers.png"},{"alt":"Merged logs of a Compose project","url":"https://raw.githubusercontent.com/Hemi131/Pierside/main/docs/images/compose-logs.png"},{"alt":"Files of a container in the editor","url":"https://raw.githubusercontent.com/Hemi131/Pierside/main/docs/images/files-editor.png"},{"alt":"Engines at a glance: the local engine and a server over SSH","url":"https://raw.githubusercontent.com/Hemi131/Pierside/main/docs/images/engines-glance.png"},{"alt":"AI access: Pierside asks before an assistant changes something","url":"https://raw.githubusercontent.com/Hemi131/Pierside/main/docs/images/ai-approval.png"}]' \
       com.docker.extension.changelog="<p>What's new in this version: see the <a href='https://github.com/Hemi131/Pierside/blob/main/CHANGELOG.md'>changelog</a>.</p>"
 
+# Static busybox for the debug helper (services/debughelper.py): run chrooted into a container that has no
+# shell, it brings its own sh, find, stat… (Debian's build has the standalone shell and prefers its
+# applets). Both CPU kinds, since an SSH engine can be the other one. This image's own is installed (so
+# licenses.sh and the release's sources tar take it like every other Debian package); the other one is
+# the same source package, downloaded. Each must be named busybox (another name: "applet not found").
+ARG TARGETARCH
+RUN case "$TARGETARCH" in amd64) other=arm64 ;; arm64) other=amd64 ;; *) echo "no busybox for $TARGETARCH" >&2; exit 1 ;; esac \
+ && dpkg --add-architecture "$other" && apt-get update -q \
+ && apt-get install -y -q --no-install-recommends busybox-static \
+ && mkdir -p "/opt/pierside/busybox/$TARGETARCH" "/opt/pierside/busybox/$other" /tmp/bb \
+ && cp "$(readlink -f "$(command -v busybox)")" "/opt/pierside/busybox/$TARGETARCH/busybox" \
+ && cd /tmp/bb && apt-get download -q "busybox-static:$other" \
+ && src=$(dpkg-query -W -f='${source:Package} ${source:Version}' busybox-static) \
+ && osrc=$(dpkg-deb -f busybox-static_*.deb Source | sed 's/ *(\(.*\))/ \1/') \
+ && case "$osrc" in *" "*) ;; *) osrc="$osrc $(dpkg-deb -f busybox-static_*.deb Version)" ;; esac \
+ && { [ "$src" = "$osrc" ] || { echo "busybox-static for $other is from $osrc, not $src: its source wouldn't be in the sources tar" >&2; exit 1; }; } \
+ && dpkg-deb -x busybox-static_*.deb x && cp x/usr/bin/busybox "/opt/pierside/busybox/$other/busybox" \
+ && cd / && rm -rf /tmp/bb /var/lib/apt/lists/* && dpkg --remove-architecture "$other" \
+ && chmod 755 /opt/pierside/busybox/*/busybox
 COPY backend/app ./app
-RUN --mount=type=cache,target=/root/.cache/pip pip install .
+# Bytecode in the image: the backend runs from /backend/app (WORKDIR), which pip doesn't compile, so
+# every new container compiled it on its first start (~0.3 s after each update; measured on 2.3.0).
+RUN --mount=type=cache,target=/root/.cache/pip pip install . && python -m compileall -q /backend/app
 # Licence texts of the Python packages (/licenses/backend.txt, and backend-native.txt for what they have
 # compiled in); fails on a licence not allowed.
 RUN --mount=type=cache,target=/root/.cache/pip --mount=type=bind,source=backend,target=/tmp/lic \

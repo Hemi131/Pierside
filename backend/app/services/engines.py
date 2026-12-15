@@ -24,7 +24,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-import asyncssh
+from app.lazy import asyncssh
 
 from app.services import hostenv
 from app.services.store import keep_unreadable, write_json

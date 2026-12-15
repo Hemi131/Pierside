@@ -1,15 +1,24 @@
-"""Reading image registries from the backend (anonymous access only): references and digests.
+"""Reading image registries from the backend: references, digests and tag lists.
 
-Used by the image update check (services/imageupdates.py) and the scanner's newest-database check
-(services/scanner.py). Nothing here pulls anything: a tag's digest is read with a HEAD request for
-its manifest, which Docker Hub doesn't count against its pull limit. Private images can't be read
-(the user's registry logins are on their computer, never in the backend): they raise AuthRequired.
+Used by the image update check (services/imageupdates.py), the scanner's newest-database check
+(services/scanner.py) and the Pull dialog's tag list (services/hubsearch.py). Nothing here pulls
+anything: a tag's digest is read with a HEAD request for its manifest, which Docker Hub doesn't count
+against its pull limit.
+
+Anonymous by default. A `Credential` (the user's own docker login for that registry, given for one
+request by services/credentials.py, never stored) goes only to the registry's own host or to the
+token realm its challenge names, over https (plain http only where `http_allowed`), and never across a
+redirect to another host: every request follows redirects by hand (`_send`). Without one, a private
+image raises AuthRequired; with one the registry refused, AuthFailed.
 """
 
+import base64
 import hashlib
 import ipaddress
+import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import aiohttp
 
@@ -44,6 +53,12 @@ class AuthRequired(RegistryError):
     reason = "auth"
 
 
+class AuthFailed(AuthRequired):
+    """A login was sent and the registry refused it (wrong or expired, or no access to this image)."""
+
+    reason = "authFailed"
+
+
 class NotFound(RegistryError):
     reason = "notFound"
 
@@ -54,6 +69,31 @@ class RateLimited(RegistryError):
 
 class Unreachable(RegistryError):
     reason = "unreachable"
+
+
+@dataclass(frozen=True)
+class Credential:
+    """One registry login: a user name and password (or access token), or an identity token
+    (`kind` "identitytoken", the docker CLI's `<token>` user name: an OAuth refresh token). Its repr
+    never shows the secret, so it can't reach a log line or an error text by accident."""
+
+    username: str = field(repr=False)
+    secret: str = field(repr=False)
+    kind: str = "password"
+
+    def __repr__(self) -> str:
+        return f"Credential(<{self.kind}>)"
+
+    __str__ = __repr__
+
+    def basic(self) -> str:
+        return "Basic " + base64.b64encode(f"{self.username}:{self.secret}".encode()).decode()
+
+    def engine_auth(self, server: str) -> str:
+        """The X-Registry-Auth header for the engine's images/create (base64url JSON)."""
+        body = {"identitytoken": self.secret} if self.kind == "identitytoken" else {
+            "username": self.username, "password": self.secret, "serveraddress": server}
+        return base64.urlsafe_b64encode(json.dumps(body).encode()).decode()
 
 
 @dataclass(frozen=True)
@@ -136,35 +176,108 @@ def challenge(headers) -> dict[str, str]:
     return dict(re.findall(r'(\w+)="([^"]*)"', headers.get("WWW-Authenticate", "")))
 
 
-async def bearer(http: aiohttp.ClientSession, headers) -> str | None:
-    """An anonymous pull token for the registry's 401 challenge, or None when it offers none."""
+def _scheme(headers) -> str:
+    """The challenge's scheme, lower case: "bearer", "basic" or ""."""
+    return headers.get("WWW-Authenticate", "").strip().split(" ", 1)[0].lower()
+
+
+def _secure(url: str) -> bool:
+    """A login may go there: https, or plain http to a host Docker itself would use it for."""
+    parts = urlsplit(url)
+    return parts.scheme == "https" or (parts.scheme == "http" and bool(parts.netloc) and http_allowed(parts.netloc))
+
+
+def _without_auth(headers: dict) -> dict:
+    return {k: v for k, v in headers.items() if k.lower() != "authorization"}
+
+
+MAX_REDIRECTS = 5
+
+
+async def _send(http: aiohttp.ClientSession, method: str, url: str, headers: dict, data=None) -> aiohttp.ClientResponse:
+    """One request, following redirects by hand: the Authorization header goes no further than the
+    host it was meant for (a blob or a token answered from a CDN or another host gets none), nor to
+    plain http. The caller releases the answer."""
+    for _ in range(MAX_REDIRECTS + 1):
+        resp = await http.request(method, url, headers=headers, data=data, allow_redirects=False)
+        location = resp.headers.get("Location")
+        if resp.status not in (301, 302, 303, 307, 308) or not location:
+            return resp
+        resp.release()
+        nxt = urljoin(url, location)
+        here, there = urlsplit(url), urlsplit(nxt)
+        if there.scheme not in ("http", "https"):
+            raise Unreachable("the registry redirected to an address that isn't http(s)")
+        if there.netloc != here.netloc or (there.scheme == "http" and here.scheme == "https"):
+            headers = _without_auth(headers)
+        if resp.status == 303 and method != "HEAD":
+            method, data = "GET", None
+        url = nxt
+    raise Unreachable("the registry redirected too often")
+
+
+async def bearer(http: aiohttp.ClientSession, headers, cred: Credential | None = None) -> str | None:
+    """A pull token for the registry's 401 challenge (anonymous, or for `cred`), or None when it
+    offers none. A login goes to the realm only over https (or http where `http_allowed`)."""
     ch = challenge(headers)
-    if not ch.get("realm"):
+    realm = ch.get("realm")
+    if not realm:
         return None
-    params = {k: ch[k] for k in ("service", "scope") if k in ch}
-    async with http.get(ch["realm"], params=params, headers={"User-Agent": USER_AGENT}) as t:
+    if urlsplit(realm).scheme not in ("http", "https"):
+        raise Unreachable("the registry's login address isn't http(s)")
+    if cred is not None and not _secure(realm):
+        raise AuthRequired("the registry's login address isn't https, so Pierside doesn't send your login there")
+    fields = {k: ch[k] for k in ("service", "scope") if k in ch}
+    base = {"User-Agent": USER_AGENT}
+    if cred is not None and cred.kind == "identitytoken":
+        # An OAuth refresh token (docker login with a browser / an identity provider): exchanged at
+        # the realm the way the docker CLI does.
+        form = {"grant_type": "refresh_token", "refresh_token": cred.secret, "client_id": "pierside", **fields}
+        t = await _send(http, "POST", realm, base, data=form)
+    else:
+        auth = {"Authorization": cred.basic()} if cred is not None else {}
+        t = await _send(http, "GET", realm + ("&" if "?" in realm else "?") + urlencode(fields), {**base, **auth})
+    try:
         if t.status in (401, 403):
-            raise AuthRequired("the registry wants a login")
-        t.raise_for_status()
+            raise (AuthFailed("the registry refused your login") if cred is not None else AuthRequired("the registry wants a login"))
+        if t.status >= 400:
+            raise Unreachable(f"the registry's login address answered {t.status}")
         body = await t.json(content_type=None)
+    finally:
+        t.release()
+    if not isinstance(body, dict):
+        return None
     return body.get("token") or body.get("access_token")
 
 
-async def _ask(http: aiohttp.ClientSession, method: str, url: str, headers: dict) -> aiohttp.ClientResponse:
-    """One request, with an anonymous token when the registry asks for one. The caller releases it."""
-    resp = await http.request(method, url, headers=headers)
-    if resp.status == 401:
-        token = await bearer(http, resp.headers)
-        resp.release()
+async def _ask(http: aiohttp.ClientSession, method: str, url: str, headers: dict, cred: Credential | None = None) -> aiohttp.ClientResponse:
+    """One request, with a token (anonymous, or for `cred`) when the registry asks for one. The
+    caller releases it. With `cred`, a Basic challenge is answered only on the very host the
+    request went to, and only over https / an `http_allowed` host."""
+    resp = await _send(http, method, url, headers)
+    if resp.status != 401:
+        return resp
+    scheme, hdrs = _scheme(resp.headers), resp.headers
+    resp.release()
+    if scheme == "basic":
+        if cred is None:
+            raise AuthRequired("the registry wants a login")
+        if not _secure(url):
+            raise AuthRequired("the registry isn't on https, so Pierside doesn't send your login there")
+        if cred.kind == "identitytoken":
+            raise AuthRequired("the registry wants a password login, and your docker login for it is a token")
+        auth = cred.basic()
+    else:
+        token = await bearer(http, hdrs, cred)
         if token is None:
             raise AuthRequired("the registry wants a login")
-        resp = await http.request(method, url, headers={**headers, "Authorization": f"Bearer {token}"})
-    return resp
+        auth = f"Bearer {token}"
+    return await _send(http, method, url, {**headers, "Authorization": auth})
 
 
-def _raise_for(resp: aiohttp.ClientResponse) -> None:
+def _raise_for(resp: aiohttp.ClientResponse, cred: Credential | None = None) -> None:
     if resp.status in (401, 403):
-        raise AuthRequired("the registry wants a login")
+        raise (AuthFailed("the registry refused your login for this image") if cred is not None else AuthRequired("the registry wants a login"))
     if resp.status == 404:
         raise NotFound("no such image or tag in the registry")
     if resp.status == 429:
@@ -173,41 +286,78 @@ def _raise_for(resp: aiohttp.ClientResponse) -> None:
         raise Unreachable(f"the registry answered {resp.status}")
 
 
-async def get_manifest(http: aiohttp.ClientSession, url: str, accept: str) -> dict:
+async def get_manifest(http: aiohttp.ClientSession, url: str, accept: str, cred: Credential | None = None) -> dict:
     """GET a manifest by its full URL (scanner's database artifacts)."""
-    resp = await _ask(http, "GET", url, {"Accept": accept, "User-Agent": USER_AGENT})
+    resp = await _ask(http, "GET", url, {"Accept": accept, "User-Agent": USER_AGENT}, cred)
     try:
-        resp.raise_for_status()
+        _raise_for(resp, cred)
         return await resp.json(content_type=None)
     finally:
         resp.release()
 
 
-async def remote_digest(ref: Ref, http: aiohttp.ClientSession) -> str:
+def _schemes(host: str) -> tuple[str, ...]:
+    return ("https", "http") if http_allowed(host) else ("https",)
+
+
+async def remote_digest(ref: Ref, http: aiohttp.ClientSession, cred: Credential | None = None) -> str:
     """The digest the registry has for the reference's tag now. Raises RegistryError."""
     if not ref.tag:
         raise NotFound("the reference has no tag")
-    schemes = ("https", "http") if http_allowed(ref.api_host) else ("https",)
     headers = {"Accept": MANIFEST_TYPES, "User-Agent": USER_AGENT}
     last: Exception | None = None
-    for scheme in schemes:
+    for scheme in _schemes(ref.api_host):
         url = f"{scheme}://{ref.api_host}/v2/{ref.repo}/manifests/{ref.tag}"
         try:
-            resp = await _ask(http, "HEAD", url, headers)
+            resp = await _ask(http, "HEAD", url, headers, cred)
             try:
-                _raise_for(resp)
+                _raise_for(resp, cred)
                 digest = resp.headers.get("Docker-Content-Digest")
             finally:
                 resp.release()
             if digest:
                 return digest
             # A registry that doesn't name the digest in a HEAD answer: the manifest's own sha256.
-            resp = await _ask(http, "GET", url, headers)
+            resp = await _ask(http, "GET", url, headers, cred)
             try:
-                _raise_for(resp)
+                _raise_for(resp, cred)
                 return resp.headers.get("Docker-Content-Digest") or "sha256:" + hashlib.sha256(await resp.read()).hexdigest()
             finally:
                 resp.release()
+        except RegistryError:
+            raise
+        except (aiohttp.ClientError, TimeoutError, ValueError) as e:
+            last = e
+    raise Unreachable(str(last) or type(last).__name__)
+
+
+MAX_TAGS = 1000
+_NEXT = re.compile(r'<([^>]+)>\s*;\s*rel="?next"?')
+
+
+async def list_tags(ref: Ref, http: aiohttp.ClientSession, cred: Credential | None = None, limit: int = MAX_TAGS) -> list[str]:
+    """The repository's tags (`/v2/<repo>/tags/list`, every page by its Link header, at most
+    `limit`), in the registry's order. Raises RegistryError."""
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    last: Exception | None = None
+    for scheme in _schemes(ref.api_host):
+        url: str | None = f"{scheme}://{ref.api_host}/v2/{ref.repo}/tags/list?n=200"
+        tags: list[str] = []
+        try:
+            while url and len(tags) < limit:
+                resp = await _ask(http, "GET", url, headers, cred)
+                try:
+                    _raise_for(resp, cred)
+                    body = await resp.json(content_type=None)
+                    link = _NEXT.search(resp.headers.get("Link", ""))
+                finally:
+                    resp.release()
+                page = body.get("tags") if isinstance(body, dict) else None
+                tags.extend(t for t in (page or []) if isinstance(t, str) and _TAG.match(t))
+                nxt = urljoin(url, link.group(1)) if link else None
+                # The next page only from the same registry: a Link elsewhere would carry the token there.
+                url = nxt if nxt and urlsplit(nxt).netloc == urlsplit(url).netloc else None
+            return tags[:limit]
         except RegistryError:
             raise
         except (aiohttp.ClientError, TimeoutError, ValueError) as e:

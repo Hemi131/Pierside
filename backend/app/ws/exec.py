@@ -2,9 +2,16 @@
 
 Query: shell=auto|sh|bash|debug|<path>, user=, workdir=, cols=, rows=
 
-shell=debug: for containers without a shell (distroless, scratch). A helper container (alpine) joins
-the target's PID and network namespaces, and the shell runs there, starting in /proc/1/root: the
-target's filesystem. The helper is removed when the session ends.
+shell=debug: for containers without a shell (distroless, scratch). A helper container joins the
+target's PID and network namespaces (services/debughelper.py), and Pierside's own busybox runs its
+shell chrooted into the target's filesystem: `/` is the container's (its tmpfs and volumes included),
+its processes and network are the container's, the tools are busybox's. The helper is removed when the
+session ends.
+
+shell=snapshot: for a stopped container (services/snapshot.py). Pierside commits it (only while it is
+verifiably stopped) and runs a throwaway from that image, without network, its volumes read-only, with
+Pierside's busybox; the changes made there can be written back into the stopped container later. `ready`
+carries `snapshot: {id}`. WS /ws/image-shell?image=<ref>: the same in a throwaway from an image.
 client -> text JSON  {"type": "input", "data": str} | {"type": "resize", "cols": n, "rows": n}
 server -> binary     raw terminal output bytes (UTF-8 may be split across frames; xterm handles it)
           text JSON  {"type": "ready", "execId": str} | {"type": "exit", "code": n|null} | {"type": "error", "message": str}
@@ -23,6 +30,7 @@ import signal
 import aiodocker
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from app.services import debughelper, snapshot
 from app.services.docker_client import get_docker
 from app.services.engines import engines
 from app.ws.common import accept_authorized
@@ -78,43 +86,33 @@ def _command(shell: str) -> list[str]:
 
 
 DEBUG_PS1 = r"[debug] \w \$ \[\033]133;B\007\]"
+SNAPSHOT_PS1 = r"[snapshot] \w \$ \[\033]133;B\007\]"
+IMAGE_PS1 = r"[image] \w \$ \[\033]133;B\007\]"
+# Run by Pierside's busybox, already chrooted into the container: `sh` (never /bin/sh, which would be the
+# container's own, if it has one) is busybox's applet.
 _DEBUG_LAUNCH = (
-    'printf "\033[2mPierside debug shell: this container has no shell, so these tools come from a helper container.\\n'
-    'Its processes and network are the container\'s own; its files are under /proc/1/root (you start there).\033[0m\\n"; '
-    'cd /proc/1/root 2>/dev/null; export PS1="$PIERSIDE_ASH_PS1"; unset PIERSIDE_ASH_PS1; exec /bin/sh'
+    'printf "\033[2mPierside debug shell: / is this container, its processes and network are its own; '
+    'the tools (ls, ps, top, vi, wget, nc and more: busybox --list) come from Pierside.\033[0m\\n"; '
+    'cd "$PIERSIDE_WORKDIR" 2>/dev/null; unset PIERSIDE_WORKDIR; export PS1="$PIERSIDE_ASH_PS1"; unset PIERSIDE_ASH_PS1; exec sh'
 )
+# Run by Pierside's busybox in a snapshot's throwaway (services/snapshot.py): `/` is the snapshot.
+_SNAPSHOT_LAUNCH = (
+    'printf "\033[2mPierside %s No network; volumes are read-only; '
+    'the tools (ls, vi, find and more: busybox --list) come from Pierside.\033[0m\\n" "$PIERSIDE_WHAT"; unset PIERSIDE_WHAT; '
+    'cd "$PIERSIDE_WORKDIR" 2>/dev/null; unset PIERSIDE_WORKDIR; export PS1="$PIERSIDE_ASH_PS1"; unset PIERSIDE_ASH_PS1; exec sh'
+)
+_SNAPSHOT_WHAT = "snapshot shell: a copy of the stopped container. Changes stay here until you write them back (Changes…)."
+_IMAGE_WHAT = "image shell: a throwaway container from the image. Changes are discarded when it ends."
+_DEFAULT_PATH = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_OURS = ("TERM", "COLORTERM", "PROMPT_COMMAND", "PIERSIDE_ASH_PS1", "PIERSIDE_WORKDIR", "PIERSIDE_WHAT", "HISTFILE")
 
 
-async def _debug_helper(target: str) -> str:
-    """Start a helper sharing the target's PID + network namespaces; returns its id."""
-    from app.services.helper import HELPER_IMAGE, HELPER_LABEL, _ensure_image, helper_labels
-
-    info = await get_docker().containers.container(target).show()
-    if not (info.get("State") or {}).get("Running"):
-        raise RuntimeError("Start the container to debug it.")
-    await _ensure_image()
-    c = await get_docker().containers.create(
-        {
-            "Image": HELPER_IMAGE,
-            "Cmd": ["sleep", "3600"],  # AutoRemove + this timeout: gone even if the backend dies
-            "Labels": helper_labels(**{f"{HELPER_LABEL}.debug": info["Id"]}),
-            "HostConfig": {
-                "AutoRemove": True,
-                "PidMode": f"container:{info['Id']}",
-                "NetworkMode": f"container:{info['Id']}",
-                "CapAdd": ["SYS_PTRACE"],  # to read /proc/<pid>/root of the target's processes
-            },
-        }
-    )
-    await c.start()
-    return c.id
-
-
-async def _remove_helper(cid: str, docker) -> None:
-    try:
-        await docker.containers.container(cid).delete(force=True)
-    except Exception:
-        pass
+def _debug_env(info: dict) -> list[str]:
+    """The container's own environment (so its PATH finds its programs), without what the session sets."""
+    env = [e for e in ((info.get("Config") or {}).get("Env") or []) if e.split("=", 1)[0] not in _OURS]
+    if not any(e.startswith("PATH=") for e in env):
+        env.append(_DEFAULT_PATH)
+    return env + [f"PIERSIDE_WORKDIR={(info.get('Config') or {}).get('WorkingDir') or '/'}"]
 
 
 def _int(v: str | None, default: int) -> int:
@@ -184,6 +182,18 @@ async def _cleanup(exe, local: bool) -> None:
 async def ws_exec(ws: WebSocket, cid: str):
     if not await accept_authorized(ws):
         return
+    await _serve(ws, cid, None)
+
+
+@router.websocket("/ws/image-shell")
+async def ws_image_shell(ws: WebSocket):
+    """A debug shell in a throwaway container from an image (?image=<ref>)."""
+    if not await accept_authorized(ws):
+        return
+    await _serve(ws, None, ws.query_params.get("image") or "")
+
+
+async def _serve(ws: WebSocket, cid: str | None, image: str | None):
     me = asyncio.current_task()
     if me:
         _sessions[me] = ws
@@ -195,23 +205,46 @@ async def ws_exec(ws: WebSocket, cid: str):
     exe = None
     stream = None
     debug_helper = None
-    debug = q.get("shell") == "debug"
+    shot: snapshot.Shell | None = None
+    debug = q.get("shell") == "debug" and image is None
+    snap = image is not None or q.get("shell") == "snapshot"
     try:
+        env = [
+            "TERM=xterm-256color",
+            "COLORTERM=truecolor",
+            f"PROMPT_COMMAND={BASH_PROMPT_COMMAND}",
+            f"PIERSIDE_ASH_PS1={IMAGE_PS1 if image is not None else SNAPSHOT_PS1 if snap else DEBUG_PS1 if debug else BUSYBOX_PS1}",
+        ]
         if debug:
-            debug_helper = await _debug_helper(cid)
-        container = docker.containers.container(debug_helper or cid)
+            debug_helper, info = await debughelper.create(docker, cid, shell=True)
+            env = _debug_env(info) + env
+        elif snap:
+            if image is not None:
+                shot = await snapshot.open_image_shell(docker, image)
+            else:
+                # `snapshot`: take up a kept snapshot of this container again (its changes go on);
+                # a new one when that one has gone.
+                kept = q.get("snapshot")
+                if kept:
+                    shot = await snapshot.resume(kept, (await docker.containers.get(cid or "")).id)
+                if shot is None:
+                    shot = await snapshot.open_shell(docker, cid or "")
+            what = _IMAGE_WHAT if image is not None else _SNAPSHOT_WHAT
+            env = _debug_env(shot.snap.info) + env + [f"PIERSIDE_WHAT={what}", f"HISTFILE={snapshot.TOOLS}/history"]
+        container = docker.containers.container(shot.sid if shot else debug_helper or cid)
+        if debug:
+            command = debughelper.chrooted(["sh", "-c", _DEBUG_LAUNCH])
+        elif snap:
+            command = [snapshot.BUSYBOX, "sh", "-c", _SNAPSHOT_LAUNCH]
+        else:
+            command = _command(q.get("shell", "auto"))
         exe = await container.exec(
-            ["/bin/sh", "-c", _DEBUG_LAUNCH] if debug else _command(q.get("shell", "auto")),
+            command,
             stdin=True,
             tty=True,
-            user="" if debug else q.get("user", ""),
-            workdir=None if debug else (q.get("workdir") or None),
-            environment={
-                "TERM": "xterm-256color",
-                "COLORTERM": "truecolor",
-                "PROMPT_COMMAND": BASH_PROMPT_COMMAND,
-                "PIERSIDE_ASH_PS1": DEBUG_PS1 if debug else BUSYBOX_PS1,
-            },
+            user="0" if debug or snap else q.get("user", ""),
+            workdir=None if debug or snap else (q.get("workdir") or None),
+            environment=env,
         )
         _live_execs.add(exe.id)
         stream = exe.start(detach=False)
@@ -220,7 +253,10 @@ async def ws_exec(ws: WebSocket, cid: str):
             await exe.resize(h=rows, w=cols)
         except aiodocker.DockerError:
             pass  # process may not be up yet; the client re-sends its size on ready
-        await ws.send_json({"type": "ready", "execId": exe.id})
+        ready = {"type": "ready", "execId": exe.id}
+        if shot:
+            ready["snapshot"] = shot.describe()
+        await ws.send_json(ready)
 
         async def pump_out():
             head = b""  # start of the output, to recognise a shell that couldn't start
@@ -273,6 +309,10 @@ async def ws_exec(ws: WebSocket, cid: str):
     except aiodocker.DockerError as e:
         msg = e.message.get("message") if isinstance(e.message, dict) else str(e.message)
         await _send_error(ws, msg)
+    except debughelper.Unavailable as e:
+        await _send_error(ws, f"The debug shell can't reach this container: {e}" if debug else f"The snapshot shell can't start: {e}")
+    except snapshot.SnapshotError as e:
+        await _send_error(ws, f"No snapshot shell: {e}")
     except WebSocketDisconnect:
         pass
     except Exception as e:
@@ -288,11 +328,15 @@ async def ws_exec(ws: WebSocket, cid: str):
                     await stream.close()
                 except Exception:
                     pass
+            # First, so a new session can take the snapshot up at once (stopping the exec can take
+            # seconds on an SSH engine); kept a while when it has changes to write back.
+            if shot is not None:
+                await snapshot.session_ended(shot)
             if exe is not None:
                 await _cleanup(exe, local)
                 _live_execs.discard(exe.id)
             if debug_helper is not None:
-                await _remove_helper(debug_helper, docker)
+                await debughelper.remove(docker, debug_helper)
             try:
                 await ws.close()
             except Exception:

@@ -4,6 +4,7 @@ import { Alert, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, Dia
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import { api, openExternal } from "../api/ddclient";
 import { getImageUpdateSettings, setImageUpdateChecks } from "../api/imageUpdates";
+import { canReadLogins, getRegistrySettings, setUseLogins } from "../api/registries";
 import { host } from "../host";
 import type { AutostartState, OwnEngineStatus } from "../host/types";
 import { copyText, formatBytes } from "../utils/format";
@@ -20,6 +21,8 @@ interface VersionInfo {
   latest: string | null;
   updateAvailable: boolean;
   releaseUrl: string;
+  /** This version's own release page (What's new in it); null for a build that isn't a release. */
+  notesUrl?: string | null;
   commands: string[];
   error: string | null;
 }
@@ -244,6 +247,16 @@ export function VersionFooter() {
       (e) => toast("error", (e as Error).message),
     );
 
+  const [useLogins, setUseLoginsState] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (open) void getRegistrySettings().then((r) => setUseLoginsState(r.useLogins), () => undefined);
+  }, [open]);
+  const changeUseLogins = (on: boolean) =>
+    setUseLogins(on).then(
+      (r) => setUseLoginsState(r.useLogins),
+      (e) => toast("error", (e as Error).message),
+    );
+
   const commands = info?.commands.join("\n") ?? "";
 
   return (
@@ -291,6 +304,14 @@ export function VersionFooter() {
           ) : info?.release ? (
             <Typography color="text.secondary">
               {!info.check ? "Update check is off." : info.error ? "Couldn't check for a newer version." : "You have the newest version."}
+              {info.notesUrl && (
+                <>
+                  {" "}
+                  <Link component="button" onClick={() => openExternal(info.notesUrl!)} sx={{ verticalAlign: "baseline" }}>
+                    What's new in {info.version}
+                  </Link>
+                </>
+              )}
             </Typography>
           ) : (
             <Typography color="text.secondary">This is a development build; it doesn't check for updates.</Typography>
@@ -323,7 +344,24 @@ export function VersionFooter() {
                   <Typography>Check registries for newer images</Typography>
                   <Typography variant="body2" color="text.secondary">
                     Every few hours Pierside asks the registries of your running containers' images (Docker Hub, ghcr.io, …) for the newest digest of their tags, without
-                    pulling, and shows Update next to the containers that have one. Only public images can be checked.
+                    pulling, and shows Update next to the containers that have one.
+                  </Typography>
+                </>
+              }
+            />
+          )}
+          {useLogins !== null && (
+            <FormControlLabel
+              sx={{ mt: 2, alignItems: "flex-start" }}
+              control={<Switch size="small" checked={useLogins} onChange={(e) => void changeUseLogins(e.target.checked)} sx={{ mt: 0.25 }} />}
+              label={
+                <>
+                  <Typography>Use my docker logins for private registries</Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    When a registry wants a login (update checks, pulls, the scanner, tag lists), Pierside reads your docker login for that registry where the
+                    engine's docker CLI keeps it: on this computer (docker login, credential helpers), or on the server for an SSH engine. It is kept in memory
+                    for a while and sent only to that registry, never stored or shown to the AI.
+                    {!canReadLogins && " This window can't read the logins on your computer; Pierside's app and the extensions can."}
                   </Typography>
                 </>
               }

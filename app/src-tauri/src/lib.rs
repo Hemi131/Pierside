@@ -19,7 +19,7 @@ mod wsl;
 
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
 use tauri::webview::NewWindowResponse;
@@ -30,6 +30,8 @@ use tauri_plugin_window_state::WindowExt;
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Status {
+    /// The engine this start uses (the start screen's header).
+    Engine(backend::Engine),
     Step(backend::Step),
     Waiting(backend::Waiting),
     Failed(backend::Problem),
@@ -54,6 +56,13 @@ struct Shell {
     use_installed: AtomicBool,
     /// An engine was chosen in this run: a first start goes on to it instead of opening the list.
     picked: AtomicBool,
+    /// The start screen's list of engines is open (`choosing`): a start that reaches the backend
+    /// meanwhile waits instead of taking the window away from the list.
+    hold: AtomicBool,
+    /// Counts starts, so a delayed notification belongs to the start it was meant for.
+    attempt: AtomicU64,
+    /// The failure a desktop notification already told about (notify_unseen), until a start succeeds.
+    told: Mutex<Option<String>>,
     history: Mutex<Vec<Status>>,
     splash: Mutex<Option<Url>>,
     runs: Arc<bridge::Runs>,
@@ -106,7 +115,7 @@ impl Shell {
     fn report(&self, app: &AppHandle, s: Status) {
         {
             let mut h = self.history.lock().unwrap();
-            if matches!(s, Status::Step(_)) && h.iter().any(|x| matches!(x, Status::Failed(_) | Status::Ready)) {
+            if matches!(s, Status::Step(_) | Status::Engine(_)) && h.iter().any(|x| matches!(x, Status::Failed(_) | Status::Ready)) {
                 h.clear(); // a new attempt after a failure or a reconnect
             }
             match (h.last_mut(), &s) {
@@ -115,8 +124,50 @@ impl Shell {
                 _ => h.push(s.clone()),
             }
         }
+        match &s {
+            // Once per problem: the start screen's automatic retries fail the same way again and again.
+            Status::Failed(p) => {
+                let mut told = self.told.lock().unwrap();
+                if told.as_deref() != Some(p.title.as_str()) && notify_unseen(app, "Pierside couldn't start", &p.title) {
+                    *told = Some(p.title.clone());
+                }
+            }
+            Status::Ready => *self.told.lock().unwrap() = None,
+            Status::Waiting(w) => {
+                // An engine still starting at sign-in is normal: only a wait that goes on is worth a word.
+                let (app, attempt, title) = (app.clone(), self.attempt.load(Ordering::SeqCst), w.title.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(WAIT_NOTICE);
+                    let shell = app.state::<Shell>();
+                    let still = shell.attempt.load(Ordering::SeqCst) == attempt
+                        && matches!(shell.history.lock().unwrap().last(), Some(Status::Waiting(_)));
+                    if still {
+                        notify_unseen(&app, "Pierside is still waiting", &title);
+                    }
+                });
+            }
+            _ => {}
+        }
         let _ = app.emit("status", s);
     }
+}
+
+/// How long a wait for the engine goes on before a minimized window says so.
+const WAIT_NOTICE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A desktop notification, and the taskbar button asking for attention, when the window isn't in
+/// view (a start at sign-in, minimized): otherwise a failed start would go unnoticed.
+/// true: it was told.
+fn notify_unseen(app: &AppHandle, title: &str, body: &str) -> bool {
+    use tauri_plugin_notification::NotificationExt;
+    let Some(w) = app.get_webview_window("main") else { return false };
+    let unseen = w.is_minimized().unwrap_or(false) || !w.is_visible().unwrap_or(true);
+    if !unseen {
+        return false;
+    }
+    let _ = app.notification().builder().title(title).body(body).show();
+    let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    true
 }
 
 /// Find or start the backend, then show its UI. Runs once at a time, off the main thread.
@@ -129,12 +180,14 @@ fn launch(app: AppHandle) {
         let shell = app.state::<Shell>();
         shell.history.lock().unwrap().clear();
         shell.cancel.store(false, Ordering::SeqCst);
+        shell.attempt.fetch_add(1, Ordering::SeqCst);
         let report = |e: backend::Event| {
             shell.report(
                 &app,
                 match e {
                     backend::Event::Step(s) => Status::Step(s),
                     backend::Event::Waiting(w) => Status::Waiting(w),
+                    backend::Event::Engine(e) => Status::Engine(e),
                 },
             )
         };
@@ -147,6 +200,7 @@ fn launch(app: AppHandle) {
             shell.starting.store(false, Ordering::SeqCst);
             return;
         }
+        timing("launch");
         let cli = shell.cli();
         match cli.as_ref().and_then(|c| c.wsl_distro()) {
             // Pierside's own engine may not be installed yet: own_engine::ensure holds it once it is
@@ -162,26 +216,32 @@ fn launch(app: AppHandle) {
                 title: "WSL isn't available".into(),
                 detail: "Pierside was set to use Docker in a WSL distro, but wsl.exe wasn't found.".into(),
                 hint: Some("Choose another engine.".into()),
-                installed: None,
+                installed: None, retry: false,
             }),
             None => Err(backend::Problem {
                 title: "The docker CLI wasn't found".into(),
                 detail: "Pierside looked for docker.exe on the PATH and where Rancher Desktop and Docker Desktop install it.".into(),
                 hint: Some(
                     if wsl::exe().is_some() && own_engine::rootfs().is_some() {
-                        "Use Pierside's own engine (Choose another context: it needs only WSL2), or install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, then try again."
+                        "Use Pierside's own engine (Choose another engine: it needs only WSL2), or install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, then try again."
                     } else if wsl::exe().is_some() {
-                        "Install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, or use Docker Engine in a WSL distro (Choose another context), then try again."
+                        "Install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, or use Docker Engine in a WSL distro (Choose another engine), then try again."
                     } else {
                         "Install Rancher Desktop (with the dockerd (moby) engine) or Docker Desktop, then try again."
                     }
                     .into(),
                 ),
-                installed: None,
+                installed: None, retry: false,
             }),
             // Pierside's own: installed, updated and started here; then like any WSL engine.
             Some(dk) if own_engine::is_own_cli(dk) => own_engine::ensure(
-                &|s| report(backend::Event::Step(s)),
+                &|s| {
+                    // The header names the engine before its own steps (backend::ensure names it again).
+                    if shell.history.lock().unwrap().is_empty() {
+                        report(backend::Event::Engine(backend::Engine { label: "Pierside's engine".into(), sub: None }));
+                    }
+                    report(backend::Event::Step(s))
+                },
                 &cancelled,
                 &|| shell.keep_distro(Some(own_engine::DISTRO)),
             )
@@ -191,25 +251,41 @@ fn launch(app: AppHandle) {
                     title: format!("Docker Engine wasn't found in the WSL distro \"{}\"", dk.wsl_distro().unwrap_or_default()),
                     detail: e,
                     hint: Some("Install Docker Engine in the distro (docs.docker.com/engine/install), or choose another engine.".into()),
-                    installed: None,
+                    installed: None, retry: false,
                 }),
                 Ok(()) => backend::ensure(dk, &shell.image, shell.use_installed.swap(false, Ordering::SeqCst), &report, &cancelled),
             },
         };
+        timing("backend answers");
+        // The list of engines is open on the start screen: wait for the choice (cancel, a new start
+        // follows) or for Cancel there (hold released, this start goes on).
+        if result.is_ok() {
+            while shell.hold.load(Ordering::SeqCst) && !cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
         let opened = result.and_then(|b| {
             shell.port.store(b.port, Ordering::SeqCst);
             backend::ticket(&b)
-                .map_err(|e| backend::Problem { title: "Pierside's backend didn't open a session".into(), detail: e, hint: None, installed: None })
+                .map_err(|e| backend::Problem { title: "Pierside's backend didn't open a session".into(), detail: e, hint: None, installed: None, retry: false })
                 .map(|url| (b, url))
         });
+        // Exec into the backend, checked once the window has opened (see below).
+        let mut check_exec = None;
         match opened {
-            Ok((_b, url)) => {
+            // Another engine was chosen while the list held this start.
+            Ok(_) if cancelled() => {}
+            Ok((b, url)) => {
                 if let Some(dir) = &config {
                     settings::mark_started(dir);
                 }
                 shell.report(&app, Status::Ready);
                 if let (Some(w), Ok(url)) = (app.get_webview_window("main"), url.parse::<Url>()) {
+                    timing("navigate");
                     let _ = w.navigate(url);
+                }
+                if !b.exec_seen {
+                    check_exec = cli.clone();
                 }
             }
             // Cancelled: whoever cancelled starts again.
@@ -222,7 +298,28 @@ fn launch(app: AppHandle) {
             }
         }
         shell.starting.store(false, Ordering::SeqCst);
+        // The start reads the token without exec, but the AI access bridge is a `docker exec`: after a
+        // WSL distro boot exec can fail until the backend is restarted (backend::exec_broken). Checked
+        // here, after `starting` is released, so the reconnect that follows a restart isn't refused.
+        if let Some(dk) = check_exec {
+            if backend::exec_works(&dk).is_err() {
+                backend::restart(&dk);
+                reconnect_now(&app);
+            }
+        }
     });
+}
+
+/// PIERSIDE_TIMING=1 (development): when each stage of the start was reached, from the app's start.
+fn timing(what: &str) {
+    if std::env::var_os("PIERSIDE_TIMING").is_some() {
+        eprintln!("{:>6} ms  app: {what}", app_started().elapsed().as_millis());
+    }
+}
+
+fn app_started() -> &'static std::time::Instant {
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    STARTED.get_or_init(std::time::Instant::now)
 }
 
 // ---- commands of the start screen ----
@@ -253,14 +350,34 @@ fn start_installed(app: AppHandle, shell: State<'_, Shell>) {
     launch(app);
 }
 
-/// The docker contexts and WSL distros to choose from (the start screen's list).
+/// The docker contexts and WSL distros to choose from (the start screen's list), sent in parts over
+/// `on_part` as each is known, then a check of each context, then `Done`.
 #[tauri::command]
-async fn contexts(app: AppHandle) -> Result<settings::Contexts, String> {
+async fn contexts(app: AppHandle, on_part: Channel<settings::ContextsPart>) -> Result<(), String> {
     let docker = app.state::<Shell>().docker.clone();
-    let mut c = tauri::async_runtime::spawn_blocking(move || settings::contexts(docker.as_deref())).await.map_err(|e| e.to_string())?;
-    c.first_start = !app.state::<Shell>().picked.load(Ordering::SeqCst)
+    let first_start = !app.state::<Shell>().picked.load(Ordering::SeqCst)
         && app.path().app_config_dir().is_ok_and(|d| settings::load(&d).started_once == Some(false));
-    Ok(c)
+    tauri::async_runtime::spawn_blocking(move || {
+        settings::contexts(docker.as_deref(), first_start, &|p| {
+            let _ = on_part.send(p);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The start screen's list of engines is open (true) or closed (false): while it is open, a start
+/// that reaches the backend waits for the choice instead of leaving the start screen.
+#[tauri::command]
+fn choosing(shell: State<'_, Shell>, on: bool) {
+    shell.hold.store(on, Ordering::SeqCst);
+}
+
+/// The backend container's last log lines (the start screen's "Show backend logs").
+#[tauri::command]
+async fn backend_logs(app: AppHandle) -> Result<String, String> {
+    let cli = app.state::<Shell>().cli().ok_or("The docker CLI wasn't found")?;
+    tauri::async_runtime::spawn_blocking(move || backend::logs(&cli)).await.map_err(|e| e.to_string())
 }
 
 /// Use this context from now on (None: the CLI's own), and start again on it. Only the app's
@@ -323,6 +440,7 @@ fn save_choice(app: &AppHandle, c: docker::Choice) -> Result<(), String> {
 
 fn choose(app: AppHandle, c: docker::Choice) -> Result<(), String> {
     save_choice(&app, c)?;
+    app.state::<Shell>().hold.store(false, Ordering::SeqCst);
     restart(app);
     Ok(())
 }
@@ -389,7 +507,7 @@ async fn own_engine_remove(app: AppHandle) -> Result<(), String> {
     {
         let mut h = shell.history.lock().unwrap();
         h.clear();
-        h.push(Status::Step(backend::Step { text: "Removing Pierside's engine".into(), detail: None }));
+        h.push(Status::Step(backend::Step::new("Removing Pierside's engine")));
     }
     shell.port.store(0, Ordering::SeqCst);
     if let (Some(w), Some(url)) = (app.get_webview_window("main"), shell.splash.lock().unwrap().clone()) {
@@ -416,7 +534,7 @@ async fn own_engine_remove(app: AppHandle) -> Result<(), String> {
                     title: "Pierside's engine couldn't be removed".into(),
                     detail: e,
                     hint: Some("Try again from About, or remove it in a terminal: wsl --unregister pierside-engine".into()),
-                    installed: None,
+                    installed: None, retry: false,
                 }),
             },
         );
@@ -427,12 +545,51 @@ async fn own_engine_remove(app: AppHandle) -> Result<(), String> {
 
 /// The session ended (the backend restarted, so its token changed): back to the start screen,
 /// which finds the backend again and opens a new session.
+/// "light" / "dark" -> the window's theme; anything else = the system's.
+fn window_theme_of(mode: Option<&str>) -> Option<tauri::Theme> {
+    match mode {
+        Some("light") => Some(tauri::Theme::Light),
+        Some("dark") => Some(tauri::Theme::Dark),
+        _ => None,
+    }
+}
+
+/// The UI's colours (About → Appearance; None = the system's): the window's frame follows them now,
+/// and the next start opens the window, and the start screen in it, with them.
 #[tauri::command]
-fn reconnect(app: AppHandle, shell: State<'_, Shell>) {
+fn window_theme(app: AppHandle, mode: Option<String>) {
+    let theme = window_theme_of(mode.as_deref());
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_theme(theme);
+    }
+    if let Ok(dir) = app.path().app_config_dir() {
+        let mut s = settings::load(&dir);
+        let mode = theme.map(|t| if t == tauri::Theme::Dark { "dark" } else { "light" }.to_string());
+        if s.theme != mode {
+            s.theme = mode;
+            let _ = settings::save(&dir, &s);
+        }
+    }
+}
+
+/// The start screen's colours: the UI's last choice ("light" / "dark"), or None for the system's.
+#[tauri::command]
+fn saved_theme(app: AppHandle) -> Option<String> {
+    app.path().app_config_dir().ok().and_then(|dir| settings::load(&dir).theme)
+}
+
+#[tauri::command]
+fn reconnect(app: AppHandle) {
+    reconnect_now(&app);
+}
+
+/// Back to the start screen, then find the backend again (a new session).
+fn reconnect_now(app: &AppHandle) {
+    let shell = app.state::<Shell>();
     if let (Some(w), Some(url)) = (app.get_webview_window("main"), shell.splash.lock().unwrap().clone()) {
         let _ = w.navigate(url);
     }
-    launch(app);
+    launch(app.clone());
 }
 
 #[tauri::command]
@@ -596,10 +753,24 @@ fn allowed_in_window(url: &Url, port: u16) -> bool {
         "tauri" | "about" | "data" => true,
         "http" | "https" => {
             let host = url.host_str().unwrap_or("");
-            host == "tauri.localhost" || ((host == "localhost" || host == "127.0.0.1") && port != 0 && url.port() == Some(port))
+            host == "tauri.localhost" || is_dev_splash(url) || ((host == "localhost" || host == "127.0.0.1") && port != 0 && url.port() == Some(port))
         }
         _ => false,
     }
+}
+
+/// A development build (`tauri dev`) serves the start screen from the Tauri CLI's own server
+/// (`http://127.0.0.1:<port>`, the config has no devUrl) instead of `tauri.localhost`: that address
+/// is the start screen too, never in a release build.
+static DEV_SPLASH: std::sync::OnceLock<Option<Url>> = std::sync::OnceLock::new();
+
+fn is_dev_splash(url: &Url) -> bool {
+    DEV_SPLASH.get().and_then(Option::as_ref).is_some_and(|d| d.origin() == url.origin())
+}
+
+/// The start screen's own address, built in (release) or the CLI's server (development).
+fn is_splash(url: &Url) -> bool {
+    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || is_dev_splash(url)
 }
 
 /// What the window keeps between starts: size, place, maximized (not visibility or decorations).
@@ -609,7 +780,9 @@ fn window_flags() -> tauri_plugin_window_state::StateFlags {
 }
 
 pub fn run() {
+    app_started(); // PIERSIDE_TIMING counts from here
     let context = tauri::generate_context!();
+    let _ = DEV_SPLASH.set(if cfg!(debug_assertions) { context.config().build.dev_url.clone() } else { None });
     // The app's version picks the backend image (0.0.0, a build that isn't a release: :edge).
     let version = context.package_info().version.to_string();
     let shell = Shell {
@@ -621,6 +794,9 @@ pub fn run() {
         cancel: AtomicBool::new(false),
         use_installed: AtomicBool::new(false),
         picked: AtomicBool::new(false),
+        hold: AtomicBool::new(false),
+        attempt: AtomicU64::new(0),
+        told: Mutex::new(None),
         history: Mutex::new(Vec::new()),
         splash: Mutex::new(None),
         runs: Arc::new(bridge::Runs::default()),
@@ -646,6 +822,8 @@ pub fn run() {
             start_engine,
             start_installed,
             contexts,
+            choosing,
+            backend_logs,
             use_context,
             use_wsl,
             use_own_engine,
@@ -663,14 +841,19 @@ pub fn run() {
             update_check,
             update_install,
             autostart_get,
-            autostart_set
+            autostart_set,
+            window_theme,
+            saved_theme
         ])
         .setup(|app| {
             let port = app.state::<Shell>().port.clone();
             let nav_app = app.handle().clone();
             let new_app = app.handle().clone();
+            let stored = app.path().app_config_dir().map(|dir| settings::load(&dir)).unwrap_or_default();
             let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Pierside")
+                // The UI's last choice of colours, so the start screen and the frame match it.
+                .theme(window_theme_of(stored.theme.as_deref()))
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(900.0, 600.0)
                 .initialization_script(WINDOW_SCRIPT)
@@ -681,6 +864,9 @@ pub fn run() {
                     if allowed_in_window(url, port.load(Ordering::SeqCst)) {
                         return true;
                     }
+                    if std::env::var_os("PIERSIDE_TIMING").is_some() {
+                        eprintln!("        window: {} goes to the browser", url.origin().ascii_serialization());
+                    }
                     let _ = nav_app.opener().open_url(url.as_str(), None::<&str>);
                     false
                 })
@@ -688,7 +874,7 @@ pub fn run() {
                     // The start screen's own address, for going back to it (reconnect, choose_context).
                     // Taken from its load: right after build() the hidden window is still at about:blank.
                     let url = payload.url();
-                    if url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") {
+                    if is_splash(url) {
                         let shell = w.app_handle().state::<Shell>();
                         let mut splash = shell.splash.lock().unwrap();
                         if splash.is_none() {
@@ -696,7 +882,7 @@ pub fn run() {
                         }
                     }
                     let probing = std::env::var_os("PIERSIDE_PROBE").is_some();
-                    let ui = payload.url().path().starts_with("/app") && payload.url().host_str() != Some("tauri.localhost");
+                    let ui = payload.url().path().starts_with("/app") && !is_splash(payload.url());
                     if probing && ui && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
                         let _ = w.eval(PROBE);
                     }
@@ -708,7 +894,6 @@ pub fn run() {
                 .visible(false)
                 .build()?;
             menu::only_editing_items(&w);
-            let stored = app.path().app_config_dir().map(|dir| settings::load(&dir)).unwrap_or_default();
             // Hidden until the saved size and place are applied, so it doesn't open at the default and jump.
             let _ = w.restore_state(window_flags());
             // A start at sign-in stays in the taskbar (About → Start minimized).
@@ -761,6 +946,10 @@ mod tests {
         assert!(!ok("http://localhost:32772/app/", 0), "no backend yet");
         assert!(!ok("https://github.com/Hemi131/Pierside", 32772));
         assert!(!ok("file:///C:/Windows/win.ini", 32772));
+        // A development build's start screen (the CLI's server), only that origin.
+        let _ = DEV_SPLASH.set(Some("http://127.0.0.1:1430".parse().unwrap()));
+        assert!(ok("http://127.0.0.1:1430/index.html", 0));
+        assert!(!ok("http://127.0.0.1:1431/", 0), "another local port");
         assert!(!ok("http://localhost.evil.example:32772/", 32772));
     }
 }

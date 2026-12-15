@@ -31,6 +31,8 @@ ureq = { version = "2", default-features = false, features = ["json"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.10"
+# The backend's session token (backend::new_token); the version Tauri already brings.
+getrandom = "0.3"
 # Start at sign-in (autostart.rs). Directly rather than tauri-plugin-autostart, which can neither keep it
 # to the current user nor quote the path.
 auto-launch = "0.6"

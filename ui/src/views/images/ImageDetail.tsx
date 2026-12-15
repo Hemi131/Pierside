@@ -10,6 +10,7 @@ import { href, navigate } from "../../hooks/useRoute";
 import { CopyableId, EmptyState, StatusDot } from "../../components/common";
 import { KeepAliveTabs } from "../../components/KeepAliveTabs";
 import { JsonTree } from "../../components/JsonTree";
+import { ShellView } from "../../components/shell/ShellView";
 import { formatBytes, relativeTime } from "../../utils/format";
 import { MONO } from "../../theme";
 import type { ContainerState } from "../../api/types";
@@ -19,6 +20,12 @@ import MoveUpOutlinedIcon from "@mui/icons-material/MoveUpOutlined";
 import { useImageActions } from "./ImagesView";
 import type { ImageRow } from "./types";
 import { VulnerabilitiesTab } from "./VulnerabilitiesTab";
+import { useTagPush } from "./TagPushDialogs";
+import LocalOfferOutlinedIcon from "@mui/icons-material/LocalOfferOutlined";
+import CloudUploadOutlinedIcon from "@mui/icons-material/CloudUploadOutlined";
+import AddIcon from "@mui/icons-material/Add";
+import { api } from "../../api/ddclient";
+import { useFeedback } from "../../components/Feedback";
 
 interface Details {
   inspect: {
@@ -41,6 +48,7 @@ const TABS = [
   { key: "containers", label: "Containers" },
   { key: "vulnerabilities", label: "Vulnerabilities" },
   { key: "inspect", label: "Inspect" },
+  { key: "shell", label: "Shell" },
 ];
 
 function ClampedText({ text, lines = 3 }: { text: string; lines?: number }) {
@@ -77,6 +85,8 @@ export function ImageDetail({ imageRef, tab }: { imageRef: string; tab?: string 
   const { remove } = useImageActions(() => undefined);
   const [runOpen, setRunOpen] = useState(false);
   const [copyOpen, setCopyOpen] = useState(false);
+  const tagPush = useTagPush();
+  const { toast, confirm } = useFeedback();
   const active = TABS.some((t) => t.key === tab) ? tab! : "layers";
 
   if (error && !data) {
@@ -118,6 +128,25 @@ export function ImageDetail({ imageRef, tab }: { imageRef: string; tab?: string 
       "com.docker.desktop.extension.api.version" in (img.Config.Labels ?? {}),
   };
   const cmd = [...(img.Config.Entrypoint ?? []), ...(img.Config.Cmd ?? [])].join(" ");
+  const current = tags.includes(imageRef) ? imageRef : (tags[0] ?? img.Id);
+  // Digest-only names ("repo@sha256:…") can't be pushed; RepoTags has only name:tag ones.
+  const pushTags = tags.filter((t) => !t.includes("@"));
+  // The last tag going removes the image: that's Delete, with its own question.
+  const removeTag = async (t: string) => {
+    if (tags.length < 2) {
+      if (await remove([deleteRow])) navigate("images");
+      return;
+    }
+    const ok = await confirm({ title: "Remove tag?", message: `"${t}" is removed from this image. The image and its other tags stay.`, confirmLabel: "Remove tag", destructive: true });
+    if (!ok) return;
+    try {
+      await api.del(`/images/${encodeURIComponent(t)}`);
+      toast("success", `Removed tag ${t}`, { keep: false });
+      if (t === imageRef) navigate("images", tags.find((x) => x !== t)!, active);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
@@ -151,6 +180,23 @@ export function ImageDetail({ imageRef, tab }: { imageRef: string; tab?: string 
         <Button variant="contained" startIcon={<PlayArrowIcon />} onClick={() => setRunOpen(true)}>
           Run
         </Button>
+        <Tooltip title="Add tag">
+          <IconButton onClick={() => tagPush.tag(current, pushTags)} aria-label="Add tag" sx={{ border: 1, borderColor: "divider", borderRadius: 1 }}>
+            <LocalOfferOutlinedIcon fontSize="small" />
+          </IconButton>
+        </Tooltip>
+        <Tooltip title={!pushTags.length ? "Add a tag first" : (tagPush.unavailable ?? "Push to a registry")}>
+          <span>
+            <IconButton
+              onClick={() => tagPush.push(pushTags.includes(imageRef) ? imageRef : pushTags[0], pushTags)}
+              disabled={!pushTags.length || !!tagPush.unavailable}
+              aria-label="Push to a registry"
+              sx={{ border: 1, borderColor: "divider", borderRadius: 1 }}
+            >
+              <CloudUploadOutlinedIcon fontSize="small" />
+            </IconButton>
+          </span>
+        </Tooltip>
         <Tooltip title="Copy to another engine">
           <IconButton onClick={() => setCopyOpen(true)} aria-label="Copy to another engine" sx={{ border: 1, borderColor: "divider", borderRadius: 1 }}>
             <MoveUpOutlinedIcon fontSize="small" />
@@ -174,6 +220,8 @@ export function ImageDetail({ imageRef, tab }: { imageRef: string; tab?: string 
       <KeepAliveTabs
         active={active}
         panels={{
+          // A throwaway container from the image (backend services/snapshot.py), started only on request.
+          shell: (visible) => <ShellView image={imageRef} target={{ image: imageRef, project: null, service: null }} running={false} active={visible} />,
           layers: () => (
             <Paper variant="outlined" sx={{ overflow: "auto", flex: "0 1 auto", minHeight: 0 }}>
               <Table size="small" stickyHeader>
@@ -210,7 +258,14 @@ export function ImageDetail({ imageRef, tab }: { imageRef: string; tab?: string 
                 Tags
               </Typography>
               <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mb: 2 }}>
-                {tags.length ? tags.map((t) => <Chip key={t} label={t} size="small" sx={{ fontFamily: MONO }} />) : <Typography color="text.secondary">Untagged</Typography>}
+                {tags.length ? (
+                  tags.map((t) => <Chip key={t} label={t} size="small" sx={{ fontFamily: MONO }} onDelete={() => void removeTag(t)} title={tags.length < 2 ? "The last tag: removing it deletes the image" : undefined} />)
+                ) : (
+                  <Typography color="text.secondary">Untagged</Typography>
+                )}
+                <Button size="small" startIcon={<AddIcon />} onClick={() => tagPush.tag(current, pushTags)}>
+                  Add tag
+                </Button>
               </Stack>
               <Typography variant="h5" gutterBottom>
                 Digests
@@ -274,6 +329,7 @@ export function ImageDetail({ imageRef, tab }: { imageRef: string; tab?: string 
       />
       <RunDialog image={tags.includes(imageRef) ? imageRef : img.Id} open={runOpen} onClose={() => setRunOpen(false)} />
       <CopyToEngineDialog image={tags.includes(imageRef) ? imageRef : (tags[0] ?? img.Id)} open={copyOpen} onClose={() => setCopyOpen(false)} />
+      {tagPush.dialogs}
     </Box>
   );
 }

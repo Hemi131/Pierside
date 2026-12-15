@@ -98,6 +98,8 @@ export interface FileBrowserApi {
     remove: string; // vm.service URL, POST {path}: a file, or a folder with its contents
     chmod: string; // vm.service URL, POST {path, mode, recursive}
   };
+  /** Changes this filesystem can't make, with the reason shown (a stopped container: no delete). */
+  cannot?: { delete?: string; chmodRecursive?: string };
   /** Sees every answer (server files: to show whether it went over SSH or through Docker). */
   onResult?: (result: unknown) => void;
   /** A failed request: resolve true to send it once more (e.g. after the user allowed something). */
@@ -823,10 +825,12 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
                           </Tooltip>
                         )}
                         {fs.write && !found && (
-                          <Tooltip title={e.type === "dir" ? "Delete folder" : "Delete"}>
-                            <IconButton onClick={() => void remove(e)} aria-label={`Delete ${e.name}`}>
-                              <DeleteOutlineIcon fontSize="small" />
-                            </IconButton>
+                          <Tooltip title={fs.cannot?.delete ?? (e.type === "dir" ? "Delete folder" : "Delete")}>
+                            <span>
+                              <IconButton onClick={() => void remove(e)} aria-label={`Delete ${e.name}`} disabled={!!fs.cannot?.delete}>
+                                <DeleteOutlineIcon fontSize="small" />
+                              </IconButton>
+                            </span>
                           </Tooltip>
                         )}
                       </TableCell>
@@ -1055,7 +1059,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
           </MenuItem>
         ))}
       </Menu>
-      <PermissionsDialog target={permissions} onClose={(c) => void applyPermissions(c)} />
+      <PermissionsDialog target={permissions} onClose={(c) => void applyPermissions(c)} noRecursive={fs.cannot?.chmodRecursive} />
       <NameDialog title={naming === "folder" ? "New folder" : naming === "file" ? "New file" : null} dir={path} onClose={(n) => void create(n)} />
     </Box>
   );

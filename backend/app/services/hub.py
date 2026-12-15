@@ -161,7 +161,7 @@ class EngineHub:
                     await asyncio.sleep(PODMAN_RECHECK_S)
                     continue
                 info = await query_json("info")
-                self.info = {"ncpu": info.get("NCPU"), "memTotal": info.get("MemTotal"), "name": info.get("Name"), "os": info.get("OperatingSystem")}
+                self.info = {"ncpu": info.get("NCPU"), "memTotal": info.get("MemTotal"), "name": info.get("Name"), "os": info.get("OperatingSystem"), "arch": info.get("Architecture")}
                 self.engine = {"type": "engine", "ok": True, "version": ver.get("Version"), "info": self.info, "engine": engines.active_meta()}
                 self.broadcast(self.engine)
                 self._dirty.set()

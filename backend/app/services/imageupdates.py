@@ -7,8 +7,9 @@ created from (Config.Image) is compared:
   * with the registry: the digest the registry has for the tag now (a manifest HEAD, registry.py) is
     not among the RepoDigests of the container's image ("update").
 Other states: "current", "pinned" (created from a digest), "local" (an image with no registry digest:
-built or loaded here, or from an image id), "unknown" with a reason (auth: a private image, Pierside
-has no registry logins; notFound; rateLimited; unreachable).
+built or loaded here, or from an image id), "unknown" with a reason (auth / noLogin / authFailed /
+loginsOff / noHost: a private image Pierside couldn't read with the engine's login, see
+services/credentials.py; notFound; rateLimited; unreachable).
 
 The registry is asked by the backend, never by the engine, at most every CHECK_EVERY_S per reference
 (ERROR_RETRY_S after a failure), whichever engines use it; the answers are kept in
@@ -26,8 +27,8 @@ import time
 import aiodocker
 import aiohttp
 
-from app.services import registry
-from app.services.engines import DATA_DIR
+from app.services import credentials, registry
+from app.services.engines import DATA_DIR, LOCAL_ID
 from app.services.store import keep_unreadable, write_json
 
 log = logging.getLogger("pierside.imageupdates")
@@ -102,6 +103,8 @@ def set_enabled(on: bool) -> None:
 def forget_engine(engine_id: str) -> None:
     """An engine removed from Pierside."""
     _results.pop(engine_id, None)
+    for key in [k for k in _auth_misses if k[0] == engine_id]:
+        _auth_misses.pop(key, None)
     if _load()["alerted"].pop(engine_id, None) is not None:
         _save()
     for key in [k for k in _created_from if k[0] == engine_id]:
@@ -135,31 +138,52 @@ def recreated(engine_id: str, ref: str | None) -> None:
 # ---- the registry's answers ----------------------------------------------------------------------------
 
 
-async def _remote(ref: registry.Ref, http: aiohttp.ClientSession, sem: asyncio.Semaphore, force: bool) -> dict:
-    """{"digest", "at"} or {"error": reason, "at"}: from the stored answers while fresh, else asked."""
+AUTH_REASONS = {"auth", "authFailed", "noLogin", "noHost", "loginsOff"}
+_auth_misses: dict[tuple[str, str], tuple[dict, int]] = {}  # (engine, ref) -> (answer, credentials generation)
+
+
+async def _remote(ref: registry.Ref, http: aiohttp.ClientSession, sem: asyncio.Semaphore, force: bool,
+                  engine_id: str = LOCAL_ID, ssh: credentials.SshProvider | None = None, wait: float = 0.0) -> dict:
+    """{"digest", "at"} or {"error": reason, "at"}: from the stored answers while fresh, else asked.
+    A registry that wants a login is asked with the engine's (services/credentials.py); such a failure
+    is kept per engine in memory only, and only until a login arrives or changes."""
     key = ref.canonical
     s = _load()
+    miss = _auth_misses.get((engine_id, key))
+    # A miss is kept until a login arrives (the generation moves); one where nobody could be asked
+    # ("auth": no Pierside window was open) only until a window is there to ask.
+    if (miss and miss[1] == credentials.generation() and time.time() - miss[0]["at"] < (FORCE_MIN_S if force else ERROR_RETRY_S)
+            and not (miss[0]["error"] == credentials.UNASKED and credentials.can_ask(engine_id))):
+        return miss[0]
     old = s["remote"].get(key)
-    if old:
+    if old and old.get("error") not in AUTH_REASONS:
         age = time.time() - old["at"]
         if age < (FORCE_MIN_S if force else (ERROR_RETRY_S if old.get("error") else CHECK_EVERY_S)):
             return old
-    running = _inflight.get(key)
+    flight = f"{engine_id}\0{key}"
+    running = _inflight.get(flight)
     if running is not None:
         return await asyncio.shield(running)
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
-    _inflight[key] = fut
+    _inflight[flight] = fut
     try:
         async with sem:
             try:
-                answer = {"digest": await registry.remote_digest(ref, http), "at": time.time()}
+                digest = await credentials.with_login(
+                    engine_id, credentials.server_of(ref), lambda cred: registry.remote_digest(ref, http, cred=cred), wait=wait, ssh=ssh)
+                answer = {"digest": digest, "at": time.time()}
             except registry.RegistryError as e:
                 log.info("can't read %s from its registry: %s", key, e)
                 answer = {"error": e.reason, "at": time.time()}
             except (aiohttp.ClientError, TimeoutError, OSError) as e:
                 log.info("can't read %s from its registry: %s", key, e)
                 answer = {"error": "unreachable", "at": time.time()}
-        s["remote"][key] = answer
+        if answer.get("error") in AUTH_REASONS:
+            _auth_misses[(engine_id, key)] = (answer, credentials.generation())
+            s["remote"].pop(key, None)
+        else:
+            _auth_misses.pop((engine_id, key), None)
+            s["remote"][key] = answer
         fut.set_result(answer)
         return answer
     except BaseException as e:
@@ -170,7 +194,7 @@ async def _remote(ref: registry.Ref, http: aiohttp.ClientSession, sem: asyncio.S
             fut.exception()  # read, so an answer nobody else waited for isn't reported as never retrieved
         raise
     finally:
-        _inflight.pop(key, None)
+        _inflight.pop(flight, None)
 
 
 # ---- one engine ------------------------------------------------------------------------------------
@@ -229,9 +253,11 @@ async def _inspect_image(docker: aiodocker.Docker, ref: str) -> dict | None:
         raise
 
 
-async def check_engine(engine_id: str, docker: aiodocker.Docker, force: bool = False) -> dict:
+async def check_engine(engine_id: str, docker: aiodocker.Docker, force: bool = False,
+                       ssh: credentials.SshProvider | None = None, wait: float = 0.0) -> dict:
     """Every running container's status on this engine; kept for GET /image-updates and announced to
-    the UI when it changed."""
+    the UI when it changed. `ssh`: the engine's server for its logins (None: the active engine's);
+    `wait`: how long a registry that wants a login may wait for it."""
     from app.services.mcp_tools import _name, _protected  # late: the tools module is large
 
     if not enabled():
@@ -270,7 +296,7 @@ async def check_engine(engine_id: str, docker: aiodocker.Docker, force: bool = F
         sem = asyncio.Semaphore(REGISTRY_CONCURRENCY)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S)) as http:
             refs = {r.canonical: r for c, t, tag, own in facts if (r := needs_registry(t, c.get("ImageID") or "", tag, own))}
-            answers = await asyncio.gather(*(_remote(r, http, sem, force) for r in refs.values()))
+            answers = await asyncio.gather(*(_remote(r, http, sem, force, engine_id, ssh, wait) for r in refs.values()))
             asked = dict(zip(refs, answers))
         out = {}
         for c, ref_text, tag_image, own in facts:

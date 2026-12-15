@@ -63,7 +63,8 @@ export interface EngineStatus {
   ok: boolean;
   error?: string;
   version?: string;
-  info?: { ncpu: number; memTotal: number; name: string; os: string };
+  /** `arch`: the engine's machine as uname names it (x86_64, aarch64, …). */
+  info?: { ncpu: number; memTotal: number; name: string; os: string; arch?: string };
   /** The engine answers but isn't one Pierside supports (Podman's Docker-compatible API). */
   unsupported?: "podman";
   /** Which engine the backend is talking to (local Rancher or a remote SSH host). */
@@ -84,6 +85,9 @@ export interface EngineEvent {
   muted?: boolean;
   /** Notification center changes: how many are unread now. */
   unread?: number;
+  /** "credentials": the backend wants the user's docker logins for these registries (services/credentials.py). */
+  requestId?: string;
+  registries?: string[];
   /** e.g. "unhealthy" for health_status */
   detail?: string;
   exitCode?: string;

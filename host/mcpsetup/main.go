@@ -9,6 +9,8 @@
 //	                                                         register (replacing an entry of that name)
 //	pierside-mcp-setup remove <claude|devin> <name> [--dir <folder>]
 //	                                                         unregister (for the user, or for that folder)
+//	pierside-mcp-setup credentials get [--wsl <distro>] <server>…
+//	                                                         the user's docker logins for those registries (creds.go)
 //
 // For the user ("all projects" scope), or with --dir only for that project folder: the assistant's
 // command then runs in the folder with its default scope, which keeps the entry in the user's own
@@ -58,7 +60,12 @@ var (
 )
 
 func main() {
-	out := run(os.Args[1:])
+	var out any
+	if len(os.Args) > 1 && os.Args[1] == "credentials" {
+		out = credentialsMain(os.Args[2:]) // creds.go
+	} else {
+		out = run(os.Args[1:])
+	}
 	data, _ := json.Marshal(out)
 	fmt.Println(string(data))
 }

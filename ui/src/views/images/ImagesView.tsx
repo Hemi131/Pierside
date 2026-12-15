@@ -40,6 +40,8 @@ import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import SyncIcon from "@mui/icons-material/Sync";
 import FilterListIcon from "@mui/icons-material/FilterList";
+import LocalOfferOutlinedIcon from "@mui/icons-material/LocalOfferOutlined";
+import CloudUploadOutlinedIcon from "@mui/icons-material/CloudUploadOutlined";
 import { api } from "../../api/ddclient";
 import { useResource } from "../../hooks/useResource";
 import { useColumnLayout } from "../../components/table/useColumnLayout";
@@ -52,12 +54,14 @@ import { PullDialog } from "./PullDialog";
 import { RunDialog } from "./RunDialog";
 import { CopyToEngineDialog } from "./CopyToEngineDialog";
 import MoveUpOutlinedIcon from "@mui/icons-material/MoveUpOutlined";
+import BugReportOutlinedIcon from "@mui/icons-material/BugReportOutlined";
 import type { ImageRow } from "./types";
 import { hostInfo } from "../../hooks/useHostInfo";
 import GppMaybeOutlinedIcon from "@mui/icons-material/GppMaybeOutlined";
 import { activeJobFor, cancelScans, isActive, severityRank, useScanFailureToasts, useScanJobs, useScanSummaries, useStartScan } from "../../api/scans";
 import { SeverityCounts } from "../../components/SeverityCounts";
 import { UpdateDatabaseButton } from "./UpdateDatabaseButton";
+import { useTagPush } from "./TagPushDialogs";
 
 type Filter = "all" | "used" | "unused";
 type SortKey = "name" | "created" | "size" | "vulns";
@@ -146,10 +150,22 @@ function PruneDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
   );
 }
 
-function RowMenu({ r, onDelete, onPull, onCopy, onScan }: { r: ImageRow; onDelete: () => void; onPull: () => void; onCopy: () => void; onScan: () => void }) {
+interface RowActions {
+  onDelete: () => void;
+  onPull: () => void;
+  onCopy: () => void;
+  onScan: () => void;
+  onTag: () => void;
+  onPush: () => void;
+  /** Why Push is off in this window (null: it works). */
+  pushUnavailable: string | null;
+}
+
+function RowMenu({ r, onDelete, onPull, onCopy, onScan, onTag, onPush, pushUnavailable }: { r: ImageRow } & RowActions) {
   const { toast } = useFeedback();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
-  const item = (label: string, icon: JSX.Element, fn: () => void, opts: { disabled?: boolean; danger?: boolean } = {}) => (
+  const noTag = r.dangling || r.tag === "<digest>";
+  const item = (label: string, icon: JSX.Element, fn: () => void, opts: { disabled?: boolean; danger?: boolean; hint?: string | null } = {}) => (
     <MenuItem
       disabled={opts.disabled}
       onClick={() => {
@@ -159,7 +175,12 @@ function RowMenu({ r, onDelete, onPull, onCopy, onScan }: { r: ImageRow; onDelet
       sx={opts.danger ? { color: "error.main" } : undefined}
     >
       <ListItemIcon sx={opts.danger ? { color: "error.main" } : undefined}>{icon}</ListItemIcon>
-      <ListItemText>{label}</ListItemText>
+      <ListItemText
+        secondary={opts.hint ?? undefined}
+        secondaryTypographyProps={{ sx: { whiteSpace: "normal", maxWidth: 260 } }}
+      >
+        {label}
+      </ListItemText>
     </MenuItem>
   );
   return (
@@ -169,10 +190,16 @@ function RowMenu({ r, onDelete, onPull, onCopy, onScan }: { r: ImageRow; onDelet
       </IconButton>
       <Menu anchorEl={anchor} open={!!anchor} onClose={() => setAnchor(null)} onClick={(e) => e.stopPropagation()}>
         {item("View details", <InfoOutlinedIcon fontSize="small" />, () => navigate("images", r.ref))}
+        {item("Debug shell", <BugReportOutlinedIcon fontSize="small" />, () => navigate("images", r.ref, "shell"))}
         {item("Pull latest", <SyncIcon fontSize="small" />, onPull, { disabled: r.dangling })}
         {item("Copy name", <ContentCopyIcon fontSize="small" />, () => void copyText(r.ref).then(() => toast("success", "Copied", { keep: false })), { disabled: r.dangling })}
         {item("Copy image ID", <ContentCopyIcon fontSize="small" />, () => void copyText(r.id).then(() => toast("success", "Copied", { keep: false })))}
         {item("Copy to another engine…", <MoveUpOutlinedIcon fontSize="small" />, onCopy)}
+        {item("Add tag…", <LocalOfferOutlinedIcon fontSize="small" />, onTag)}
+        {item("Push…", <CloudUploadOutlinedIcon fontSize="small" />, onPush, {
+          disabled: noTag || !!pushUnavailable,
+          hint: noTag ? "Add a tag first" : pushUnavailable,
+        })}
         {item("Scan for vulnerabilities", <GppMaybeOutlinedIcon fontSize="small" />, onScan)}
         {item("Delete", <DeleteOutlineIcon fontSize="small" />, onDelete, { danger: true })}
       </Menu>
@@ -192,6 +219,9 @@ export function ImagesView() {
   const [pull, setPull] = useState<{ open: boolean; ref: string }>({ open: false, ref: "" });
   const [runImage, setRunImage] = useState<string | null>(null);
   const [copyImage, setCopyImage] = useState<string | null>(null);
+  const tagPush = useTagPush();
+  /** The image's tags (rows of the same id), the pushable ones: no digest-only rows. */
+  const tagsOf = (id: string) => (data ?? []).filter((x) => x.id === id && !x.dangling && x.tag !== "<digest>").map((x) => x.ref);
   const [pruneOpen, setPruneOpen] = useState(false);
   const [filterAnchor, setFilterAnchor] = useState<HTMLElement | null>(null);
   const scans = useScanSummaries();
@@ -459,6 +489,9 @@ export function ImagesView() {
                     </Tooltip>
                     <RowMenu r={r} onDelete={() => void remove([r])} onPull={() => setPull({ open: true, ref: r.ref })} onCopy={() => setCopyImage(r.dangling ? r.id : r.ref)}
                       onScan={() => void startScan([r.dangling ? r.id : r.ref])}
+                      onTag={() => tagPush.tag(r.dangling ? r.id : r.ref, tagsOf(r.id))}
+                      onPush={() => tagPush.push(r.ref, tagsOf(r.id))}
+                      pushUnavailable={tagPush.unavailable}
                     />
                     <Tooltip title="Delete">
                       <IconButton onClick={() => void remove([r])} aria-label={`Delete ${r.ref}`}>
@@ -480,6 +513,7 @@ export function ImagesView() {
       <PullDialog open={pull.open} initialRef={pull.ref} onClose={() => setPull({ open: false, ref: "" })} />
       <RunDialog image={runImage} open={!!runImage} onClose={() => setRunImage(null)} />
       <CopyToEngineDialog image={copyImage} open={!!copyImage} onClose={() => setCopyImage(null)} />
+      {tagPush.dialogs}
       <PruneDialog open={pruneOpen} onClose={() => setPruneOpen(false)} onDone={() => void reload()} />
     </>
   );

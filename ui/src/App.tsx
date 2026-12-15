@@ -21,6 +21,8 @@ import { NetworksView } from "./views/networks/NetworksView";
 import { NetworkDetail } from "./views/networks/NetworkDetail";
 import { DiskUsageView } from "./views/disk/DiskUsageView";
 import { PortsView } from "./views/ports/PortsView";
+import { BuildsView } from "./views/builds/BuildsView";
+import { BuildDetail } from "./views/builds/BuildDetail";
 import { Placeholder } from "./views/Placeholder";
 
 function Routes({ route }: { route: string[] }) {
@@ -41,6 +43,8 @@ function Routes({ route }: { route: string[] }) {
       if (sub === "stacks" && ref) return <StackDetail key={ref} name={ref} tab={subTab} />;
       return <SwarmView tab={sub} />;
     }
+    case "builds":
+      return id ? <BuildDetail key={id} id={id} tab={tab} /> : <BuildsView />;
     case "networks":
       return id ? <NetworkDetail key={id} id={id} tab={tab} /> : <NetworksView />;
     case "disk":

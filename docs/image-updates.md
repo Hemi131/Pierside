@@ -12,10 +12,20 @@ For each running container, Pierside takes the image name and tag it was created
 - **Who asks:** Pierside's backend asks the registries, not the engine. For an SSH engine, the request comes from your computer, not from the server.
 - **What is checked:** containers that are running. Pierside's own containers and those of Kubernetes or extensions are left out.
 - **What can't be checked:**
-  - **Private images.** Pierside asks without your registry logins, which stay with the `docker` command on your computer. A private image never shows **Update**. Its ⋮ menu says why.
   - **Images pinned by digest** (`nginx@sha256:…`). They never change.
   - **Images built or loaded on the engine**, which no registry has.
   - **A registry only the engine can reach.** For example, `localhost:5000` is the engine's own address, not the backend's.
+
+## Private images
+
+When a registry asks for a login, Pierside uses your `docker login` for that registry, as the `docker` command would:
+
+- **Local engine:** from your computer: the docker configuration (`~/.docker/config.json`) and the credential helper it names, such as the Windows Credential Manager, the macOS keychain or Docker Desktop's. In the desktop app on Docker Engine in WSL or on Pierside's own engine, from inside that WSL distribution. This needs a Pierside window open: the backend can't read your computer by itself, so it asks the window.
+- **SSH engine:** from the server, as your SSH user: run `docker login` there.
+
+The login is read only when a registry asks for one, kept in memory for up to 30 minutes, and sent only to that registry (and the login address it names, over HTTPS). It is never written anywhere and never given to AI assistants. **Pull & recreate** and the **Pull** dialog use it too.
+
+When it doesn't work, the ⋮ menu's **Update** entry says why: no login for that registry (with the `docker login` command to run), the registry refused it, the separate window can't read logins, or **About → Use my docker logins for private registries** is off.
 
 ## Updating
 

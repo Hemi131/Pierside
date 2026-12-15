@@ -22,7 +22,9 @@ import { useEngine } from "../hooks/useEngine";
 import { formatBytes } from "../utils/format";
 import { EngineFrame } from "./EngineColor";
 import { EngineAlerts } from "./EngineAlerts";
+import { RegistryCredentialsSync } from "../api/registries";
 import { ComposeDialogHost } from "./compose/ComposeDialog";
+import { BuildDialogHost } from "../views/builds/BuildDialog";
 import { ContainerUpdateHost } from "./ContainerUpdate";
 import { TerminalPanel } from "./terminal/TerminalPanel";
 import { ForwardDialogHost } from "./ForwardDialog";
@@ -32,6 +34,7 @@ import SettingsEthernetIcon from "@mui/icons-material/SettingsEthernet";
 import TerminalIcon from "@mui/icons-material/Terminal";
 import LanOutlinedIcon from "@mui/icons-material/LanOutlined";
 import PieChartOutlineIcon from "@mui/icons-material/PieChartOutline";
+import ConstructionOutlinedIcon from "@mui/icons-material/ConstructionOutlined";
 import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
 import FolderOpenOutlinedIcon from "@mui/icons-material/FolderOpenOutlined";
 import DonutLargeOutlinedIcon from "@mui/icons-material/DonutLargeOutlined";
@@ -45,6 +48,7 @@ const SECTIONS = [
   { key: "containers", label: "Containers", icon: <ViewInArOutlinedIcon fontSize="small" /> },
   { key: "images", label: "Images", icon: <LayersOutlinedIcon fontSize="small" /> },
   { key: "volumes", label: "Volumes", icon: <StorageOutlinedIcon fontSize="small" /> },
+  { key: "builds", label: "Builds", icon: <ConstructionOutlinedIcon fontSize="small" /> },
   { key: "networks", label: "Networks", icon: <LanOutlinedIcon fontSize="small" /> },
   { key: "ports", label: "Ports", icon: <SettingsEthernetIcon fontSize="small" /> },
   { key: "disk", label: "Disk usage", icon: <PieChartOutlineIcon fontSize="small" /> },
@@ -367,8 +371,10 @@ export function Layout({ route, children }: { route: string[]; children: ReactNo
     <EngineFrame>
       <EngineAlerts />
       <NotificationsSync />
+      <RegistryCredentialsSync />
       <AlertSettingsDialog />
       <ComposeDialogHost />
+      <BuildDialogHost />
       <ContainerUpdateHost />
       <ForwardDialogHost />
       <AccessPrompt />

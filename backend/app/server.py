@@ -7,9 +7,14 @@ import re
 
 import uvicorn
 
-from app.config import SOCKET_PATH, TCP_HOST, TCP_PORT
-from app.main import app
-from app.security import Guard, write_token_file
+from app import timing
+
+timing.mark("interpreter started")
+from app.config import SOCKET_PATH, TCP_HOST, TCP_PORT  # noqa: E402
+from app.main import app  # noqa: E402
+from app.security import Guard, write_token_file  # noqa: E402
+
+timing.mark("app imported")
 
 log = logging.getLogger("pierside")
 

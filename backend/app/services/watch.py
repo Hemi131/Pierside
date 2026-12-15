@@ -28,7 +28,7 @@ import aiodocker
 
 from app.services import docker_client
 from app.services.alerts import Alerts, ServerRules, _timestamp, confirm
-from app.services.engines import DATA_DIR, engines
+from app.services.engines import DATA_DIR, LOCAL_ID, engines
 from app.services.notifications import notifications
 from app.services.mcp_access import EngineClients
 from app.services.store import write_json
@@ -429,7 +429,10 @@ class Watch:
             if imageupdates.enabled():
                 try:
                     docker = await self._docker_for(engine_id)
-                    checked = await imageupdates.check_engine(engine_id, docker)
+                    # The server's logins (credentials.py) over this module's own connection; the active
+                    # engine's (and the local engine's) are the broker's own way.
+                    ssh = None if engine_id in (LOCAL_ID, engines.active_id) else (lambda: self._clients.ssh(engine_id, docker))
+                    checked = await imageupdates.check_engine(engine_id, docker, ssh=ssh)
                     for update in imageupdates.new_updates(engine_id, checked):
                         self.emit(engine_id, imageupdates.alert_problem(update))
                 except asyncio.CancelledError:
