@@ -4,19 +4,20 @@
 #   out/engine-licenses.txt
 #   docker build --target out --output type=local,dest=out --build-arg VERSION=<v> app/engine
 # notices/ and license-texts/ come from notices.sh, run in the target base: make.ps1 engine-notices.
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS base
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS base
 # Pinned by version prefix: Alpine drops a package's old revisions from its mirrors.
 # tar: GNU tar for updates (it replaces a file instead of writing into it, see pierside-engine.sh
 # apply-update). A Docker or Alpine security fix needs a change here (a new engine version), else an
 # installed engine keeps its packages: dev/RELEASING.md.
-RUN apk add --no-cache \
+# apk upgrade: the base image's own packages (busybox, musl, ...) follow the mirror too, so they match
+# aports 3.25-stable, which notices.sh takes their source from (a fix released after the image was made).
+RUN apk upgrade --no-cache && apk add --no-cache \
       docker~29.10 docker-cli-compose~5.8 docker-cli-buildx~0.39 \
       iptables~1.8 ip6tables~1.8 nftables~1.1 iproute2~7.3 \
       ca-certificates tar
 
 FROM base AS rootfs
 COPY wsl.conf /etc/wsl.conf
-COPY daemon.json /etc/docker/daemon.json
 COPY --chmod=755 pierside-engine.sh /usr/local/sbin/pierside-engine
 COPY licenses.sh licenses-allowed.txt /tmp/lic/
 COPY notices/ /tmp/lic/notices/
@@ -32,7 +33,7 @@ RUN mkdir -p /etc/pierside /usr/share/pierside \
     | grep -v -x -e /etc/hosts -e /etc/hostname -e /etc/resolv.conf -e /.dockerenv \
     | sort >/etc/pierside/manifest
 
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS pack
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS pack
 RUN apk add --no-cache tar gzip
 COPY --from=rootfs / /r
 ARG VERSION=0.0.0

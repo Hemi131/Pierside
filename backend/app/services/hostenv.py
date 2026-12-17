@@ -127,7 +127,7 @@ def origin_regex() -> str:
 
 # ---- what the local engine is ------------------------------------------------------------------------
 
-# The daemon label of Pierside's own engine (app/engine/daemon.json).
+# The daemon label of Pierside's own engine (app/engine/pierside-engine.sh, dockerd_flags).
 OWN_ENGINE_LABEL = "com.pierside.engine"
 
 ENGINES = ("rancher", "docker-desktop", "pierside", "wsl", "other")
@@ -144,7 +144,7 @@ def classify_engine(info: dict) -> str | None:
     # Windows: "Rancher Desktop WSL Distribution" (verified); macOS/Linux: Lima VM "lima-rancher-desktop".
     if "rancher desktop" in os_name or "rancher-desktop" in name:
         return "rancher"
-    # Pierside's own engine (the app's WSL2 distro, app/engine/daemon.json): a daemon label of its own.
+    # Pierside's own engine (the app's WSL2 distro, pierside-engine.sh dockerd_flags): a daemon label of its own.
     if any(str(label).startswith(f"{OWN_ENGINE_LABEL}=") for label in info.get("Labels") or []):
         return "pierside"
     # Docker Engine installed in a WSL2 distro (Rancher's and Docker Desktop's run on WSL2 too, so they

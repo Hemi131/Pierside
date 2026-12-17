@@ -2354,6 +2354,46 @@ async def _check_binds(cx: Ctx, sources: list[str]) -> None:
             raise Denied(f"Mounting {source} isn't allowed: {link} is a symbolic link on the engine's host; give the real path (it must be allowed too)")
 
 
+async def _checked_volumes(cx: Ctx, specs: list) -> list[dict]:
+    """Mounts a new container may get (run_container, edit_container), each "name:/path" or
+    "/host/path:/path", optionally :ro / :rw: host folders by _bind_refused and _check_binds (unless the
+    user switched host mounts on), volumes by their labels and scope. Returns {spec, kind, source,
+    target, readOnly} per spec; Denied / ToolError for the first that isn't allowed."""
+    if not isinstance(specs, list):
+        raise ToolError("volumes must be a list of name:/path or /host/path:/path")
+    out: list[dict] = []
+    host_sources: list[str] = []
+    for spec in specs:
+        parts = str(spec).split(":")
+        if len(parts) not in (2, 3) or not parts[1].startswith("/") or (len(parts) == 3 and parts[2] not in ("ro", "rw")):
+            raise ToolError(f"Bad volume {spec!r}; use name:/path or /host/path:/path, optionally :ro")
+        source = parts[0]
+        if source.startswith("/"):
+            if not cx.profile.host_mounts():
+                if _bind_refused(source):
+                    raise Denied(f"Mounting {source} isn't allowed: it is, holds or lies inside a system folder, which would give the container control over Docker or the host")
+                host_sources.append(_bind_path(source))
+        elif not _NAME.fullmatch(source):
+            raise ToolError(f"Bad volume {spec!r}; the source is a volume name or an absolute host path")
+        else:
+            try:
+                existing = await cx.get(f"volumes/{source}")
+            except aiodocker.DockerError as e:
+                if e.status != 404:
+                    raise
+                existing = None  # Docker creates it
+            if _protected_labels((existing or {}).get("Labels"), source):
+                raise Denied(f"The volume {source} isn't available to this connection")
+            if existing and not cx.profile.allows("volumes"):
+                # It may hold the data of a container this connection doesn't cover.
+                raise Denied(f"Mounting the existing volume {source} needs the See volumes permission; a new volume name works without it")
+            if existing and not await _volume_in_scope(cx, source):
+                raise Denied(f"The volume {source} is used by containers this connection doesn't cover")
+        out.append({"spec": str(spec), "kind": "bind" if source.startswith("/") else "volume", "source": source, "target": parts[1], "readOnly": len(parts) == 3 and parts[2] == "ro"})
+    await _check_binds(cx, list(dict.fromkeys(host_sources)))
+    return out
+
+
 @tool(
     "run_container",
     "manage",
@@ -2384,7 +2424,6 @@ async def run_container(cx: Ctx, args: dict) -> Out:
     if not _name_in_scope(cx.profile, name):
         raise Denied(f"A container named {name!r} wouldn't be shared with this connection; choose a name it covers ({', '.join(cx.profile.containers) or 'no name patterns are set'})")
     config: dict = {"Image": image, "Env": [], "ExposedPorts": {}, "Labels": {RUN_LABEL: "run"}, "HostConfig": {"PortBindings": {}, "Binds": []}}
-    host_sources: list[str] = []
     if args.get("command"):
         config["Cmd"] = _command_words(args)
     env = args.get("env") or {}
@@ -2398,34 +2437,7 @@ async def run_container(cx: Ctx, args: dict) -> Out:
         key = f"{m[2]}/{m[3] or 'tcp'}"
         config["ExposedPorts"][key] = {}
         config["HostConfig"]["PortBindings"].setdefault(key, []).append({"HostPort": m[1] or ""})
-    for spec in args.get("volumes") or []:
-        parts = str(spec).split(":")
-        if len(parts) not in (2, 3) or not parts[1].startswith("/") or (len(parts) == 3 and parts[2] not in ("ro", "rw")):
-            raise ToolError(f"Bad volume {spec!r}; use name:/path or /host/path:/path, optionally :ro")
-        source = parts[0]
-        if source.startswith("/"):
-            if not cx.profile.host_mounts():
-                if _bind_refused(source):
-                    raise Denied(f"Mounting {source} isn't allowed: it is, holds or lies inside a system folder, which would give the container control over Docker or the host")
-                host_sources.append(_bind_path(source))
-        elif not _NAME.fullmatch(source):
-            raise ToolError(f"Bad volume {spec!r}; the source is a volume name or an absolute host path")
-        else:
-            try:
-                existing = await cx.get(f"volumes/{source}")
-            except aiodocker.DockerError as e:
-                if e.status != 404:
-                    raise
-                existing = None  # Docker creates it
-            if _protected_labels((existing or {}).get("Labels"), source):
-                raise Denied(f"The volume {source} isn't available to this connection")
-            if existing and not cx.profile.allows("volumes"):
-                # It may hold the data of a container this connection doesn't cover.
-                raise Denied(f"Mounting the existing volume {source} needs the See volumes permission; a new volume name works without it")
-            if existing and not await _volume_in_scope(cx, source):
-                raise Denied(f"The volume {source} is used by containers this connection doesn't cover")
-        config["HostConfig"]["Binds"].append(str(spec))
-    await _check_binds(cx, list(dict.fromkeys(host_sources)))
+    config["HostConfig"]["Binds"] = [m["spec"] for m in await _checked_volumes(cx, args.get("volumes") or [])]
     if args.get("restart"):
         if args["restart"] not in ("no", "always", "unless-stopped", "on-failure"):
             raise ToolError("Unknown restart policy")
@@ -4482,7 +4494,7 @@ async def recreate_container(cx: Ctx, args: dict) -> Out:
             # Recreating now would use the image the container already has.
             raise ToolError(f"{image} is still being pulled in the background (last status: {pulled.data['status']}); nothing was recreated. Call recreate_container again once the pull is done.")
     try:
-        new_id = await recreate(cx.docker, info)
+        new_id = await recreate(cx.docker, info, on_created=lambda old, new: forwards.retarget(cx.engine, old, new))
     except RecreateError as e:
         raise ToolError(str(e))
     from app.services import imageupdates
@@ -4490,6 +4502,338 @@ async def recreate_container(cx: Ctx, args: dict) -> Out:
     imageupdates.recreated(cx.engine, image)
     state = ((await cx.get(f"containers/{new_id}/json")).get("State") or {}).get("Status")
     return Out({"container": name, "image": image, "id": new_id[:12], "state": state}, f"{name} recreated from {image} (new id {new_id[:12]}, state {state})")
+
+
+# ---- edit a container --------------------------------------------------------------------------------
+
+# Arguments that change nothing by themselves, and those whose change always applies live.
+_EDIT_FLAGS = ("container", "engine", "compose_ok", "discard_changes", "recreate")
+_EDIT_LIVE = ("name", "restart", "add_networks", "remove_networks")
+_PORT_SPEC = re.compile(r"(?:(\d{1,5}):)?(\d{1,5})(?:/(tcp|udp))?")
+
+
+def _edit_is_live(args: dict) -> bool:
+    """Whether an edit_container call applies live by its arguments alone (containeredit.plan decides
+    for real; edit_container refuses a recreate this didn't foresee unless recreate=true)."""
+    if args.get("recreate"):
+        return False
+    for k, v in args.items():
+        if k in _EDIT_FLAGS or k in _EDIT_LIVE or v is None or v == "" or v == [] or v == {}:
+            continue
+        if k in ("memory_mb", "cpus"):
+            try:
+                if float(v) > 0:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        return False
+    return True
+
+
+def _names(args: dict, key: str) -> list[str]:
+    value = args.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise ToolError(f"{key} must be a list of names")
+    return [v.strip() for v in value]
+
+
+async def _edit_networks(cx: Ctx, args: dict, wanted: dict, facts: dict) -> None:
+    add, remove = _names(args, "add_networks"), _names(args, "remove_networks")
+    if not (add or remove):
+        return
+    if not facts.get("networksEditable", True):
+        raise ToolError(f"The container uses network mode {facts.get('networkMode')}; its networks can't be changed here")
+    nets = wanted["networks"]
+    for ref in remove:
+        if not any(n["name"] == ref for n in nets):
+            raise ToolError(f"The container isn't on a network named {ref!r}")
+        nets[:] = [n for n in nets if n["name"] != ref]
+    for ref in add:
+        # Only a named network, as for run_container: never the host's or another container's.
+        if ref == "host" or ":" in ref:
+            raise Denied("That network mode isn't allowed; name a network from list_networks")
+        n = await _network(cx, ref)
+        if n.get("Driver") in ("host", "null"):
+            raise Denied("That network mode isn't allowed; name a network from list_networks")
+        if any(x["name"] == n["Name"] for x in nets):
+            raise ToolError(f"The container is already on {n['Name']}")
+        nets.append({"name": n["Name"], "aliases": []})
+
+
+def _edit_ports(args: dict, wanted: dict) -> None:
+    ports = wanted["ports"]
+    remove = _names(args, "remove_ports")
+    for spec in remove:
+        m = _PORT_SPEC.fullmatch(spec)
+        if not m:
+            raise ToolError(f"Bad port {spec!r} in remove_ports; use containerPort or hostPort:containerPort")
+        key = f"{m[2]}/{m[3] or 'tcp'}"
+        hit = [p for p in ports if p["container"] == key and (not m[1] or m[1] in (str(p.get("host") or ""), str(p.get("actual") or "")))]
+        if not hit:
+            raise ToolError(f"The container doesn't publish {spec}")
+        ports[:] = [p for p in ports if p not in hit]
+    for spec in _names(args, "add_ports"):
+        m = _PORT_SPEC.fullmatch(spec)
+        if not m:
+            raise ToolError(f"Bad port {spec!r}; use hostPort:containerPort")
+        key = f"{m[2]}/{m[3] or 'tcp'}"
+        if any(p["container"] == key and str(p.get("host") or "") == (m[1] or "") for p in ports):
+            raise ToolError(f"The container already publishes {spec}")
+        ports.append({"container": key, "host": m[1] or "", "hostIp": "", "actual": None})
+
+
+def _edit_env(args: dict, wanted: dict, image: dict | None) -> None:
+    env = wanted["env"]
+    unset = _names(args, "unset_env")
+    image_keys = {e.partition("=")[0] for e in ((image or {}).get("Config") or {}).get("Env") or []}
+    for key in unset:
+        if not any(e["key"] == key for e in env):
+            raise ToolError(f"The container has no environment variable {key!r}")
+        if key in image_keys:
+            raise ToolError(f"{key} comes from the image: Docker would put the image's value back. Give it another value with set_env instead")
+        env[:] = [e for e in env if e["key"] != key]
+    sets = args.get("set_env")
+    if sets is None:
+        return
+    if not isinstance(sets, dict) or not all(isinstance(v, (str, int, float, bool)) for v in sets.values()):
+        raise ToolError("set_env must be an object of names and values")
+    for key, value in sets.items():
+        key = str(key).strip()
+        if not key or "=" in key:
+            raise ToolError(f"Bad environment variable name {key!r}")
+        value = str(value).lower() if isinstance(value, bool) else str(value)
+        hit = next((e for e in env if e["key"] == key), None)
+        if hit:
+            hit["value"], hit["fromImage"] = value, False
+        else:
+            env.append({"key": key, "value": value, "fromImage": False})
+
+
+async def _edit_volumes(cx: Ctx, args: dict, wanted: dict) -> None:
+    vols = wanted["volumes"]
+    for target in _names(args, "remove_volumes"):
+        target = target.rstrip("/") or "/"
+        if not any(v["target"].rstrip("/") == target for v in vols):
+            raise ToolError(f"Nothing is mounted at {target} in the container")
+        vols[:] = [v for v in vols if v["target"].rstrip("/") != target]
+    adds = args.get("add_volumes")
+    if adds is None:
+        return
+    for m in await _checked_volumes(cx, adds):
+        if any(v["target"].rstrip("/") == m["target"].rstrip("/") for v in vols):
+            raise ToolError(f"Something is already mounted at {m['target']}; remove it in the same call with remove_volumes")
+        vols.append({"kind": m["kind"], "source": m["source"], "target": m["target"], "readOnly": m["readOnly"]})
+
+
+async def _guard_privileged(cx: Ctx, info: dict, args: dict, current: dict) -> None:
+    """A recreate keeps the container's HostConfig. On a container with more rights than run_container
+    may give, a new image, environment or mount would run code of the assistant's choosing with those
+    rights (the Docker socket: the whole engine; privileged or the host's PID namespace: the host) and
+    show it the environment values the profile hides. That is what `exec` in it gives, so it needs exec."""
+    opening = [k for k in ("set_env", "add_volumes") if args.get(k)]
+    ref = _text(args, "image", required=False)
+    if ref and ref != current["image"]:
+        opening.insert(0, "image")
+    if not opening or cx.profile.allows("exec"):
+        return
+    reasons = _elevated(info)
+    for m in info.get("Mounts") or []:
+        if m.get("Type") == "volume" and m.get("Name"):
+            try:
+                labels = (await cx.get(f"volumes/{m['Name']}")).get("Labels")
+            except aiodocker.DockerError:
+                labels = None
+            if _protected_labels(labels, m["Name"]):
+                reasons.append(f"mounts the volume {m['Name']}, which isn't available to this connection")
+    if reasons:
+        raise Denied(
+            f"Changing {', '.join(opening)} here isn't allowed: the container {'; '.join(dict.fromkeys(reasons))}, and the recreated container keeps that, "
+            "so the change could run code with those rights. It needs the Run commands permission (exec). Nothing was changed."
+        )
+
+
+# Capabilities beyond what a container's own namespaces contain: any one of them reaches the host.
+_HOST_CAPS = {"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_RAWIO", "SYS_PTRACE", "SYS_BOOT", "SYS_TIME", "DAC_READ_SEARCH", "BPF", "PERFMON", "MAC_ADMIN", "MAC_OVERRIDE", "SYSLOG", "LINUX_IMMUTABLE"}
+
+
+def _elevated(info: dict) -> list[str]:
+    """What a container has that run_container would never give it (pure; see _guard_privileged)."""
+    host = info.get("HostConfig") or {}
+    out: list[str] = []
+    if host.get("Privileged"):
+        out.append("is privileged")
+    caps = sorted({str(c).upper().removeprefix("CAP_") for c in host.get("CapAdd") or []} & _HOST_CAPS)
+    if caps:
+        out.append(f"has the capabilities {', '.join(caps)}")
+    if host.get("Devices"):
+        out.append("has host devices")
+    for key, label in (("NetworkMode", "network"), ("PidMode", "PID namespace"), ("IpcMode", "IPC namespace"), ("UTSMode", "UTS namespace"), ("UsernsMode", "user namespace")):
+        mode = str(host.get(key) or "")
+        if mode == "host":
+            out.append(f"uses the host's {label}")
+        elif mode.startswith("container:"):
+            out.append(f"shares another container's {label}")
+    for opt in host.get("SecurityOpt") or []:
+        o = str(opt).replace(":", "=", 1).lower()
+        if o.endswith("=unconfined") or o in ("label=disable", "no-new-privileges=false"):
+            out.append(f"runs with security-opt {opt}")
+    for m in info.get("Mounts") or []:
+        if m.get("Type") == "bind" and m.get("Source") and _bind_refused(m["Source"]):
+            out.append(f"mounts {m['Source']} from the host")
+    return out
+
+
+@tool(
+    "edit_container",
+    "manage",
+    "change",
+    "Change some settings of a shared container and keep everything else it has (capabilities, devices, log settings, labels, anonymous volumes, other environment variables). Give only what changes. "
+    "The restart policy, a memory or CPU limit set or changed, networks added or removed and the name apply live, without a restart. Anything else (image, environment, ports, volumes, a limit taken away) "
+    "recreates the container: it is replaced by a new one with the same settings plus the change, its volumes kept and published ports without a fixed host port kept on the same port; if the new one "
+    "can't be created or started, the old one is put back. When the old container's own writable layer holds changed files (outside its volumes), it is kept, stopped, as <name>-before-edit, "
+    "unless discard_changes=true. The image must already be on the engine (see pull_image). Volumes follow run_container's rules. "
+    "A new image, environment variables or volumes for a container with more rights than run_container gives (privileged, host capabilities, devices or namespaces, the Docker socket or a system folder mounted) need the Run commands permission. "
+    "Compose containers are refused unless compose_ok=true: the change would drift from the Compose file. Swarm tasks are refused (change their service).",
+    {
+        "container": _CONTAINER,
+        "name": {"type": "string", "description": "New name"},
+        "image": {"type": "string", "description": "Another image (or tag) for the container; must be on the engine"},
+        "set_env": {"type": "object", "description": "Environment variables to set or change", "additionalProperties": {"type": "string"}},
+        "unset_env": {"type": "array", "items": {"type": "string"}, "description": "Environment variables to remove (not ones the image defines)"},
+        "add_ports": {"type": "array", "items": {"type": "string"}, "description": 'Ports to publish, each "hostPort:containerPort" (optionally /udp), or just "containerPort" for a random host port'},
+        "remove_ports": {"type": "array", "items": {"type": "string"}, "description": 'Published ports to remove: "containerPort[/udp]" (all its bindings) or "hostPort:containerPort[/udp]"'},
+        "add_volumes": {"type": "array", "items": {"type": "string"}, "description": 'Mounts to add, each "volumeName:/path" or "/host/path:/path", optionally ":ro" (rules as for run_container)'},
+        "remove_volumes": {"type": "array", "items": {"type": "string"}, "description": "Container paths whose mount to remove (the volume itself is kept)"},
+        "add_networks": {"type": "array", "items": {"type": "string"}, "description": "Networks to connect to, by name"},
+        "remove_networks": {"type": "array", "items": {"type": "string"}, "description": "Networks to disconnect from"},
+        "restart": {"type": "string", "enum": ["no", "always", "unless-stopped", "on-failure"]},
+        "memory_mb": {"type": "integer", "description": "Memory limit in MB; 0 removes the limit (that recreates the container)"},
+        "cpus": {"type": "number", "description": "CPU limit in CPUs (e.g. 1.5); 0 removes the limit (that recreates the container)"},
+        "compose_ok": {"type": "boolean", "description": "Allow editing a container that Compose manages"},
+        "discard_changes": {"type": "boolean", "description": "On a recreate, remove the old container even when its writable layer has changed files"},
+        "recreate": {"type": "boolean", "description": "Allow a recreate where the arguments alone looked live (the answer says when it is needed)"},
+    },
+    ("container",),
+    out=_obj(
+        container=_S,
+        newName=_null(_S),
+        id=_S,
+        mode=_enum("none", "live", "recreate"),
+        changed=_strs(),
+        kept=_null(_S),
+        keptShared=_B,
+        layerChanges=_null(_I),
+        changedPaths=_arr(_obj(path=_S, kind=_S)),
+        state=_null(_S),
+        truncated=_TRUNCATED,
+    ),
+)
+async def edit_container(cx: Ctx, args: dict) -> Out:
+    import copy
+
+    from app.services import containeredit as edit
+    from app.services.recreate import RecreateError
+
+    c = await _resolve(cx, args.get("container"))
+    try:
+        info, image, current = await edit.load(cx.docker, c["Id"])
+    except edit.EditError as e:
+        raise ToolError(str(e))
+    old_name = current["name"]
+    facts = current["facts"]
+    why = edit.refusal(info)
+    if why:
+        raise ToolError(why)
+    compose = facts.get("compose")
+    if compose and not args.get("compose_ok"):
+        files = compose.get("configFiles") or compose.get("workingDir") or "unknown"
+        raise ToolError(
+            f"{old_name} belongs to the Compose project {compose['project']} (service {compose.get('service')}); an edit here would drift from its Compose file ({files}). "
+            "Change the Compose file and use the Compose tools, or call again with compose_ok=true if the user wants this container changed anyway."
+        )
+    await _guard_privileged(cx, info, args, current)
+    wanted = copy.deepcopy({k: v for k, v in current.items() if k != "facts"})
+    new_name = _text(args, "name", required=False)
+    if new_name and new_name != old_name:
+        if not edit.NAME_RE.fullmatch(new_name) or _protected_labels({}, new_name):
+            raise ToolError(f"Not a valid container name. {edit.NAME_RULE}")
+        if not _shared(cx.profile, {**c, "Names": ["/" + new_name]}):
+            raise Denied(f"A container named {new_name!r} would no longer be shared with this connection")
+        wanted["name"] = new_name
+    ref = _text(args, "image", required=False)
+    if ref and ref != current["image"]:
+        if await edit.image_of(cx.docker, ref) is None:
+            raise ToolError(f"The image {ref} isn't on this engine yet; pull it first with pull_image. Nothing was changed.")
+        wanted["image"] = ref
+    _edit_env(args, wanted, image)
+    _edit_ports(args, wanted)
+    await _edit_networks(cx, args, wanted, facts)
+    if args.get("restart") is not None:
+        r = _text(args, "restart")
+        wanted["restart"] = {"name": r, "maxRetries": current["restart"].get("maxRetries") or 0}
+    if args.get("memory_mb") is not None:
+        wanted["memory"] = _int(args, "memory_mb", 0, 0, 10**7) * 1024 * 1024
+    if args.get("cpus") is not None:
+        try:
+            wanted["cpus"] = float(args["cpus"])
+        except (TypeError, ValueError):
+            raise ToolError("cpus must be a number")
+    await _edit_volumes(cx, args, wanted)
+    try:
+        edit.check_wanted(wanted)
+    except edit.EditError as e:
+        raise ToolError(str(e))
+    p = edit.plan(current, wanted)
+    name = wanted["name"].strip()
+    data: dict = {"container": old_name, "newName": name if name != old_name else None, "id": info["Id"][:12], "mode": p["mode"], "changed": [edit.LABELS[f] for f in p["changed"]], "kept": None, "keptShared": False, "layerChanges": None, "changedPaths": [], "state": (info.get("State") or {}).get("Status")}
+    if p["mode"] == "none":
+        return Out(data, f"Nothing to change: {old_name} already has these settings.")
+    if p["mode"] == "recreate" and _edit_is_live(args):
+        raise ToolError(f"This change ({', '.join(edit.LABELS[f] for f in p['recreate'])}) needs the container to be recreated. Nothing was changed; call again with recreate=true to allow that.")
+    if p["mode"] == "live":
+        # Shielded: a cancelled call doesn't stop it halfway.
+        try:
+            await asyncio.shield(asyncio.ensure_future(edit.apply_live(cx.docker, info, current, wanted)))
+        except edit.EditError as e:
+            raise ToolError(str(e))
+        data["state"] = ((await cx.get(f"containers/{info['Id']}/json")).get("State") or {}).get("Status")
+        return Out(data, f"{old_name}: {', '.join(data['changed'])} changed without a restart{f'; now named {name}' if data['newName'] else ''}.")
+    if (info.get("State") or {}).get("Paused"):
+        raise ToolError("The container is paused; this change recreates it. Resume it first. Nothing was changed.")
+    layer = edit.layer_changes(info, await cx.get(f"containers/{info['Id']}/changes"))
+    keep = layer["count"] > 0 and not args.get("discard_changes")
+    data["layerChanges"] = layer["count"]
+    data["changedPaths"] = layer["paths"]
+    _bound(data, "changedPaths", "changed paths", RESULT_CHARS // 2)
+    task = asyncio.ensure_future(edit.apply_recreate(cx.docker, info, image, current, wanted, keep, on_created=lambda old, new: forwards.retarget(cx.engine, old, new, name)))
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())  # read even when the call was cancelled
+    try:
+        done = await asyncio.shield(task)  # once started, the replacement goes on to the end
+    except edit.EditError as e:
+        raise ToolError(str(e))
+    except RecreateError as e:
+        raise ToolError(str(e))
+    except aiodocker.DockerError as e:
+        raise ToolError(f"{edit.message(e)}. Nothing was changed.")
+    if "image" in p["changed"]:
+        from app.services import imageupdates
+
+        imageupdates.recreated(cx.engine, wanted["image"])
+    data["id"] = done.id[:12]
+    data["state"] = ((await cx.get(f"containers/{done.id}/json")).get("State") or {}).get("Status")
+    text = f"{old_name} was recreated with the new {', '.join(data['changed'])} (new id {data['id']}, state {data['state']})."
+    if done.kept:
+        data["kept"] = done.kept
+        data["keptShared"] = _shared(cx.profile, {**c, "Names": ["/" + done.kept]})
+        text += (
+            f" Its writable layer had {layer['count']} changed path(s), so the old container was kept, stopped, as {done.kept}"
+            + (" (delete it with delete_container once it isn't needed)." if data["keptShared"] else " (not shared with this connection; the user can delete it in Pierside).")
+        )
+    elif layer["count"]:
+        text += f" The {layer['count']} changed path(s) in the old container's writable layer were discarded."
+    return Out(data, _noted(text, data))
 
 
 # ---- compose on the engine's host (SSH engines) ------------------------------------------------------
@@ -5354,6 +5698,9 @@ def call_level(name: str, args: dict) -> str:
     level = TOOLS[name].level
     if name == "run_container" and any(str(spec).startswith("/") for spec in args.get("volumes") or []):
         return "destroy"
+    if name == "edit_container":
+        # A recreate replaces the container (as recreate_container); a live change doesn't.
+        return "change" if _edit_is_live(args) else "destroy"
     return level
 
 

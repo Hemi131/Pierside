@@ -15,6 +15,7 @@ mod menu;
 mod own_engine;
 mod settings;
 mod update;
+mod wslconfig;
 mod wsl;
 
 use serde::Serialize;
@@ -543,6 +544,128 @@ async fn own_engine_remove(app: AppHandle) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+/// About → Pierside's engine → Settings: daemon.json, the address pool, the disk, WSL's limits.
+#[tauri::command]
+async fn own_engine_settings() -> Result<own_engine::Settings, String> {
+    tauri::async_runtime::spawn_blocking(own_engine::settings).await.map_err(|e| e.to_string())?
+}
+
+/// Saves the engine's daemon.json (checked by Pierside, then by dockerd) and, with `pool`, a new
+/// address pool (checked first: no route overlaps it, the engine has no networks of its own).
+/// "saved": the app uses another engine, they apply at the engine's next start. "restarting": the app
+/// runs on it, so the window goes to the start screen while dockerd restarts (the settings go back
+/// when it doesn't start), then on as at any start; the outcome comes from own_engine_take_result.
+#[tauri::command]
+async fn own_engine_settings_apply(app: AppHandle, daemon: String, pool: Option<String>) -> Result<String, String> {
+    if app.state::<Shell>().starting.load(Ordering::SeqCst) {
+        return Err("Pierside is starting; try again in a moment.".into());
+    }
+    let checked = pool.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(p) = &checked {
+            own_engine::check_pool_change(p)?;
+        }
+        own_engine::save_settings(&daemon)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if !own_engine::is_own(&docker::choice()) {
+        return Ok("saved".into());
+    }
+    engine_job(&app, "Restarting Pierside's engine with the new settings", move |_, report| own_engine::restart_with(pool.as_deref(), report))?;
+    Ok("restarting".into())
+}
+
+/// Compacts the engine's disk (ext4.vhdx): free space trimmed, the distro stopped (`shutdown_wsl`:
+/// all of WSL, only when the user asked after an "in use"), diskpart elevated (Windows asks), then
+/// started again. When the app runs on it this goes through the start screen and returns None (the
+/// outcome comes from own_engine_take_result); else the outcome.
+#[tauri::command]
+async fn own_engine_compact(app: AppHandle, shutdown_wsl: bool) -> Result<Option<own_engine::Outcome>, String> {
+    if !cfg!(windows) {
+        return Err("Pierside's engine is for Windows".into());
+    }
+    let own = own_engine::is_own(&docker::choice());
+    let job = move |app: &AppHandle, report: &dyn Fn(&str)| -> own_engine::Outcome {
+        use own_engine::{CompactError, Outcome};
+        let v = own_engine::vhdx();
+        let size = || std::fs::metadata(&v).map(|m| m.len()).unwrap_or(0);
+        let before = size();
+        report("Freeing unused space in Pierside's engine");
+        own_engine::trim();
+        report("Stopping Pierside's engine");
+        if own {
+            app.state::<Shell>().keep_distro(None); // stops dockerd cleanly
+        }
+        let _ = own_engine::stop();
+        if let Err(e) = own_engine::terminate(shutdown_wsl) {
+            return Outcome::CompactFailed { error: e };
+        }
+        if !own_engine::wait_released(&v, std::time::Duration::from_secs(20)) {
+            return Outcome::CompactInUse;
+        }
+        report("Compacting the engine's disk (Windows asks for permission)");
+        match own_engine::compact_disk(&v) {
+            Ok(()) => Outcome::Compacted { before, after: size() },
+            Err(CompactError::Refused) => Outcome::CompactRefused,
+            Err(CompactError::Failed(e)) => Outcome::CompactFailed { error: e },
+        }
+    };
+    if own {
+        engine_job(&app, "Preparing to compact Pierside's engine", job)?;
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(move || job(&app, &|_| {})).await.map(Some).map_err(|e| e.to_string())
+}
+
+/// The outcome of the last settings change or compaction that went through the start screen, once.
+#[tauri::command]
+fn own_engine_take_result() -> Option<own_engine::Outcome> {
+    own_engine::take_result()
+}
+
+/// Opens .wslconfig in Notepad (Pierside never writes it: its limits apply to every WSL distro).
+#[tauri::command]
+fn own_engine_open_wslconfig(app: AppHandle) -> Result<(), String> {
+    let p = wslconfig::path().ok_or("The user profile folder is unknown")?;
+    if !p.is_file() {
+        return Err(format!("There is no {} yet: WSL uses its defaults.", p.display()));
+    }
+    app.opener().open_path(p.to_string_lossy(), Some("notepad")).map_err(|e| e.to_string())
+}
+
+/// Sends the window to the start screen with `first` as its step and runs `job` there (no other start
+/// meanwhile), keeps its outcome for the UI (own_engine_take_result), then starts as usual.
+fn engine_job(
+    app: &AppHandle,
+    first: &str,
+    job: impl FnOnce(&AppHandle, &dyn Fn(&str)) -> own_engine::Outcome + Send + 'static,
+) -> Result<(), String> {
+    let shell = app.state::<Shell>();
+    if shell.starting.swap(true, Ordering::SeqCst) {
+        return Err("Pierside is starting; try again in a moment.".into());
+    }
+    {
+        let mut h = shell.history.lock().unwrap();
+        h.clear();
+        h.push(Status::Step(backend::Step::new(first)));
+    }
+    shell.port.store(0, Ordering::SeqCst);
+    if let (Some(w), Some(url)) = (app.get_webview_window("main"), shell.splash.lock().unwrap().clone()) {
+        let _ = w.navigate(url);
+    }
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        let shell = app2.state::<Shell>();
+        let report = |t: &str| shell.report(&app2, Status::Step(backend::Step::new(t)));
+        let outcome = job(&app2, &report);
+        own_engine::record(&outcome);
+        shell.starting.store(false, Ordering::SeqCst);
+        launch(app2.clone());
+    });
+    Ok(())
+}
+
 /// The session ended (the backend restarted, so its token changed): back to the start screen,
 /// which finds the backend again and opens a new session.
 /// "light" / "dark" -> the window's theme; anything else = the system's.
@@ -830,6 +953,11 @@ pub fn run() {
             install_wsl,
             own_engine_status,
             own_engine_remove,
+            own_engine_settings,
+            own_engine_settings_apply,
+            own_engine_compact,
+            own_engine_take_result,
+            own_engine_open_wslconfig,
             choose_context,
             app_engine,
             reconnect,

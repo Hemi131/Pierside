@@ -30,7 +30,7 @@ Approvals (approval-mode profiles; a token profile is never asked):
             those changes, each once, with exactly the same arguments, on the same containers
             (`_same_container`: a name the user approved must not have come to mean another
             container in between; a container created between the runs counts only if this run
-            created it through a planned run_container / recreate_container); any other change
+            created it through a planned run_container / recreate_container / edit_container); any other change
             stops it;
       kind: asked at the first change of each tool, with "allow the rest of this tool in this run";
       each: asked for every change, as for direct calls.
@@ -391,8 +391,9 @@ class ScriptRun:
 
     def _may_ask(self) -> bool:
         """Could a change this script can make need the user's approval? If not, planning is pointless.
-        run_container counts at its highest level (destructive with a host folder, see call_level)."""
-        return any(needs_confirm(self.profile, "destroy" if t.name == "run_container" else t.level) for t in allowed_tools(self.profile) if t.name not in NOT_IN_SCRIPTS)
+        run_container and edit_container count at their highest level (destructive with a host folder or
+        a recreate, see call_level)."""
+        return any(needs_confirm(self.profile, "destroy" if t.name in ("run_container", "edit_container") else t.level) for t in allowed_tools(self.profile) if t.name not in NOT_IN_SCRIPTS)
 
     async def _container(self, engine: str, ref) -> str | None:
         """The id of the shared container `ref` names on that engine now (as the tools resolve it), or None."""
@@ -406,7 +407,8 @@ class ScriptRun:
         """Does the container a planned change names now count as the one the user approved? The same
         one; or one that didn't exist when the plan was made and that this second run itself created
         through a planned change: a run_container under this name, where the name meant no container
-        then or one the plan deletes, or a recreate_container of the one it named; or it is a container
+        then or one the plan deletes, or a recreate_container / edit_container recreate of the one it named
+        (or of the one a planned edit_container renamed to this name); or it is a container
         the plan itself renamed to this name, where the name meant no container then or one the plan
         deletes. A container someone else created between the runs (even under a name a planned
         run_container was to use), or a name that has come to mean another existing container (renamed
@@ -425,7 +427,11 @@ class ScriptRun:
                 return False
             kind, what = made
             if kind == "recreate":
-                return old is not None and what == old
+                # A recreate of the container the entry named, or one (edit_container) that also renamed
+                # it to the name the entry uses, where that name was free or the plan frees it.
+                if old is not None and what == old:
+                    return True
+                return freed and any(e["tool"] == "edit_container" and e.get("newName") == entry["ref"] and e.get("container") == what for e in plan)
             return freed and what == entry["ref"]
         return freed and any(e.get("newName") == entry["ref"] and e.get("container") == now for e in plan)
 
@@ -456,6 +462,8 @@ class ScriptRun:
                     entry["container"] = await self._container(engine, args["container"])
                     if name == "rename_container":
                         entry["newName"] = _ref(args.get("new_name"))
+                    elif name == "edit_container" and _ref(args.get("name")):
+                        entry["newName"] = _ref(args.get("name"))
                 self.plan.append(entry)
                 return PLANNED
             if self.planned_run:
@@ -471,7 +479,8 @@ class ScriptRun:
                         args["container"] = now  # the tool acts on the container compared, whatever renames follow
                     if name == "run_container":
                         self._creating = (engine, ("run", _ref(args.get("name"))))  # _call records the new container's id
-                    elif name == "recreate_container" and now is not None:
+                    elif name in ("recreate_container", "edit_container") and now is not None:
+                        # A live edit keeps the id, which the plan's state already holds: nothing changes.
                         self._creating = (engine, ("recreate", now))
                     return None
                 self._off_plan = True
@@ -540,8 +549,11 @@ class ScriptRun:
         creating, self._creating = self._creating, None
         if creating is not None and called.outcome == "ok" and called.out is not None:
             new = (called.out.data or {}).get("id")
-            if isinstance(new, str) and new:
-                engine, what = creating
+            engine, what = creating
+            # A live edit keeps the id: recording it as a recreate of itself would overwrite what an
+            # earlier recreate in this run recorded for it, and the plan's later changes naming the
+            # container that recreate replaced would no longer count as the same one.
+            if isinstance(new, str) and new and not (what[0] == "recreate" and what[1].startswith(new)):
                 self.made.setdefault(engine, {})[new] = what
         if level != "read" and called.outcome != "planned":
             outcome = {"ok": "made", "refused": "refused"}.get(called.outcome, "failed")

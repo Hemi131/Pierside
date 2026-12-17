@@ -1,0 +1,392 @@
+/**
+ * Edit a container: its settings, prefilled from inspect (backend services/containeredit.py). Says before
+ * saving whether the change applies live or recreates the container, lists files changed inside the
+ * container that a recreate would lose (with "keep the old container"), warns for Compose containers,
+ * and applies through WS /ws/containers/edit (ws/edit.py). On a failure the form stays as it was.
+ * One dialog for the whole app: openEditContainer(), EditContainerHost in Layout.
+ */
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  Alert,
+  Autocomplete,
+  Box,
+  Button,
+  Checkbox,
+  CircularProgress,
+  Collapse,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  FormControlLabel,
+  Link,
+  Stack,
+  TextField,
+  Typography,
+} from "@mui/material";
+import { wsUrl } from "../api/ws";
+import {
+  ContainerSettings,
+  EditForm,
+  EditPlan,
+  fieldList,
+  KEEP_SUFFIX,
+  LayerChanges,
+  loadEditForm,
+  loadLayerChanges,
+  planEdit,
+} from "../api/containerEdit";
+import type { ComposeProjects } from "../api/compose";
+import type { ImageRow } from "../views/images/types";
+import type { RepoTag } from "../api/registries";
+import { useResource } from "../hooks/useResource";
+import { useEngine } from "../hooks/useEngine";
+import { navigate, parseHash } from "../hooks/useRoute";
+import { MONO } from "../theme";
+import { ContainerSettingsForm, settingsProblem } from "./ContainerSettingsForm";
+import { openCompose } from "./compose/ComposeDialog";
+import { composeUnavailable } from "../views/containers/ComposeRows";
+import { PullLayer, PullProgress } from "./PullProgress";
+import { useFeedback } from "./Feedback";
+import { registryArch, TagPicker } from "../views/images/TagPicker";
+
+interface Target {
+  id: string;
+  name: string;
+}
+
+// ---- one dialog for the whole app ----
+let current: (Target & { seq: number }) | null = null;
+let seq = 0;
+const subs = new Set<() => void>();
+export function openEditContainer(t: Target) {
+  current = { ...t, seq: ++seq };
+  subs.forEach((s) => s());
+}
+function closeEdit() {
+  current = null;
+  subs.forEach((s) => s());
+}
+const subscribe = (cb: () => void) => {
+  subs.add(cb);
+  return () => void subs.delete(cb);
+};
+
+export function EditContainerHost() {
+  const t = useSyncExternalStore(subscribe, () => current);
+  return t ? <EditDialog key={t.seq} t={t} /> : null;
+}
+
+const PHASES: Record<string, string> = {
+  applying: "Applying the changes…",
+  pulling: "Pulling the image…",
+  stopping: "Stopping the container…",
+  creating: "Creating the new container…",
+  starting: "Starting the new container…",
+  finishing: "Finishing…",
+};
+
+/** The repository of a reference (no tag, no digest), for the tag list. */
+function repoOf(ref: string): string {
+  const noDigest = ref.split("@")[0];
+  const slash = noDigest.lastIndexOf("/");
+  const colon = noDigest.lastIndexOf(":");
+  return colon > slash ? noDigest.slice(0, colon) : noDigest;
+}
+
+/** After a recreate, a page showing the old container follows to the new one. */
+function followTo(old: Target, newId: string) {
+  const r = parseHash();
+  if (r[0] === "containers" && r[1] && (r[1] === old.id || r[1] === old.name || old.id.startsWith(r[1]))) navigate("containers", newId, ...r.slice(2));
+}
+
+function EditDialog({ t }: { t: Target }) {
+  const { toast } = useFeedback();
+  const { engine } = useEngine();
+  const [form, setForm] = useState<EditForm | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [wanted, setWanted] = useState<ContainerSettings | null>(null);
+  const [changes, setChanges] = useState<LayerChanges | null>(null);
+  const [changesError, setChangesError] = useState<string | null>(null);
+  const [showChanges, setShowChanges] = useState(false);
+  const [keepOld, setKeepOld] = useState(false);
+  const [tagsOpen, setTagsOpen] = useState(false);
+  const [phase, setPhase] = useState<string | null>(null);
+  const [pull, setPull] = useState<{ status: string; layers: Record<string, PullLayer> } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const ws = useRef<WebSocket | null>(null);
+  const stopped = useRef(false);
+  const images = useResource<ImageRow[]>("/images", ["image"]);
+  const composeProjects = useResource<ComposeProjects>(form?.settings.facts.compose ? "/compose/projects" : null, ["container"]);
+
+  useEffect(() => {
+    loadEditForm(t.id).then(
+      (f) => {
+        setForm(f);
+        const { facts: _facts, ...settings } = f.settings;
+        setWanted(settings);
+      },
+      (e) => setLoadError((e as Error).message),
+    );
+  }, [t.id]);
+  useEffect(() => () => ws.current?.close(), []);
+
+  const facts = form?.settings.facts;
+  const plan: EditPlan | null = useMemo(() => (form && wanted ? planEdit(form.settings, form.settings.facts, wanted) : null), [form, wanted]);
+  const recreate = plan?.mode === "recreate";
+
+  // What a recreate would lose: asked once a change needs one.
+  useEffect(() => {
+    if (!recreate || changes || changesError) return;
+    loadLayerChanges(t.id).then(
+      (c) => {
+        setChanges(c);
+        setKeepOld(c.count > 0);
+      },
+      (e) => setChangesError((e as Error).message),
+    );
+  }, [recreate, changes, changesError, t.id]);
+
+  const imageOptions = useMemo(
+    () => [...new Set((images.data ?? []).filter((i) => !i.dangling && i.repo && i.tag && i.tag !== "<none>").map((i) => `${i.repo}:${i.tag}`))].sort(),
+    [images.data],
+  );
+  const imageRef = wanted?.image.trim() ?? "";
+  const needsPull = !!form && !!wanted && imageRef !== form.settings.image && images.data != null && !imageOptions.includes(imageRef) && !imageOptions.includes(`${imageRef}:latest`);
+  const busy = phase != null;
+  const problem = wanted ? settingsProblem(wanted, "edit") ?? (!imageRef ? "The image can't be empty" : null) : null;
+  const pausedRecreate = recreate && facts?.paused;
+  const compose = facts?.compose ?? null;
+  const composeProject = compose ? composeProjects.data?.projects.find((p) => p.name === compose.project) : undefined;
+  const composeEngine = composeProjects.data?.engine.type ?? "local";
+  const canOpenCompose = !!composeProject && !composeUnavailable(composeEngine, composeProject);
+
+  const save = async () => {
+    if (!form || !wanted) return;
+    setError(null);
+    setPull(null);
+    setPhase("applying");
+    stopped.current = false;
+    let finished = false;
+    try {
+      const sock = new WebSocket(await wsUrl("/ws/containers/edit", { id: t.id }));
+      ws.current = sock;
+      sock.onopen = () => sock.send(JSON.stringify({ type: "apply", wanted, generation: form.generation, keepOld: recreate && keepOld }));
+      sock.onmessage = (ev) => {
+        const m = JSON.parse(ev.data);
+        if (m.type === "phase") setPhase(m.phase);
+        else if (m.type === "progress") setPull({ status: m.status, layers: m.layers });
+        else if (m.type === "done") {
+          finished = true;
+          toast(m.mode === "none" ? "info" : "success", m.message, { keep: false });
+          if (m.id && m.id !== t.id) followTo(t, m.id);
+          closeEdit();
+        } else if (m.type === "error") {
+          finished = true;
+          setPhase(null);
+          setError(m.message);
+        }
+      };
+      sock.onclose = () => {
+        if (!finished) {
+          setPhase(null);
+          setError((e) => e ?? (stopped.current ? "The pull was stopped. Nothing was changed." : "The connection closed before the edit finished. Check the container's state before trying again."));
+        }
+      };
+    } catch (e) {
+      setPhase(null);
+      setError((e as Error).message);
+    }
+  };
+
+  const imageField = wanted && (
+    <Box sx={{ mt: 2 }}>
+      <Stack direction="row" spacing={1} alignItems="flex-start">
+        <Autocomplete
+          freeSolo
+          options={imageOptions}
+          value={wanted.image}
+          onInputChange={(_e, v) => setWanted({ ...wanted, image: v })}
+          renderInput={(params) => (
+            <TextField
+              {...params}
+              label="Image"
+              helperText={needsPull ? "Not on this engine: Pierside pulls it when you save." : undefined}
+              InputProps={{ ...params.InputProps, sx: { fontFamily: MONO, fontSize: 13 } }}
+            />
+          )}
+          sx={{ flex: 1 }}
+        />
+        <Button variant="outlined" onClick={() => setTagsOpen((o) => !o)} sx={{ mt: 1 }} disabled={busy || !imageRef}>
+          {tagsOpen ? "Hide tags" : "Tags…"}
+        </Button>
+      </Stack>
+      {tagsOpen && imageRef && (
+        <Box sx={{ mt: 1, maxHeight: 260, overflow: "auto", border: 1, borderColor: "divider", borderRadius: 1 }}>
+          <TagPicker
+            repo={repoOf(imageRef)}
+            arch={registryArch(engine?.info?.arch)}
+            selected={null}
+            onSelect={(tag: RepoTag) => {
+              setWanted({ ...wanted, image: `${repoOf(imageRef)}:${tag.name}` });
+              setTagsOpen(false);
+            }}
+          />
+        </Box>
+      )}
+    </Box>
+  );
+
+  return (
+    <Dialog open maxWidth="sm" fullWidth onClose={busy ? undefined : closeEdit}>
+      <DialogTitle>
+        Edit {form?.settings.name ?? t.name}
+        {form && (
+          <Typography variant="body2" color="text.secondary" sx={{ fontFamily: MONO, mt: 0.5 }}>
+            {form.settings.image}
+          </Typography>
+        )}
+      </DialogTitle>
+      {/* MUI drops the content's top padding after a title (a rule with two classes, hence &&); the
+          first field's floating label sits above its border and would be cut off by the scroll area. */}
+      <DialogContent sx={{ "&&": { pt: 1 } }}>
+        {loadError ? (
+          <Alert severity="error">{loadError}</Alert>
+        ) : !form || !wanted ? (
+          <CircularProgress size={24} />
+        ) : facts?.refusal ? (
+          <Alert severity="info">{facts.refusal}</Alert>
+        ) : (
+          <>
+            {compose && (
+              <Alert severity="warning" sx={{ mb: 2 }}>
+                This container belongs to Compose project <b>{compose.project}</b>
+                {compose.service ? <> (service {compose.service})</> : null}. The next <code>docker compose up</code> puts the Compose file's settings back.{" "}
+                {canOpenCompose ? (
+                  <Link component="button" onClick={() => (closeEdit(), openCompose({ project: composeProject!, engine: composeEngine, mode: "config" }))}>
+                    Open Compose file
+                  </Link>
+                ) : (
+                  <Link component="button" onClick={() => (closeEdit(), navigate("projects", compose.project))}>
+                    Open the project
+                  </Link>
+                )}
+              </Alert>
+            )}
+            <ContainerSettingsForm value={wanted} onChange={setWanted} mode="edit" facts={facts} imageField={imageField} disabled={busy} />
+          </>
+        )}
+
+        {form && wanted && !facts?.refusal && plan && (
+          <Box sx={{ mt: 2 }}>
+            {plan.mode === "none" ? (
+              <Typography variant="body2" color="text.secondary">
+                No changes yet.
+              </Typography>
+            ) : plan.mode === "live" ? (
+              <Alert severity="info" icon={false}>
+                Applies now without restarting: {fieldList(plan.live)}.
+              </Alert>
+            ) : (
+              <Alert severity="info" icon={false}>
+                <b>Recreates the container</b> for the new {fieldList(plan.recreate)}
+                {plan.live.length ? ` (and ${fieldList(plan.live)})` : ""}.{" "}
+                {facts?.running ? "It is stopped and started again; " : "It stays stopped; "}
+                volumes are kept.
+              </Alert>
+            )}
+            {pausedRecreate && (
+              <Alert severity="warning" sx={{ mt: 1 }}>
+                The container is paused. Resume it first: this change recreates it.
+              </Alert>
+            )}
+            {recreate && changes && changes.count > 0 && (
+              <Alert severity="warning" sx={{ mt: 1 }}>
+                {changes.count === 1 ? "1 file was" : `${changes.count} files were`} changed inside the container and {changes.count === 1 ? "is" : "are"} not in a volume: a new
+                container starts without {changes.count === 1 ? "it" : "them"}.{" "}
+                <Link component="button" onClick={() => setShowChanges((s) => !s)}>
+                  {showChanges ? "Hide" : "Show"}
+                </Link>
+                <Collapse in={showChanges}>
+                  <Box component="ul" sx={{ m: 0, mt: 0.5, pl: 2.5, maxHeight: 160, overflow: "auto", fontFamily: MONO, fontSize: 12 }}>
+                    {changes.paths.map((p) => (
+                      <li key={p.path}>
+                        {p.path} <span style={{ opacity: 0.7 }}>({p.kind})</span>
+                      </li>
+                    ))}
+                    {changes.count > changes.paths.length && <li>… and {changes.count - changes.paths.length} more</li>}
+                  </Box>
+                </Collapse>
+              </Alert>
+            )}
+            {changesError && recreate && (
+              <Alert severity="warning" sx={{ mt: 1 }}>
+                Couldn't check the container's own files ({changesError}). Keep the old container if it holds anything you need.
+              </Alert>
+            )}
+            {recreate && (changesError || (changes && changes.count > 0)) && (
+              <FormControlLabel
+                sx={{ mt: 0.5 }}
+                control={<Checkbox checked={keepOld} onChange={(e) => setKeepOld(e.target.checked)} />}
+                label={
+                  <Typography variant="body2">
+                    Keep the old container, stopped, as <code>{(form.settings.name || t.name) + KEEP_SUFFIX}</code>
+                  </Typography>
+                }
+              />
+            )}
+            {recreate && keepOld && compose && (
+              <Typography variant="body2" color="text.secondary">
+                Compose sees the kept container as a second container of service {compose.service ?? compose.project}: delete it before the next compose up.
+              </Typography>
+            )}
+            {needsPull && recreate && (
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+                {imageRef} is pulled first; if the pull fails, nothing is changed.
+              </Typography>
+            )}
+          </Box>
+        )}
+
+        {phase && (
+          <Box sx={{ mt: 2 }}>
+            {phase === "pulling" && pull ? (
+              <PullProgress status={pull.status} layers={pull.layers} />
+            ) : (
+              <Stack direction="row" spacing={1} alignItems="center">
+                <CircularProgress size={16} />
+                <Typography variant="body2">{PHASES[phase] ?? "Working…"}</Typography>
+              </Stack>
+            )}
+          </Box>
+        )}
+        {error && (
+          <Alert severity="error" sx={{ mt: 2 }}>
+            {error}
+          </Alert>
+        )}
+      </DialogContent>
+      <DialogActions sx={{ px: 3, pb: 2 }}>
+        {problem && !busy && (
+          <Typography variant="body2" color="error" sx={{ flex: 1 }}>
+            {problem}
+          </Typography>
+        )}
+        <Button
+          variant="outlined"
+          onClick={() => (phase === "pulling" ? ((stopped.current = true), ws.current?.close()) : closeEdit())}
+          disabled={busy && phase !== "pulling"}
+        >
+          {phase === "pulling" ? "Stop pull" : "Cancel"}
+        </Button>
+        <Button
+          variant="contained"
+          onClick={() => void save()}
+          disabled={busy || !plan || plan.mode === "none" || !!problem || !!pausedRecreate || !!facts?.refusal || (recreate && !changes && !changesError)}
+        >
+          {recreate ? "Recreate" : "Save"}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}

@@ -28,7 +28,7 @@ Not sure which? See [Choose how to run Pierside](docs/install.md). All three are
 
 ## What it does
 
-- **Containers:** live list grouped by Compose project, start/stop/restart/delete (single, project or bulk), port links, CPU usage, port-conflict hints, health checks and alerts for crashing or out-of-memory containers, and an **Update** button when a newer image is out, which pulls it and recreates the container with the same settings.
+- **Containers:** live list grouped by Compose project, start/stop/restart/delete (single, project or bulk), port links, CPU usage, port-conflict hints, health checks and alerts for crashing or out-of-memory containers, an **Update** button when a newer image is out, which pulls it and recreates the container with the same settings, and **Edit** to change a container's settings (applied live where Docker can, otherwise by a recreate that keeps its volumes) or rename it.
 - **Container details:** live logs with search, timestamps and download; inspect; bind mounts; an interactive shell with your own command palette; a debug shell for containers that have none; a file browser; live stats.
 - **Compose:** merged, colour-coded logs of all services; Up, Down, Pull and recreate, and View configuration with the common flags. Projects stay listed after `down`.
 - **Files:** browse, find by name, upload, edit, delete and change permissions, in containers and in volumes, also in stopped containers (through a snapshot) and in containers without a shell. The code editor has syntax highlighting, error checking for JSON, YAML and Compose files, a diff of your changes before saving, and VS Code shortcuts.
@@ -51,6 +51,7 @@ Also on [pierside.dev](https://pierside.dev), with search.
 - [Remote engines over SSH](docs/remote-engines.md)
 - [What works where: app, extension or separate window; local or SSH engine](docs/what-works-where.md)
 - [Compose projects](docs/compose.md)
+- [Edit and rename containers](docs/edit-containers.md)
 - [Ports and forwarding](docs/ports.md)
 - [Files, volumes and the editor](docs/files-and-volumes.md)
 - [Pull, tag and push images](docs/images.md)

@@ -12,6 +12,7 @@ import { MONO, setThemeChoice, ThemeChoice, useThemeChoice } from "../theme";
 import { useFeedback } from "./Feedback";
 import { LicensesDialog } from "./LicensesDialog";
 import { openAlertSettings } from "./NotificationCenter";
+import { OwnEngineSettingsDialog } from "./OwnEngineSettingsDialog";
 
 interface VersionInfo {
   version: string;
@@ -91,12 +92,13 @@ function AppUpdate({ latest }: { latest: string | null }) {
 
 /** Pierside's app: start at sign-in, and whether that start opens minimized. Read each time About opens,
  *  since the system's own startup settings (Task Manager) can switch it off meanwhile. */
-/** Pierside's own engine, when it is installed: what it is, its disk, its network rules, and Remove. */
+/** Pierside's own engine, when it is installed: what it is, its disk, its network rules, Settings and Remove. */
 function OwnEngine({ open }: { open: boolean }) {
   const own = host.ownEngine!;
   const { toast, confirm } = useFeedback();
   const [state, setState] = useState<OwnEngineStatus | null>(null);
   const [removing, setRemoving] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   useEffect(() => {
     if (open) void own.status().then(setState, () => setState(null));
   }, [open, own]);
@@ -121,7 +123,12 @@ function OwnEngine({ open }: { open: boolean }) {
       setRemoving(false);
     }
   };
-  const facts = [state.version && `Version ${state.version}`, state.diskBytes !== null && `${formatBytes(state.diskBytes)} on disk`, state.running ? "running" : "stopped"]
+  const facts = [
+    state.version && `Version ${state.version}`,
+    state.diskBytes !== null && `${formatBytes(state.diskBytes)} on disk`,
+    state.running ? "running" : "stopped",
+    state.configCustom && "own daemon settings",
+  ]
     .filter(Boolean)
     .join(" · ");
   return (
@@ -130,13 +137,23 @@ function OwnEngine({ open }: { open: boolean }) {
         <Box sx={{ flex: 1, minWidth: 0 }}>
           <Typography>Pierside's engine</Typography>
           <Typography variant="body2" color="text.secondary">
-            {facts}. A WSL2 distro just for Pierside; it stops when Pierside quits. Its disk grows with images and volumes and doesn't shrink by itself.
+            {facts}. A WSL2 distro just for Pierside; it stops when Pierside quits. Its disk grows with images and volumes; Settings → Disk compacts it.
           </Typography>
         </Box>
+        <Button size="small" variant="outlined" disabled={removing} onClick={() => setSettingsOpen(true)}>
+          Settings…
+        </Button>
         <Button size="small" variant="outlined" color="error" disabled={removing} onClick={() => void remove()}>
           Remove…
         </Button>
       </Stack>
+      <OwnEngineSettingsDialog
+        open={settingsOpen}
+        onClose={() => {
+          setSettingsOpen(false);
+          void own.status().then(setState, () => undefined);
+        }}
+      />
       {state.rulesRestored && (
         <Alert severity="info" sx={{ mt: 1 }}>
           Something else on this computer removed the engine's network rules (another WSL distro's firewall, for example); Pierside set them again at{" "}

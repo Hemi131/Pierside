@@ -8,9 +8,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.services import containers as svc
-from app.services import debughelper, fsbrowse, fswrite, snapshot
+from app.services import containeredit, debughelper, fsbrowse, fswrite, snapshot
 from app.services.conflicts import safe_start
-from app.services.docker_client import query_json
+from app.services.docker_client import get_docker, query_json
 from app.services.runcmd import docker_run_command
 
 router = APIRouter(prefix="/containers", tags=["containers"])
@@ -31,6 +31,36 @@ async def inspect_container(cid: str):
 @router.get("/{cid}/run-command")
 async def run_command(cid: str):
     return {"command": await docker_run_command(cid)}
+
+
+@router.get("/{cid}/edit")
+async def edit_form(cid: str):
+    """The Edit dialog's form (services/containeredit.py) and the fingerprint an edit must name."""
+    try:
+        info, _, form = await containeredit.load(get_docker(), cid)
+    except containeredit.EditError as e:
+        raise HTTPException(e.status, str(e))
+    return {"settings": form, "generation": containeredit.generation(info)}
+
+
+@router.get("/{cid}/changes")
+async def layer_changes(cid: str):
+    """Files changed in the container's own layer (outside its mounts): what a recreate loses."""
+    info = await query_json(f"containers/{cid}/json")
+    found = await query_json(f"containers/{info['Id']}/changes")
+    return containeredit.layer_changes(info, found)
+
+
+class RenameBody(BaseModel):
+    name: str
+
+
+@router.post("/{cid}/rename")
+async def rename_container(cid: str, body: RenameBody):
+    try:
+        return {"name": await containeredit.rename(get_docker(), cid, body.name)}
+    except containeredit.EditError as e:
+        raise HTTPException(e.status, str(e))
 
 
 async def _state(cid: str) -> dict:

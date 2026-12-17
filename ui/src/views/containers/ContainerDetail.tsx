@@ -12,6 +12,10 @@ import ViewInArOutlinedIcon from "@mui/icons-material/ViewInArOutlined";
 import ArrowRightAltIcon from "@mui/icons-material/ArrowRightAlt";
 import SearchOffIcon from "@mui/icons-material/SearchOff";
 import CameraAltOutlinedIcon from "@mui/icons-material/CameraAltOutlined";
+import TuneOutlinedIcon from "@mui/icons-material/TuneOutlined";
+import { RenameableName } from "../../components/RenameContainer";
+import { openEditContainer } from "../../components/EditContainerDialog";
+import { editUnavailable } from "../../api/containerEdit";
 import type { Container } from "../../api/types";
 import { api } from "../../api/ddclient";
 import { useEngine } from "../../hooks/useEngine";
@@ -75,9 +79,7 @@ function Header({ c }: { c: Container }) {
       <ViewInArOutlinedIcon sx={{ fontSize: 32, color: stateColor(c.state, c.health), mt: 0.25 }} />
       <Box sx={{ flex: 1, minWidth: 0 }}>
         <Stack direction="row" alignItems="center" spacing={1.5}>
-          <Typography variant="h2" noWrap>
-            {c.name}
-          </Typography>
+          <RenameableName c={c} />
           <Stack direction="row" alignItems="center" spacing={0.75}>
             <StatusDot state={c.state} health={c.health} size={8} />
             <Typography variant="body1" color="text.secondary" noWrap>
@@ -112,6 +114,7 @@ function Header({ c }: { c: Container }) {
           ? btn("Stop", <StopIcon fontSize="small" />, () => void containerAction(c, "stop"))
           : btn("Start", <PlayArrowIcon fontSize="small" />, () => void containerAction(c, "start"))}
         {btn("Restart", <RestartAltIcon fontSize="small" />, () => void containerAction(c, "restart"))}
+        {btn(editUnavailable(c) ?? "Edit settings", <TuneOutlinedIcon fontSize="small" />, () => openEditContainer({ id: c.id, name: c.name }), { disabled: !!editUnavailable(c) })}
         {btn("Copy docker run command", <ContentCopyIcon fontSize="small" />, () => void copyRunCommand(c))}
         {btn("Delete", <DeleteOutlineIcon fontSize="small" />, () => void deleteContainers([c]).then((ok) => ok && back()), { danger: true })}
       </Stack>

@@ -31,6 +31,7 @@ from fnmatch import fnmatchcase
 
 import aiodocker
 
+from app.services.docker_client import CLIENT_TIMEOUT
 from app.services.engines import DATA_DIR, LOCAL_ID, LOCAL_URL, SOCK_DIR, EngineError, Tunnel, engines
 from app.services.store import write_json
 
@@ -818,7 +819,7 @@ class EngineClients:
                 entry.used = time.monotonic()
                 return entry.docker
             if engine_id == LOCAL_ID:
-                docker, tunnel = GuardedDocker(url=LOCAL_URL), None
+                docker, tunnel = GuardedDocker(url=LOCAL_URL, timeout=CLIENT_TIMEOUT), None
             else:
                 cfg = engines.registry.engines.get(engine_id)
                 if cfg is None:
@@ -832,7 +833,7 @@ class EngineClients:
                 except BaseException:  # a cancelled start too, or the SSH connection would stay open
                     await asyncio.shield(tunnel.stop())
                     raise
-                docker = GuardedDocker(url=tunnel.url)
+                docker = GuardedDocker(url=tunnel.url, timeout=CLIENT_TIMEOUT)
             self._open[engine_id] = _Conn(engine_id, docker, tunnel, time.monotonic())
             return docker
 

@@ -26,10 +26,13 @@ import { RegistryCredentialsSync } from "../api/registries";
 import { ComposeDialogHost } from "./compose/ComposeDialog";
 import { BuildDialogHost } from "../views/builds/BuildDialog";
 import { ContainerUpdateHost } from "./ContainerUpdate";
+import { EditContainerHost } from "./EditContainerDialog";
+import { RenameContainerHost } from "./RenameContainer";
 import { TerminalPanel } from "./terminal/TerminalPanel";
 import { ForwardDialogHost } from "./ForwardDialog";
 import { AccessPrompt } from "../views/access/AccessPrompt";
 import { VersionFooter } from "./AboutDialog";
+import { OwnEngineResult } from "./OwnEngineSettingsDialog";
 import SettingsEthernetIcon from "@mui/icons-material/SettingsEthernet";
 import TerminalIcon from "@mui/icons-material/Terminal";
 import LanOutlinedIcon from "@mui/icons-material/LanOutlined";
@@ -372,10 +375,13 @@ export function Layout({ route, children }: { route: string[]; children: ReactNo
       <EngineAlerts />
       <NotificationsSync />
       <RegistryCredentialsSync />
+      <OwnEngineResult />
       <AlertSettingsDialog />
       <ComposeDialogHost />
       <BuildDialogHost />
       <ContainerUpdateHost />
+      <EditContainerHost />
+      <RenameContainerHost />
       <ForwardDialogHost />
       <AccessPrompt />
       <Box sx={{ display: "flex", flexDirection: "column", height: "100%", bgcolor: "background.default" }}>

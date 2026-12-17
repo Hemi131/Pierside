@@ -350,9 +350,12 @@ class Forwards:
                     continue
                 try:
                     async with self._lock:
+                        target = f["target"]["id"]
                         try:
                             upstream, _ = await self._container_upstream(f)
                         except ForwardError as e:
+                            if f["target"]["id"] != target:
+                                continue  # recreated meanwhile (retarget): checked again next round
                             if "no longer exists" in str(e):
                                 log.info("container of forward %s removed: removing the forward", fid)
                                 await self._stop(fid)
@@ -411,6 +414,21 @@ class Forwards:
             self.items[f["id"]] = f
             self._save()
         return {k: v for k, v in f.items() if not k.startswith("_")}
+
+    def retarget(self, engine_id: str, old_id: str, new_id: str, new_name: str | None = None) -> None:
+        """A container was recreated (Pull & recreate, Edit): its forwards follow the new one. Called
+        before the old one is removed, so the watch doesn't take its removal for the end of the forward."""
+        changed = False
+        for f in self.items.values():
+            same_engine = engine_id == LOCAL_ID if f["kind"] == "container" else f.get("remote", {}).get("engineId") == engine_id
+            if same_engine and f["target"]["id"] == old_id:
+                f["target"]["id"] = new_id
+                if new_name:
+                    f["target"]["name"] = new_name
+                f.pop("_upstream", None)  # the watch starts its helper again towards the new container
+                changed = True
+        if changed:
+            self._save()
 
     async def remove(self, fid: str) -> None:
         async with self._lock:

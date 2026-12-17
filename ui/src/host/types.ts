@@ -52,7 +52,49 @@ export interface OwnEngineStatus {
   rulesOk: boolean | null;
   /** When something else last removed its network rules and they were set again (UTC, ISO). */
   rulesRestored: string | null;
+  /** Its daemon.json has settings of the user's (null: not running, unknown). */
+  configCustom: boolean | null;
 }
+
+/** WSL 2's limits as %USERPROFILE%\.wslconfig sets them (null: WSL's default). */
+export interface WslConfigLimits {
+  memory: string | null;
+  memoryBytes: number | null;
+  processors: number | null;
+  swap: string | null;
+  swapBytes: number | null;
+}
+
+/** About → Pierside's engine → Settings (own_engine.rs `Settings`). */
+export interface OwnEngineSettings {
+  /** The engine's daemon.json as it is (/etc/pierside/daemon.json in the distro). */
+  daemonText: string;
+  pool: string | null;
+  /** dockerd runs. */
+  running: boolean;
+  /** The engine's networks besides bridge, host and none (null: not running, unknown). */
+  networks: string[] | null;
+  /** ext4.vhdx on Windows, and what the distro uses of it. */
+  vhdxBytes: number | null;
+  usedBytes: number | null;
+  /** What WSL gives the distros now. */
+  memoryBytes: number | null;
+  swapBytes: number | null;
+  cpus: number | null;
+  /** null: there is no .wslconfig. */
+  wslconfig: WslConfigLimits | null;
+  wslconfigPath: string | null;
+}
+
+/** How a settings change or a compaction that went through the start screen ended. */
+export type OwnEngineOutcome =
+  | { kind: "applied"; pool: string | null }
+  | { kind: "reverted"; error: string }
+  | { kind: "failed"; error: string }
+  | { kind: "compacted"; before: number; after: number }
+  | { kind: "compactRefused" }
+  | { kind: "compactInUse" }
+  | { kind: "compactFailed"; error: string };
 
 export interface Host {
   kind: HostKind;
@@ -112,6 +154,19 @@ export interface Host {
   ownEngine?: {
     status(): Promise<OwnEngineStatus>;
     remove(): Promise<void>;
+    /** Reads the engine (starts its distro, not dockerd, when it isn't running). */
+    settings(): Promise<OwnEngineSettings>;
+    /** Saves daemon.json (checked by dockerd) and, with `pool`, another address pool. "saved": used at
+     *  the engine's next start; "restarting": the app runs on it, so the window goes to the start
+     *  screen while dockerd restarts (the outcome: `takeResult`). */
+    apply(daemon: string, pool: string | null): Promise<"saved" | "restarting">;
+    /** Compacts its disk (Windows asks for permission). null: the app runs on it and the window goes to
+     *  the start screen (the outcome: `takeResult`). `shutdownWsl` stops every WSL distro first. */
+    compact(shutdownWsl: boolean): Promise<OwnEngineOutcome | null>;
+    /** The outcome of the last change that went through the start screen, once. */
+    takeResult(): Promise<OwnEngineOutcome | null>;
+    /** .wslconfig in Notepad (fails when there is none). */
+    openWslConfig(): Promise<void>;
   };
   /** How a command meant for the app's engine starts (the AI access bridge): `["docker"]`,
    *  `["docker", "--context", <chosen>]`, or `["wsl.exe", "-d", <distro>, "--exec", "docker"]` for

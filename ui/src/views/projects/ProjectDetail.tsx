@@ -24,7 +24,7 @@ import { isActive, statusLabel } from "../containers/model";
 import { useResource } from "../../hooks/useResource";
 import type { ComposeProjects } from "../../api/compose";
 import { composeMenu } from "../containers/ComposeRows";
-import { KebabMenu } from "../containers/Rows";
+import { editMenu, KebabMenu } from "../containers/Rows";
 import type { ComposeProject } from "../../api/compose";
 import { ImageUpdateStatus, useImageUpdates } from "../../api/imageUpdates";
 import { UpdateBadge } from "../../components/UpdateBadge";
@@ -104,6 +104,7 @@ function ServiceRow({ c, label, color, visible, onVisible, cpu, update, compose,
           </IconButton>
         </span>
       </Tooltip>
+      <KebabMenu items={editMenu(c)} label={`More actions for ${label}`} />
     </Stack>
   );
 }

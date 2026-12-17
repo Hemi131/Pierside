@@ -24,6 +24,11 @@
     "allow-autostart-set",
     "allow-own-engine-status",
     "allow-own-engine-remove",
+    "allow-own-engine-settings",
+    "allow-own-engine-settings-apply",
+    "allow-own-engine-compact",
+    "allow-own-engine-take-result",
+    "allow-own-engine-open-wslconfig",
     "dialog:allow-open",
     "notification:default",
     "opener:default"

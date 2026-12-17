@@ -6,6 +6,7 @@ import os
 
 import aiodocker
 
+from app.services.docker_client import new_client
 from app.services.engines import LOCAL_ID, LOCAL_URL, SOCK_DIR, EngineError, Tunnel, engines
 
 
@@ -13,7 +14,7 @@ async def open_engine(engine_id: str, purpose: str) -> tuple[aiodocker.Docker, T
     """(docker client, tunnel or None). `purpose` names the tunnel's socket file (unique per job), so it
     never shares the active engine's tunnel. Close both with close_engine."""
     if engine_id == LOCAL_ID:
-        return aiodocker.Docker(url=LOCAL_URL), None
+        return new_client(LOCAL_URL), None
     cfg = engines.registry.engines.get(engine_id)
     if cfg is None:
         raise EngineError("Unknown engine")
@@ -25,7 +26,7 @@ async def open_engine(engine_id: str, purpose: str) -> tuple[aiodocker.Docker, T
     except BaseException:  # the caller never gets the tunnel to stop: do it here (SSH connection, socket file)
         await asyncio.shield(tunnel.stop())
         raise
-    return aiodocker.Docker(url=tunnel.url), tunnel
+    return new_client(tunnel.url), tunnel
 
 
 async def close_engine(docker: aiodocker.Docker | None, tunnel: Tunnel | None) -> None:

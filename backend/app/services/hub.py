@@ -19,7 +19,7 @@ from typing import Any
 from app.services import containers as containers_svc, imageupdates
 from app.services.alerts import _timestamp, alerts, confirm
 from app.services.composereg import registry as composereg
-from app.services.docker_client import get_docker, query_json, stream_json_lines
+from app.services.docker_client import get_docker, new_client, query_json, stream_json_lines
 from app.services.engines import engines
 from app.services.hostenv import is_podman
 
@@ -27,6 +27,16 @@ log = logging.getLogger("pierside.hub")
 
 DEBOUNCE_S = 0.15
 STATS_INTERVAL_S = 2.0
+# Live stats use a Docker client of their own (`_stats_client`), so they never take the connections every
+# other request needs: one stream per running container used to fill the shared client's 100 and freeze
+# the rest of Pierside (an SSH server with ~50 containers plus Swarm / CI runner ones replacing each other).
+# Above STREAM_MAX running containers, stats are sampled in turn instead (one-shot reads, SAMPLE_CONCURRENCY
+# at a time), and streamed again only at or below STREAM_RESUME, so a CI runner's coming and going doesn't
+# flip between the two.
+STREAM_MAX = 40
+STREAM_RESUME = 30
+SAMPLE_CONCURRENCY = 6
+SAMPLE_TIMEOUT_S = 10.0
 IDLE_SHUTDOWN_S = 10.0
 PODMAN_RECHECK_S = 60.0  # an unsupported Podman engine is asked again this rarely
 SWARM_WATCH_S = 30.0  # how often the Swarm tasks are looked at for ones that keep failing
@@ -66,6 +76,12 @@ class EngineHub:
         self.info: dict[str, Any] = {}
         self._tasks: list[asyncio.Task] = []
         self._stat_tasks: dict[str, asyncio.Task] = {}
+        self._stats_client: Any = None  # aiodocker.Docker for the stats only, and the URL it is for
+        self._stats_url: str | None = None
+        self._running: set[str] = set()  # containers whose stats are wanted
+        self.sampling = False  # True: sampled in turn (`_sample_loop`), False: one stream each
+        self._sampler: asyncio.Task | None = None
+        self._prev_cpu: dict[str, dict] = {}  # sampling: each container's cpu_stats of the last round
         self._dirty = asyncio.Event()
         self._idle_handle: asyncio.TimerHandle | None = None
         self._lock = asyncio.Lock()
@@ -118,19 +134,26 @@ class EngineHub:
         if self.clients:
             return
         async with self._lock:
-            for t in self._tasks + list(self._stat_tasks.values()):
-                t.cancel()
-            await asyncio.gather(*self._tasks, *self._stat_tasks.values(), return_exceptions=True)
-            self._tasks, self._stat_tasks, self.stats = [], {}, {}
+            await self._stop_all()
             log.info("hub idle: stopped")
+
+    async def _stop_all(self) -> None:
+        """Every task and stats stream / sampler ended, the stats client closed."""
+        stat_tasks = list(self._stat_tasks.values()) + ([self._sampler] if self._sampler else [])
+        for t in self._tasks + stat_tasks:
+            t.cancel()
+        await asyncio.gather(*self._tasks, *stat_tasks, return_exceptions=True)
+        self._tasks, self._stat_tasks, self._sampler, self.stats = [], {}, None, {}
+        self._running, self.sampling, self._prev_cpu = set(), False, {}
+        client, self._stats_client, self._stats_url = self._stats_client, None, None
+        if client is not None:
+            await client.close()
 
     async def restart(self) -> None:
         """Engine switched: drop all state and streams, reconnect to the new engine."""
         async with self._lock:
-            for t in self._tasks + list(self._stat_tasks.values()):
-                t.cancel()
-            await asyncio.gather(*self._tasks, *self._stat_tasks.values(), return_exceptions=True)
-            self._tasks, self._stat_tasks, self.stats, self.containers = [], {}, {}, []
+            await self._stop_all()
+            self.containers = []
             containers_svc.invalidate()
             alerts.reset()
             self.engine = {"type": "engine", "ok": False, "error": "switching engine", "engine": engines.active_meta()}
@@ -289,18 +312,50 @@ class EngineHub:
             self._sync_stat_streams()
 
     # ---- stats -----------------------------------------------------------------
+    def _stats_docker(self) -> Any:
+        """The stats' own client for the active engine (never get_docker()'s: see STREAM_MAX)."""
+        url = engines.url()
+        if self._stats_client is not None and self._stats_url != url:
+            asyncio.get_running_loop().create_task(self._stats_client.close())
+            self._stats_client = None
+        if self._stats_client is None:
+            self._stats_client, self._stats_url = new_client(url), url
+        return self._stats_client
+
     def _sync_stat_streams(self) -> None:
         running = {c["id"] for c in self.containers if c["state"] in ("running", "paused", "restarting")}
-        for cid in list(self._stat_tasks):
+        self._running = running
+        for cid in list(self.stats):
             if cid not in running:
-                self._stat_tasks.pop(cid).cancel()
                 self.stats.pop(cid, None)
-        for cid in running - self._stat_tasks.keys():
+        for cid in list(self._prev_cpu):
+            if cid not in running:
+                self._prev_cpu.pop(cid, None)
+        if self.sampling and len(running) <= STREAM_RESUME:
+            self.sampling = False
+            log.info("stats: %d running containers, streaming again", len(running))
+        elif not self.sampling and len(running) > STREAM_MAX:
+            self.sampling = True
+            log.info("stats: %d running containers, sampled in turn instead of one stream each", len(running))
+        wanted = set() if self.sampling else running
+        for cid in list(self._stat_tasks):
+            if cid not in wanted:
+                self._stat_tasks.pop(cid).cancel()
+        for cid in wanted - self._stat_tasks.keys():
             self._stat_tasks[cid] = asyncio.create_task(self._stats_stream(cid), name=f"stats-{cid[:12]}")
+        if self.sampling and self._sampler is None:
+            self._sampler = asyncio.create_task(self._sample_loop(), name="hub-stats-sampler")
+        elif not self.sampling and self._sampler is not None:
+            self._sampler.cancel()
+            self._sampler = None
+            self._prev_cpu = {}
 
     async def _stats_stream(self, cid: str) -> None:
+        me = asyncio.current_task()
         try:
-            async for s in stream_json_lines(f"containers/{cid}/stats", params={"stream": "1"}):
+            async for s in stream_json_lines(f"containers/{cid}/stats", params={"stream": "1"}, docker=self._stats_docker()):
+                if self._stat_tasks.get(cid) is not me:
+                    return  # replaced or dropped while a sample was on its way
                 mem, limit = mem_usage(s)
                 self.stats[cid] = {"cpu": round(cpu_percent(s), 2), "mem": mem, "memLimit": limit, "t": time.time()}
         except asyncio.CancelledError:
@@ -308,11 +363,51 @@ class EngineHub:
         except Exception as e:
             log.debug("stats stream %s ended: %s", cid[:12], e)
         finally:
-            self._stat_tasks.pop(cid, None)
-            self.stats.pop(cid, None)
+            # Only its own entry: a container started again right after a stop already has a new task
+            # under the same id, which must stay known (else it is never cancelled and holds its
+            # connection for as long as the container runs).
+            if self._stat_tasks.get(cid) is me:
+                self._stat_tasks.pop(cid, None)
+                self.stats.pop(cid, None)
         # Ended without being cancelled (a dropped connection, not a stop: that comes as an event):
         # look again shortly, which restarts the stream if the container still runs.
         asyncio.get_running_loop().call_later(2.0, self._dirty.set)
+
+    async def _sample_loop(self) -> None:
+        """Many running containers: one one-shot stats read each per round, SAMPLE_CONCURRENCY at a time,
+        CPU from this read and the container's previous one (one-shot has no precpu)."""
+        sem = asyncio.Semaphore(SAMPLE_CONCURRENCY)
+
+        async def one(docker: Any, cid: str) -> None:
+            async with sem:
+                if cid not in self._running:
+                    return
+                try:
+                    s = await asyncio.wait_for(docker._query_json(f"containers/{cid}/stats", params={"stream": "false", "one-shot": "true"}),
+                                               SAMPLE_TIMEOUT_S)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.debug("stats sample %s failed: %s", cid[:12], e)
+                    return
+            if cid not in self._running or not self.sampling:
+                return
+            cur, prev = s.get("cpu_stats") or {}, self._prev_cpu.get(cid)
+            self._prev_cpu[cid] = cur
+            if prev is not None:
+                cpu = cpu_percent({"cpu_stats": cur, "precpu_stats": prev})
+            elif ((s.get("precpu_stats") or {}).get("system_cpu_usage") or 0) > 0:
+                cpu = cpu_percent(s)  # an engine that ignores one-shot waited for a second sample itself
+            else:
+                return  # the first read of this container: its CPU is known from the next round on
+            mem, limit = mem_usage(s)
+            self.stats[cid] = {"cpu": round(cpu, 2), "mem": mem, "memLimit": limit, "t": time.time()}
+
+        while True:
+            started = time.monotonic()
+            docker = self._stats_docker()
+            await asyncio.gather(*(one(docker, cid) for cid in list(self._running)))
+            await asyncio.sleep(max(STATS_INTERVAL_S - (time.monotonic() - started), 0.5))
 
     def _stats_msg(self) -> dict:
         cpu = sum(v["cpu"] for v in self.stats.values())

@@ -34,6 +34,8 @@ When it doesn't work, the ⋮ menu's **Update** entry says why: no login for tha
   - **Files changed inside the container itself are lost,** as with any recreate.
   - **If the new container can't be created or started,** the old one is put back as it was.
   - **If the pull finds the image unchanged,** nothing is recreated.
+  - **What came from the old image** (environment defaults, working directory, command, labels) comes from the new one, unless the container set it itself.
+  - **To change a setting while you're at it,** use **⋮ → Edit…** and pick the new tag there: see [Edit and rename containers](edit-containers.md).
 - **A container of a Compose project** is updated through Compose: `docker compose up -d --pull always --no-deps <service>`, so the settings in your Compose file stay in charge. Like the other Compose actions, this runs on your computer for the local engine (not in the separate window) and on the server for an SSH engine. See [Compose projects](compose.md).
 - **A whole Compose project:** click **Update** on its row, or **⋮ → Pull and recreate**: `docker compose up -d --pull always`.
 - **Swarm services** are updated by Swarm itself, not here.

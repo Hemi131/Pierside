@@ -2,7 +2,7 @@
 # pierside-engine: runs Pierside's dockerd in this WSL2 distro and keeps its network rules.
 #
 # All WSL2 distros share one network namespace, so Docker's own iptables rules are off
-# (daemon.json): a second dockerd there flushes the first one's fixed-name chains. These rules do
+# (dockerd_flags): a second dockerd there flushes the first one's fixed-name chains. These rules do
 # that job for our address pool only, in chains of our own that Docker never touches:
 #   - containers on one network reach each other, two of our networks don't reach each other;
 #   - out only through the default-route interface (the internet, Windows), never into another
@@ -15,8 +15,18 @@
 #   rules [--check]               set the rules again / exit 1 when one is missing
 #   status                        one line of key=value
 #   apply-update                  a new rootfs (tar.gz) on stdin, unpacked over this one, data kept
+#   config get|set|revert         the user's daemon settings: print / new file on stdin, checked by
+#                                 dockerd --validate first / the settings before the last set
+#   networks                      the engine's networks besides bridge, host and none (dockerd runs)
+#   set-pool <a.b.0.0/16>         another address pool (dockerd stopped; the app checks networks first)
+#   info                          one line of key=value: disk used, memory, swap, CPUs (WSL's limits)
+#   trim                          fstrim, before the app compacts the disk
 #
-# Exit codes: 2 usage, 3 address pool, 4 start, 5 update.
+# Pierside's own dockerd settings are flags (dockerd_flags), the user's are /etc/pierside/daemon.json:
+# dockerd refuses a key given both ways, so the user can't change what the network rules rely on,
+# and an update (which replaces /etc/docker) never touches the user's file.
+#
+# Exit codes: 2 usage, 3 address pool, 4 start, 5 update, 6 settings refused.
 set -u
 set -f
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -25,6 +35,7 @@ export PATH
 ME=/usr/local/sbin/pierside-engine
 ETC=/etc/pierside
 CONF=$ETC/network.conf
+USER_CONF=$ETC/daemon.json
 RUN=/run/pierside-engine
 LOG=/var/log/pierside-engine.log
 BR=pierside0
@@ -55,6 +66,16 @@ valid_pool() {
 load_pool() {
 	POOL=$(sed -n 's/^POOL=//p' "$CONF" 2>/dev/null | head -n 1)
 	[ -n "$POOL" ] && valid_pool "$POOL"
+}
+
+# Pierside's own dockerd settings, one word each (no spaces in them). Given as flags so that the
+# user's file (--config-file) can't set them: dockerd refuses a key set both ways.
+dockerd_flags() {
+	echo "--iptables=false --ip6tables=false --bridge $BR --label com.pierside.engine=1 --shutdown-timeout 15 --default-address-pool base=$POOL,size=24 --config-file $USER_CONF"
+}
+
+ensure_user_conf() {
+	[ -s "$USER_CONF" ] || echo '{}' >"$USER_CONF"
 }
 
 # The interface of the default route (eth0 in NAT mode; mirrored mode names them otherwise).
@@ -199,6 +220,10 @@ cmd_start() {
 
 	gw=${POOL%.0.0/16}.0.1/24
 	ip link show "$BR" >/dev/null 2>&1 || ip link add "$BR" type bridge || die 4 "couldn't create the bridge $BR"
+	# Another address there: the pool was changed (set-pool). Only the new gateway stays.
+	if ip -4 -o addr show dev "$BR" | grep -v " $gw " | grep -q ' inet '; then
+		ip -4 addr flush dev "$BR" || die 4 "couldn't take the old address off $BR"
+	fi
 	ip -4 addr show dev "$BR" | grep -q " $gw " || ip addr add "$gw" dev "$BR" || die 4 "couldn't give $BR the address $gw"
 	ip link set "$BR" up || die 4 "couldn't bring $BR up"
 	sysctl -qw net.ipv4.ip_forward=1 || die 4 "couldn't switch on IPv4 forwarding"
@@ -206,8 +231,10 @@ cmd_start() {
 	apply_rules || die 4 "couldn't set the network rules"
 
 	rm -f "$DOCKERD_PID" /var/run/docker.pid
+	ensure_user_conf
 	log "starting dockerd (pool $POOL, uplink ${UP:-none})"
-	setsid dockerd --default-address-pool "base=$POOL,size=24" --pidfile "$DOCKERD_PID" \
+	# shellcheck disable=SC2046 # one word per flag, globbing is off
+	setsid dockerd $(dockerd_flags) --pidfile "$DOCKERD_PID" \
 		</dev/null >>"$LOG" 2>&1 &
 	i=0
 	while :; do
@@ -257,7 +284,74 @@ cmd_status() {
 	else
 		POOL=
 	fi
-	echo "version=$v running=$running pool=$POOL uplink=$UP rules=$rules restored=$(cat "$RUN/restored-at" 2>/dev/null)"
+	config=default
+	if [ -s "$USER_CONF" ] && [ "$(tr -d ' \t\r\n' <"$USER_CONF")" != "{}" ]; then config=custom; fi
+	echo "version=$v running=$running pool=$POOL uplink=$UP rules=$rules config=$config restored=$(cat "$RUN/restored-at" 2>/dev/null)"
+}
+
+# config set: the whole file on stdin; dockerd checks it with Pierside's flags (a key also set as a
+# flag, an unknown key, a bad value) before it replaces the current one, which is kept for revert.
+cmd_config() {
+	mkdir -p "$ETC"
+	case ${1:-} in
+	get)
+		if [ -s "$USER_CONF" ]; then cat "$USER_CONF"; else echo '{}'; fi
+		;;
+	set)
+		cat >"$USER_CONF.part" || die 6 "couldn't write $USER_CONF.part"
+		# Never started yet: any valid pool does for the check.
+		load_pool || POOL=10.213.0.0/16
+		# shellcheck disable=SC2046
+		if ! out=$(dockerd --validate $(dockerd_flags | sed "s#--config-file $USER_CONF#--config-file $USER_CONF.part#") 2>&1); then
+			rm -f "$USER_CONF.part"
+			die 6 "$out"
+		fi
+		if [ -s "$USER_CONF" ]; then cp -f "$USER_CONF" "$USER_CONF.previous"; else echo '{}' >"$USER_CONF.previous"; fi
+		mv -f "$USER_CONF.part" "$USER_CONF" || die 6 "couldn't write $USER_CONF"
+		log "daemon settings changed"
+		echo "saved"
+		;;
+	revert)
+		[ -s "$USER_CONF.previous" ] || die 6 "there are no earlier settings"
+		mv -f "$USER_CONF.previous" "$USER_CONF" || die 6 "couldn't write $USER_CONF"
+		log "daemon settings put back"
+		echo "reverted"
+		;;
+	*) die 2 "usage: pierside-engine config get | set | revert" ;;
+	esac
+}
+
+cmd_networks() {
+	alive "$DOCKERD_PID" dockerd || die 4 "the engine isn't running"
+	docker network ls --format '{{.Name}}' | grep -v -x -e bridge -e host -e none || :
+}
+
+# The app has checked that the engine has no networks of its own (cmd_networks) while it ran:
+# their subnets come from the old pool, and the rules cover only the new one. dockerd's network
+# store goes too: it keeps the default bridge's subnet there and would put the old address back on
+# pierside0 (seen with 29.10). With no networks of the user's in it, dockerd only recreates bridge,
+# host and none; containers on the default bridge get addresses from the new pool at their start.
+cmd_set_pool() {
+	pool=${1:-}
+	valid_pool "$pool" || die 3 "not an address pool: $pool"
+	alive "$DOCKERD_PID" dockerd && die 3 "the engine is running; stop it first"
+	mkdir -p "$ETC"
+	load_pool && [ "$POOL" = "$pool" ] && { echo "unchanged"; return 0; }
+	rm -f /var/lib/docker/network/files/local-kv.db || die 3 "couldn't reset dockerd's network store"
+	echo "POOL=$pool" >"$CONF.part" && mv -f "$CONF.part" "$CONF" || die 3 "couldn't write $CONF"
+	log "address pool changed to $pool"
+	echo "changed"
+}
+
+cmd_info() {
+	used=$(df -Pk / | awk 'NR == 2 { printf "%.0f", $3 * 1024 }')
+	mem=$(awk '$1 == "MemTotal:" { printf "%.0f", $2 * 1024 }' /proc/meminfo)
+	swap=$(awk '$1 == "SwapTotal:" { printf "%.0f", $2 * 1024 }' /proc/meminfo)
+	echo "used=$used memory=$mem swap=$swap cpus=$(nproc)"
+}
+
+cmd_trim() {
+	fstrim -v / || die 4 "fstrim failed"
 }
 
 # The new rootfs is unpacked next to this one and copied over it with GNU tar, which removes an
@@ -287,12 +381,13 @@ cmd_apply_update() {
 	/bin/tar -C "$UPDATE/root" \
 		--exclude=./var/lib/docker --exclude=./var/lib/containerd \
 		--exclude=./etc/pierside/network.conf \
+		--exclude=./etc/pierside/daemon.json --exclude=./etc/pierside/daemon.json.previous \
 		--exclude=./etc/hosts --exclude=./etc/hostname --exclude=./etc/resolv.conf \
 		--exclude=./run --exclude=./tmp --exclude=./var/log --exclude=./proc --exclude=./sys --exclude=./dev \
 		-cf - . | /bin/tar -C / -xpf - || die 5 "copying the new engine failed"
 	comm -23 "$UPDATE/old" "$UPDATE/new" | while IFS= read -r f; do
 		case $f in
-		/var/lib/docker/* | /var/lib/containerd/* | "$CONF") continue ;;
+		/var/lib/docker/* | /var/lib/containerd/* | "$CONF" | "$USER_CONF" | "$USER_CONF.previous") continue ;;
 		esac
 		[ -d "$f" ] || rm -f "$f"
 	done
@@ -308,5 +403,10 @@ rules) shift; cmd_rules "$@" ;;
 status) cmd_status ;;
 keeper) cmd_keeper ;;
 apply-update) cmd_apply_update ;;
-*) die 2 "usage: pierside-engine start [--pool a.b.0.0/16] | stop | rules [--check] | status | apply-update" ;;
+config) shift; cmd_config "$@" ;;
+networks) cmd_networks ;;
+set-pool) shift; cmd_set_pool "$@" ;;
+info) cmd_info ;;
+trim) cmd_trim ;;
+*) die 2 "usage: pierside-engine start [--pool a.b.0.0/16] | stop | rules [--check] | status | apply-update | config get|set|revert | networks | set-pool <pool> | info | trim" ;;
 esac

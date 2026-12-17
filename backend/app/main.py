@@ -5,6 +5,7 @@ import os
 from contextlib import asynccontextmanager
 
 import aiodocker
+import aiohttp
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -16,7 +17,7 @@ from app.security import DEV_ORIGINS
 from app.routers import downloads as downloads_router
 from app.routers import builds as builds_router, commands, compose, glance, hostperf, containers, imageupdates as imageupdates_router, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, notifications as notifications_router, projects, registries, scans, standalone, swarm, system, volumes
 from app.services import hostenv, scanjobs, scanner, scanstore, snapshot, volumecopy, volumexfer
-from app.services.docker_client import close_docker, get_docker
+from app.services.docker_client import POOL_WAIT_S, close_docker, get_docker
 from app.services.engines import LOCAL_URL, engines
 from app.services.hub import hub
 from app.services.forwards import forwards
@@ -27,7 +28,7 @@ from app.services.mcp_scripts import remove_sandboxes, stale_sandboxes
 from app.services.notifications import notifications
 from app.services.updates import note_version, start_image_cleanup
 from app.services.watch import watch
-from app.ws import events, exec as exec_ws, hostshell, logs, pull, stats, update as update_ws
+from app.ws import edit as edit_ws, events, exec as exec_ws, hostshell, logs, pull, stats, update as update_ws
 
 log = logging.getLogger("pierside")
 
@@ -160,6 +161,14 @@ async def docker_error_handler(_req: Request, exc: aiodocker.DockerError):
     return JSONResponse(status_code=exc.status if 400 <= exc.status < 600 else 500, content={"detail": msg})
 
 
+@app.exception_handler(aiohttp.ConnectionTimeoutError)
+async def engine_busy_handler(_req: Request, _exc: aiohttp.ConnectionTimeoutError):
+    # No connection to the engine within POOL_WAIT_S (docker_client.py): every one is held by a request
+    # still waiting for the engine's answer.
+    return JSONResponse(status_code=503, content={"detail": f"Docker didn't take another request within {POOL_WAIT_S:.0f} s: "
+                                                            "too many earlier requests to this engine are still waiting for an answer."})
+
+
 @app.exception_handler(OSError)
 async def engine_unreachable_handler(_req: Request, exc: OSError):
     return JSONResponse(status_code=503, content={"detail": f"Docker engine unreachable: {exc}"})
@@ -244,4 +253,5 @@ app.include_router(exec_ws.router)
 app.include_router(hostshell.router)
 app.include_router(pull.router)
 app.include_router(update_ws.router)
+app.include_router(edit_ws.router)
 app.include_router(stats.router)

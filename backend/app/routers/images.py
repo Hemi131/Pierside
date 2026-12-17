@@ -250,12 +250,29 @@ class EnvSpec(BaseModel):
     value: str = ""
 
 
+class RestartSpec(BaseModel):
+    name: str = "no"
+    maxRetries: int = 0
+
+
+class NetworkSpec(BaseModel):
+    name: str
+    aliases: list[str] = []
+
+
 class RunBody(BaseModel):
     image: str
     name: str = ""
     ports: list[PortSpec] = []
     volumes: list[VolumeSpec] = []
     env: list[EnvSpec] = []
+    restart: RestartSpec = RestartSpec()
+    memory: int = 0
+    cpus: float = 0
+    cmd: list[str] | None = None
+    entrypoint: list[str] | None = None
+    networks: list[NetworkSpec] = []
+    labels: list[EnvSpec] = []
 
 
 @router.get("/{ref:path}/run-defaults")
@@ -285,12 +302,32 @@ async def run_image(body: RunBody):
         if not v.source.strip() or not v.target.strip():
             continue
         binds.append(f"{host_path(v.source)}:{v.target.strip()}{':ro' if v.readOnly else ''}")
-    config = {
+    policy = body.restart.name if body.restart.name in ("no", "always", "unless-stopped", "on-failure") else "no"
+    host_config: dict = {
+        "PortBindings": bindings,
+        "Binds": binds,
+        "RestartPolicy": {"Name": policy, "MaximumRetryCount": body.restart.maxRetries if policy == "on-failure" else 0},
+    }
+    if body.memory > 0:
+        host_config["Memory"] = body.memory
+    if body.cpus > 0:
+        host_config["NanoCpus"] = int(round(body.cpus * 1e9))
+    config: dict = {
         "Image": body.image,
         "Env": [f"{e.key}={e.value}" for e in body.env if e.key.strip()],
         "ExposedPorts": exposed,
-        "HostConfig": {"PortBindings": bindings, "Binds": binds},
+        "Labels": {e.key.strip(): e.value for e in body.labels if e.key.strip()},
+        "HostConfig": host_config,
     }
+    if body.entrypoint is not None:
+        config["Entrypoint"] = body.entrypoint
+    if body.cmd is not None:
+        config["Cmd"] = body.cmd
+    networks = [n for n in body.networks if n.name.strip()]
+    if networks:
+        first = networks[0]
+        host_config["NetworkMode"] = first.name
+        config["NetworkingConfig"] = {"EndpointsConfig": {first.name: {"Aliases": first.aliases}}}
     docker = get_docker()
     try:
         c = await docker.containers.create(config, name=body.name.strip() or None)
@@ -298,6 +335,11 @@ async def run_image(body: RunBody):
         if e.status == 404:
             raise HTTPException(404, f"Image {body.image} not found locally; pull it first")
         raise
+    for n in networks[1:]:
+        try:
+            await docker._query_json(f"networks/{n.name}/connect", method="POST", data=json.dumps({"Container": c.id, "EndpointConfig": {"Aliases": n.aliases}}), headers={"Content-Type": "application/json"})
+        except aiodocker.DockerError as e:
+            raise HTTPException(e.status, f"Container created, but connecting it to {n.name} failed: {docker_message(e)}")
     # Keep the created container (like `docker run`), but report why it didn't start.
     try:
         await safe_start(c.id)

@@ -32,11 +32,25 @@ import CloudSyncOutlinedIcon from "@mui/icons-material/CloudSyncOutlined";
 import type { ImageUpdateStatus } from "../../api/imageUpdates";
 import { UpdateBadge } from "../../components/UpdateBadge";
 import { updateUnavailable, useUpdateContainer } from "../../components/ContainerUpdate";
+import { openEditContainer } from "../../components/EditContainerDialog";
+import { openRenameContainer } from "../../components/RenameContainer";
+import { editUnavailable } from "../../api/containerEdit";
+import TuneOutlinedIcon from "@mui/icons-material/TuneOutlined";
+import DriveFileRenameOutlineIcon from "@mui/icons-material/DriveFileRenameOutline";
 import { openCompose } from "../../components/compose/ComposeDialog";
 import { composeUnavailable } from "./ComposeRows";
 import { useFeedback } from "../../components/Feedback";
 
 export const COLS = 9;
+
+/** Edit… and Rename… for a container's ⋮ menu. */
+export function editMenu(c: Container): MenuEntry[] {
+  const why = editUnavailable(c) ?? undefined;
+  return [
+    { label: "Edit…", icon: <TuneOutlinedIcon fontSize="small" />, onClick: () => openEditContainer({ id: c.id, name: c.name }), disabled: !!why, hint: why },
+    { label: "Rename…", icon: <DriveFileRenameOutlineIcon fontSize="small" />, onClick: () => openRenameContainer(c), disabled: !!why, hint: why },
+  ];
+}
 
 export interface MenuEntry {
   label: string;
@@ -187,6 +201,7 @@ export function ContainerRow({ c, stats, nested, selected, onSelect, pending, sh
       ? { label: "Resume", icon: <PlayArrowIcon fontSize="small" />, onClick: () => void containerAction(c, "unpause"), divider: true }
       : { label: "Pause", icon: <PauseIcon fontSize="small" />, onClick: () => void containerAction(c, "pause"), disabled: c.state !== "running", divider: true },
     { label: "Restart", icon: <RestartAltIcon fontSize="small" />, onClick: () => void containerAction(c, "restart") },
+    ...editMenu(c),
     {
       label: "Pull & recreate",
       icon: <CloudSyncOutlinedIcon fontSize="small" />,

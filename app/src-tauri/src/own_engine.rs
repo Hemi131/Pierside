@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{Problem, Step};
 use crate::docker::{self, Choice, Cli, Output};
-use crate::wsl;
+use crate::{wsl, wslconfig};
 
 /// The distro's name (`wsl -l`); never offered among the user's own distros (wsl::parse_list).
 pub const DISTRO: &str = "pierside-engine";
@@ -500,20 +500,31 @@ fn import(dir: &Path, tar: &Path) -> Result<(), Problem> {
 
 fn apply_update(tar: &Path) -> Result<(), String> {
     let file = std::fs::File::open(tar).map_err(|e| format!("{}: {e}", tar.display()))?;
-    let mut c = wsl_command(&["-d", DISTRO, "-u", "root", "--exec", SCRIPT, "apply-update"])?;
-    c.stdin(Stdio::from(file)).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let out = c.output().map_err(|e| format!("can't run wsl.exe: {e}"))?;
-    let o = Output { code: out.status.code(), stdout: String::from_utf8_lossy(&out.stdout).into_owned(), stderr: String::from_utf8_lossy(&out.stderr).into_owned() };
+    let o = script_with_stdin(&["apply-update"], Stdio::from(file), None)?;
     if o.ok() {
         Ok(())
     } else {
         Err(o.problem())
     }
+}
+
+/// The script with something on its standard input: a file, or bytes written to a pipe.
+fn script_with_stdin(args: &[&str], stdin: Stdio, bytes: Option<&[u8]>) -> Result<Output, String> {
+    let mut v = vec!["-d", DISTRO, "-u", "root", "--exec", SCRIPT];
+    v.extend_from_slice(args);
+    let mut c = wsl_command(&v)?;
+    c.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = c.spawn().map_err(|e| format!("can't run wsl.exe: {e}"))?;
+    if let (Some(b), Some(mut pipe)) = (bytes, child.stdin.take()) {
+        pipe.write_all(b).map_err(|e| format!("couldn't hand the engine its input: {e}"))?;
+    } // dropped: EOF
+    let out = child.wait_with_output().map_err(|e| format!("can't run wsl.exe: {e}"))?;
+    Ok(Output { code: out.status.code(), stdout: String::from_utf8_lossy(&out.stdout).into_owned(), stderr: String::from_utf8_lossy(&out.stderr).into_owned() })
 }
 
 /// Start dockerd in the distro (it does nothing when it already runs). The pool is used only the
@@ -558,6 +569,8 @@ pub struct Status {
     /// When the keeper last found its network rules removed by something else and set them again.
     pub rules_restored: Option<String>,
     pub rules_ok: Option<bool>,
+    /// The user's daemon.json has settings in it (None: not running, unknown).
+    pub config_custom: Option<bool>,
 }
 
 pub fn status() -> Status {
@@ -579,6 +592,7 @@ pub fn status() -> Status {
             s.pool = get("pool");
             s.rules_ok = get("rules").map(|r| r == "ok");
             s.rules_restored = get("restored");
+            s.config_custom = get("config").map(|c| c == "custom");
         }
     }
     s
@@ -600,10 +614,417 @@ pub fn remove() -> Result<(), String> {
         }
     }
     let _ = std::fs::remove_file(installed_file(&dir));
+    let _ = std::fs::remove_file(result_file());
     let _ = std::fs::remove_file(dir.join("rootfs.tar.gz"));
     let _ = std::fs::remove_file(dir.join("rootfs.tar.gz.part"));
     let _ = std::fs::remove_dir_all(distro_dir(&dir));
     Ok(())
+}
+
+// ---- settings (About → Pierside's engine → Settings) ----
+
+/// daemon.json keys Pierside sets itself as dockerd's flags (pierside-engine.sh, dockerd_flags) or
+/// relies on: the network rules (bridge, pool, iptables), the engine's label, the socket the app uses.
+/// dockerd refuses a flag's key in the file anyway; this says why before it gets that far.
+pub const LOCKED_KEYS: [&str; 10] =
+    ["iptables", "ip6tables", "bridge", "bip", "fixed-cidr", "default-address-pools", "labels", "shutdown-timeout", "hosts", "pidfile"];
+
+/// dockerd's own log drivers. dockerd starts with any name and fails each container's start
+/// instead, so a name that isn't one of these or a plugin's (name:tag) is refused here.
+const LOG_DRIVERS: [&str; 12] =
+    ["json-file", "local", "none", "syslog", "journald", "gelf", "fluentd", "awslogs", "splunk", "etwlogs", "gcplogs", "logentries"];
+
+/// The checks Pierside makes before dockerd's own (`dockerd --validate` in the engine), with
+/// messages that name the setting: the shape of what the settings dialog's form edits.
+pub fn check_settings(v: &serde_json::Value) -> Result<(), String> {
+    let obj = v.as_object().ok_or("The settings must be a JSON object: { … }.")?;
+    if let Some(k) = obj.keys().find(|k| LOCKED_KEYS.contains(&k.as_str())) {
+        let more = if k == "default-address-pools" { " Change the address pool instead." } else { "" };
+        return Err(format!("\"{k}\" is set by Pierside itself (the engine's network rules and label depend on it) and can't be changed here.{more}"));
+    }
+    let texts = |key: &str| -> Result<Vec<&str>, String> {
+        match obj.get(key) {
+            None => Ok(Vec::new()),
+            Some(serde_json::Value::Array(a)) => a.iter().map(|x| x.as_str().ok_or(format!("\"{key}\" must be a list of texts."))).collect(),
+            Some(_) => Err(format!("\"{key}\" must be a list: [\"…\"].")),
+        }
+    };
+    for m in texts("registry-mirrors")? {
+        let rest = m.strip_prefix("https://").or_else(|| m.strip_prefix("http://"));
+        if rest.is_none_or(|r| r.trim_end_matches('/').is_empty() || r.contains(char::is_whitespace)) {
+            return Err(format!("The registry mirror \"{m}\" isn't an address: it starts with https:// (or http://)."));
+        }
+    }
+    for r in texts("insecure-registries")? {
+        if !insecure_registry_ok(r) {
+            return Err(format!("The insecure registry \"{r}\" isn't a host (registry.local:5000) or a network (10.0.0.0/8)."));
+        }
+    }
+    match obj.get("log-driver") {
+        None => {}
+        Some(serde_json::Value::String(d)) if LOG_DRIVERS.contains(&d.as_str()) || d.contains(['/', ':']) => {}
+        Some(serde_json::Value::String(d)) => {
+            return Err(format!("\"{d}\" isn't a log driver: {} (or a plugin's name:tag).", LOG_DRIVERS.join(", ")));
+        }
+        Some(_) => return Err("\"log-driver\" must be a text, e.g. \"local\".".into()),
+    }
+    if let Some(o) = obj.get("log-opts") {
+        if !o.as_object().is_some_and(|m| m.values().all(|x| x.is_string())) {
+            return Err("\"log-opts\" must hold texts only, e.g. {\"max-size\": \"10m\", \"max-file\": \"3\"}.".into());
+        }
+    }
+    Ok(())
+}
+
+/// host[:port] or an IPv4 network (what dockerd takes; it adds no scheme).
+fn insecure_registry_ok(s: &str) -> bool {
+    if let Some((a, len)) = s.split_once('/') {
+        return a.parse::<Ipv4Addr>().is_ok() && len.parse::<u8>().is_ok_and(|l| l <= 32);
+    }
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (s, None),
+    };
+    !host.is_empty()
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p > 0))
+}
+
+/// What the settings dialog shows.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    /// The engine's daemon.json as it is (the dialog parses it; a file broken by hand stays editable).
+    pub daemon_text: String,
+    pub pool: Option<String>,
+    /// dockerd runs.
+    pub running: bool,
+    /// The engine's networks besides bridge, host and none (None: not running, unknown).
+    pub networks: Option<Vec<String>>,
+    /// The disk on Windows (ext4.vhdx) and what the distro uses of it.
+    pub vhdx_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    /// What WSL gives the distros now (its limits, the same for every distro).
+    pub memory_bytes: Option<u64>,
+    pub swap_bytes: Option<u64>,
+    pub cpus: Option<u32>,
+    /// .wslconfig's [wsl2] limits (None: no such file).
+    pub wslconfig: Option<wslconfig::Limits>,
+    pub wslconfig_path: Option<String>,
+}
+
+/// Reads the engine (starting the distro, not dockerd, when it isn't running).
+pub fn settings() -> Result<Settings, String> {
+    if listed()?.is_none() {
+        return Err("Pierside's engine isn't installed.".into());
+    }
+    let got = script(&["config", "get"], Duration::from_secs(30));
+    if !got.ok() {
+        return Err(got.problem());
+    }
+    let st = script(&["status"], Duration::from_secs(20));
+    let kv = parse_status(&st.stdout);
+    let info = parse_status(&script(&["info"], Duration::from_secs(20)).stdout);
+    let get = |kv: &[(String, String)], k: &str| kv.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
+    let running = get(&kv, "running").as_deref() == Some("yes");
+    Ok(Settings {
+        daemon_text: got.stdout.trim().to_string(),
+        pool: get(&kv, "pool"),
+        running,
+        networks: if running { networks().ok() } else { None },
+        vhdx_bytes: std::fs::metadata(vhdx()).ok().map(|m| m.len()),
+        used_bytes: get(&info, "used").and_then(|v| v.parse().ok()),
+        memory_bytes: get(&info, "memory").and_then(|v| v.parse().ok()),
+        swap_bytes: get(&info, "swap").and_then(|v| v.parse().ok()),
+        cpus: get(&info, "cpus").and_then(|v| v.parse().ok()),
+        wslconfig: wslconfig::read(),
+        wslconfig_path: wslconfig::path().map(|p| p.to_string_lossy().into_owned()),
+    })
+}
+
+fn networks() -> Result<Vec<String>, String> {
+    let out = script(&["networks"], Duration::from_secs(30));
+    if !out.ok() {
+        return Err(out.problem());
+    }
+    Ok(out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+}
+
+/// dockerd's refusal without the script's and the temporary file's names.
+fn dockerd_says(problem: &str) -> String {
+    let s = problem.trim().trim_start_matches("pierside-engine: ");
+    let s = match s.split_once(".part: ") {
+        Some((head, rest)) if head.starts_with("unable to configure the Docker daemon") => rest,
+        _ => s,
+    };
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// Why dockerd didn't start, from the script's report with its log's last lines: dockerd's own
+/// "failed to start daemon: …" when it is there.
+fn start_error(detail: &str) -> String {
+    const SAID: &str = "failed to start daemon: ";
+    match detail.rfind(SAID) {
+        Some(i) => {
+            let reason = detail[i + SAID.len()..].trim().trim_end_matches('"');
+            format!("dockerd didn't start: {}", reason.replace("\\\"", "\""))
+        }
+        None => dockerd_says(detail),
+    }
+}
+
+/// Checks `text` (here, then with dockerd --validate in the engine) and saves it as the engine's
+/// daemon.json, keeping the one before for a revert. Used at dockerd's next start.
+pub fn save_settings(text: &str) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("That isn't valid JSON: {e}"))?;
+    check_settings(&v)?;
+    let body = format!("{}\n", text.trim());
+    let out = script_with_stdin(&["config", "set"], Stdio::piped(), Some(body.as_bytes()))?;
+    if out.ok() {
+        Ok(())
+    } else {
+        Err(dockerd_says(&out.problem()))
+    }
+}
+
+/// Another address pool is allowed only while dockerd runs and has no networks of its own: their
+/// subnets come from the old pool, which the network rules stop covering.
+pub fn check_pool_change(pool: &str) -> Result<(), String> {
+    check_pool(pool, &windows_routes())?;
+    if !status().running {
+        return Err("Start Pierside's engine to change its address pool: Pierside checks the engine's networks first.".into());
+    }
+    let nets = networks()?;
+    if !nets.is_empty() {
+        return Err(format!(
+            "The engine has networks of its own ({}), with addresses from the current pool. Remove them first, then change the pool.",
+            nets.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// The end of a settings change or a compaction that went through the start screen, for the UI to
+/// say once it is back (`take_result`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Outcome {
+    /// The new settings are in use (pool: the new address pool, when it changed).
+    Applied { pool: Option<String> },
+    /// dockerd didn't start with them: the earlier settings (and pool) are back.
+    Reverted { error: String },
+    /// The engine didn't start, with the new settings or the earlier ones.
+    Failed { error: String },
+    Compacted { before: u64, after: u64 },
+    /// Windows' permission (UAC) was refused: nothing was compacted.
+    CompactRefused,
+    /// WSL still had the disk open after the engine stopped.
+    CompactInUse,
+    CompactFailed { error: String },
+}
+
+fn result_file() -> PathBuf {
+    dir_hint().join("last-result.json")
+}
+
+pub fn record(o: &Outcome) {
+    let _ = std::fs::create_dir_all(dir_hint());
+    if let Ok(b) = serde_json::to_vec(o) {
+        let _ = std::fs::write(result_file(), b);
+    }
+}
+
+/// The last outcome, once.
+pub fn take_result() -> Option<Outcome> {
+    let b = std::fs::read(result_file()).ok()?;
+    let _ = std::fs::remove_file(result_file());
+    serde_json::from_slice(&b).ok()
+}
+
+/// dockerd again with the saved settings (and the new pool): its containers stop cleanly and come
+/// back by their restart policies. If it doesn't start, the settings before go back in.
+pub fn restart_with(pool: Option<&str>, report: &dyn Fn(&str)) -> Outcome {
+    const SHORT: Duration = Duration::from_secs(30);
+    let old_pool = status().pool;
+    report("Stopping Pierside's engine");
+    if let Err(e) = stop() {
+        return Outcome::Failed { error: e };
+    }
+    if let Some(p) = pool {
+        let out = script(&["set-pool", p], SHORT);
+        if !out.ok() {
+            let _ = start();
+            return Outcome::Failed { error: dockerd_says(&out.problem()) };
+        }
+    }
+    report("Starting Pierside's engine with the new settings");
+    let Err(p) = start() else {
+        return Outcome::Applied { pool: pool.map(String::from) };
+    };
+    report("Putting the earlier settings back");
+    let _ = stop();
+    let _ = script(&["config", "revert"], SHORT);
+    if let (Some(_), Some(old)) = (pool, &old_pool) {
+        let _ = script(&["set-pool", old], SHORT);
+    }
+    match start() {
+        Ok(()) => Outcome::Reverted { error: start_error(&p.detail) },
+        Err(p2) => Outcome::Failed { error: start_error(&p2.detail) },
+    }
+}
+
+// ---- compacting the disk ----
+
+pub fn vhdx() -> PathBuf {
+    distro_dir(&dir_hint()).join("ext4.vhdx")
+}
+
+/// Tells the disk which blocks are free, so the compaction can give them back (best effort).
+pub fn trim() {
+    let _ = script(&["trim"], LONG);
+}
+
+/// Stops the distro (dockerd should have stopped cleanly first), or all of WSL when asked.
+pub fn terminate(all_of_wsl: bool) -> Result<(), String> {
+    let out = if all_of_wsl { run_wsl(&["--shutdown"], Duration::from_secs(120)) } else { run_wsl(&["--terminate", DISTRO], Duration::from_secs(60)) };
+    if out.ok() {
+        Ok(())
+    } else {
+        Err(out.problem())
+    }
+}
+
+/// Something has the disk open (WSL's VM, a moment after the distro stopped): sharing violation.
+fn in_use(p: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new().read(true).share_mode(0).open(p) {
+            Ok(_) => false,
+            Err(e) => e.raw_os_error() == Some(32), // ERROR_SHARING_VIOLATION
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// Waits until nothing has the disk open; false: still open after `within`.
+pub fn wait_released(p: &Path, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while in_use(p) {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    true
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CompactError {
+    /// The user said no to Windows' permission prompt.
+    Refused,
+    Failed(String),
+}
+
+/// A text in single quotes for PowerShell, which also takes the typographic ones (‘ ’ ‚ ‛) as
+/// quotes: each is doubled, as ' is.
+fn ps_quote(s: &str) -> String {
+    let mut q = String::from("'");
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            q.push(c);
+        }
+        q.push(c);
+    }
+    q.push('\'');
+    q
+}
+
+/// What the elevated PowerShell runs: diskpart's `compact vdisk` on the disk, read-only attached,
+/// detached again also when the compaction fails. diskpart reads its script in the console's code
+/// page, so a path with other letters goes as its short (8.3) name. Its output goes to `log`.
+pub fn compact_script(vhdx: &Path, log: &Path) -> String {
+    format!(
+        r#"$v = {v}
+if ($v -match '[^ -~]') {{ $v = (New-Object -ComObject Scripting.FileSystemObject).GetFile($v).ShortPath }}
+$dp = "$env:SystemRoot\System32\diskpart.exe"
+$s = [IO.Path]::GetTempFileName()
+Set-Content -LiteralPath $s -Encoding ASCII -Value @("select vdisk file=""$v""", 'attach vdisk readonly', 'compact vdisk', 'detach vdisk')
+$out = & $dp /s $s 2>&1 | Out-String
+$code = $LASTEXITCODE
+if ($code -ne 0) {{
+  Set-Content -LiteralPath $s -Encoding ASCII -Value @("select vdisk file=""$v""", 'detach vdisk')
+  & $dp /s $s 2>&1 | Out-Null
+}}
+Remove-Item -LiteralPath $s -ErrorAction SilentlyContinue
+Set-Content -LiteralPath {log} -Value $out -Encoding UTF8
+exit $code
+"#,
+        v = ps_quote(&vhdx.to_string_lossy()),
+        log = ps_quote(&log.to_string_lossy()),
+    )
+}
+
+/// PowerShell's -EncodedCommand: base64 of UTF-16LE (no quoting of paths on any command line).
+pub fn encoded_command(script: &str) -> String {
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64(&bytes)
+}
+
+fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            s.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
+}
+
+fn powershell() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// A PowerShell command that runs `script` in an elevated PowerShell (Windows asks) and exits with
+/// its exit code; 1223 (ERROR_CANCELLED) when the user said no (in the exception or one inside it).
+pub fn elevated(script: &str) -> String {
+    format!(
+        r#"$a = '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{}'
+try {{ $p = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $a -Verb RunAs -WindowStyle Hidden -Wait -PassThru }}
+catch {{ $e = $_.Exception; while ($e) {{ if ($e.NativeErrorCode -eq 1223) {{ exit 1223 }}; $e = $e.InnerException }}; [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}
+exit $p.ExitCode"#,
+        encoded_command(script)
+    )
+}
+
+/// diskpart's `compact vdisk`, elevated: Windows asks the user (UAC), which is the consent; the
+/// distro must be stopped and the disk released (`wait_released`).
+pub fn compact_disk(vhdx: &Path) -> Result<(), CompactError> {
+    if !cfg!(windows) {
+        return Err(CompactError::Failed("Only on Windows".into()));
+    }
+    let dir = dir_hint();
+    let log = dir.join("compact.log");
+    let _ = std::fs::remove_file(&log);
+    let mut c = Command::new(powershell());
+    c.args(["-NoProfile", "-NonInteractive", "-Command", &elevated(&compact_script(vhdx, &log))]);
+    let out = docker::run_program(c, Duration::from_secs(3600));
+    let said = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').trim().to_string()).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    match out.code {
+        Some(0) => Ok(()),
+        Some(1223) => Err(CompactError::Refused),
+        _ if !said.is_empty() => Err(CompactError::Failed(said)),
+        _ => Err(CompactError::Failed(out.problem())),
+    }
 }
 
 // ---- the address pool ----
@@ -637,25 +1058,52 @@ fn cidr(s: &str) -> (u32, u32) {
     (u32::from(a.parse::<Ipv4Addr>().expect("address")), if len == 0 { 0 } else { u32::MAX << (32 - len) })
 }
 
-/// The first pool no route overlaps (a VPN's or the LAN's 10.x). The default route, multicast and
-/// broadcast routes cover everything and don't count. None overlapping-free: the first.
-pub fn pick_pool(routes: &[(Ipv4Addr, Ipv4Addr)]) -> &'static str {
-    let relevant: Vec<(u32, u32)> = routes
+/// The routes that can overlap a pool: the default route, multicast and broadcast routes cover
+/// everything and don't count.
+fn relevant_routes(routes: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<(u32, u32)> {
+    routes
         .iter()
         .map(|(n, m)| (u32::from(*n), u32::from(*m)))
         .filter(|(n, m)| *m != 0 && (*n >> 28) != 0xE && *n != u32::MAX)
-        .collect();
-    POOLS
-        .iter()
-        .find(|p| {
-            let (pn, pm) = cidr(p);
-            !relevant.iter().any(|(n, m)| {
-                let common = pm & m;
-                pn & common == n & common
-            })
-        })
-        .copied()
-        .unwrap_or(POOLS[0])
+        .collect()
+}
+
+/// The first relevant route `pool` overlaps.
+fn overlapping(pool: &str, relevant: &[(u32, u32)]) -> Option<(u32, u32)> {
+    let (pn, pm) = cidr(pool);
+    relevant.iter().copied().find(|(n, m)| {
+        let common = pm & m;
+        pn & common == n & common
+    })
+}
+
+/// The first pool no route overlaps (a VPN's or the LAN's 10.x). None overlapping-free: the first.
+pub fn pick_pool(routes: &[(Ipv4Addr, Ipv4Addr)]) -> &'static str {
+    let relevant = relevant_routes(routes);
+    POOLS.iter().find(|p| overlapping(p, &relevant).is_none()).copied().unwrap_or(POOLS[0])
+}
+
+/// A pool the user typed: `a.b.0.0/16` (what the engine's rules handle) in a private range, and no
+/// route of this computer overlapping it (else containers couldn't reach that network).
+pub fn check_pool(pool: &str, routes: &[(Ipv4Addr, Ipv4Addr)]) -> Result<(), String> {
+    let o = pool
+        .strip_suffix("/16")
+        .and_then(|a| a.parse::<Ipv4Addr>().ok())
+        .map(|a| a.octets())
+        .filter(|o| o[2] == 0 && o[3] == 0)
+        .ok_or(format!("\"{pool}\" isn't an address pool like 10.213.0.0/16 (a /16 whose last two numbers are 0)."))?;
+    let private = o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168);
+    if !private {
+        return Err("Use a private range: 10.x.0.0/16, 172.16.0.0/16 to 172.31.0.0/16, or 192.168.0.0/16.".into());
+    }
+    if let Some((n, m)) = overlapping(pool, &relevant_routes(routes)) {
+        return Err(format!(
+            "{pool} overlaps a network this computer reaches ({}/{}, a VPN or the local network, for example), so containers couldn't reach it. Pick another.",
+            Ipv4Addr::from(n),
+            m.count_ones()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -727,10 +1175,241 @@ Trvalé trasy:
 
     #[test]
     fn reads_the_status_line() {
-        let kv = parse_status("version=2.1.0 running=yes pool=10.213.0.0/16 uplink=eth0 rules=ok restored=\n");
-        assert_eq!(kv.len(), 6);
+        let kv = parse_status("version=2.1.0 running=yes pool=10.213.0.0/16 uplink=eth0 rules=ok config=custom restored=\n");
+        assert_eq!(kv.len(), 7);
         assert_eq!(kv[2], ("pool".into(), "10.213.0.0/16".into()));
-        assert_eq!(kv[5], ("restored".into(), String::new()));
+        assert_eq!(kv[5], ("config".into(), "custom".into()));
+        assert_eq!(kv[6], ("restored".into(), String::new()));
+    }
+
+    #[test]
+    fn checks_daemon_settings() {
+        let ok = |s: &str| check_settings(&serde_json::from_str(s).unwrap());
+        assert!(ok("{}").is_ok());
+        assert!(ok(r#"{"registry-mirrors": ["https://mirror.gcr.io", "http://10.0.0.5:5000/"], "insecure-registries": ["registry.local:5000", "10.0.0.0/8", "myreg"], "log-driver": "local", "log-opts": {"max-size": "20m", "max-file": "3"}, "debug": true}"#).is_ok());
+        for k in LOCKED_KEYS {
+            let e = ok(&format!(r#"{{"{k}": 1}}"#)).unwrap_err();
+            assert!(e.contains("set by Pierside itself"), "{k}: {e}");
+        }
+        assert!(ok(r#"{"default-address-pools": []}"#).unwrap_err().contains("address pool instead"));
+        assert!(ok("[]").unwrap_err().contains("JSON object"));
+        assert!(ok(r#"{"registry-mirrors": "https://x"}"#).unwrap_err().contains("must be a list"));
+        assert!(ok(r#"{"registry-mirrors": ["mirror.gcr.io"]}"#).unwrap_err().contains("isn't an address"));
+        assert!(ok(r#"{"registry-mirrors": ["https://"]}"#).is_err());
+        assert!(ok(r#"{"registry-mirrors": [5]}"#).unwrap_err().contains("list of texts"));
+        assert!(ok(r#"{"insecure-registries": ["http://reg:5000"]}"#).is_err(), "no scheme");
+        assert!(ok(r#"{"insecure-registries": ["reg:99999"]}"#).is_err());
+        assert!(ok(r#"{"insecure-registries": ["10.0.0.0/40"]}"#).is_err());
+        assert!(ok(r#"{"insecure-registries": ["my reg"]}"#).is_err());
+        assert!(ok(r#"{"log-driver": 1}"#).is_err());
+        assert!(ok(r#"{"log-driver": "nope"}"#).unwrap_err().contains("isn't a log driver"));
+        assert!(ok(r#"{"log-driver": "grafana/loki-docker-driver:latest"}"#).is_ok(), "a plugin");
+        assert!(ok(r#"{"log-opts": {"max-file": 3}}"#).unwrap_err().contains("texts only"));
+    }
+
+    #[test]
+    fn checks_a_typed_pool() {
+        let r = |n: &str, m: &str| (n.parse().unwrap(), m.parse().unwrap());
+        let routes = [r("0.0.0.0", "0.0.0.0"), r("192.168.1.0", "255.255.255.0"), r("10.8.0.0", "255.255.0.0")];
+        assert!(check_pool("10.77.0.0/16", &routes).is_ok());
+        assert!(check_pool("172.20.0.0/16", &routes).is_ok());
+        let e = check_pool("192.168.0.0/16", &routes).unwrap_err();
+        assert!(e.contains("192.168.1.0/24"), "{e}");
+        assert!(check_pool("10.8.0.0/16", &routes).unwrap_err().contains("10.8.0.0/16"));
+        assert!(check_pool("10.77.1.0/16", &routes).unwrap_err().contains("isn't an address pool"));
+        assert!(check_pool("10.77.0.0/24", &routes).is_err());
+        assert!(check_pool("10.77.0.0", &routes).is_err());
+        assert!(check_pool("8.8.0.0/16", &routes).unwrap_err().contains("private range"));
+        assert!(check_pool("172.32.0.0/16", &routes).unwrap_err().contains("private range"));
+    }
+
+    #[test]
+    fn says_what_dockerd_refused() {
+        let p = "pierside-engine: unable to configure the Docker daemon with file /etc/pierside/daemon.json.part: the following directives don't match any configuration option: nope";
+        assert_eq!(dockerd_says(p), "The following directives don't match any configuration option: nope");
+        assert_eq!(dockerd_says("pierside-engine: not an address pool: x"), "Not an address pool: x");
+        // Recorded (dockerd 29.10, "storage-driver": "nope").
+        let failed = r#"pierside-engine: dockerd stopped while starting; /var/log/pierside-engine.log: time="2026-12-16T23:20:49.098470755Z" level=info msg="Daemon shutdown complete" error="failed to start daemon: configured driver \"nope\" not available: unavailable" failed to start daemon: configured driver "nope" not available: unavailable"#;
+        assert_eq!(start_error(failed), r#"dockerd didn't start: configured driver "nope" not available: unavailable"#);
+        assert_eq!(start_error("pierside-engine: dockerd didn't answer within a minute"), "Dockerd didn't answer within a minute");
+    }
+
+    #[test]
+    fn outcome_for_the_ui() {
+        assert_eq!(serde_json::to_string(&Outcome::Applied { pool: None }).unwrap(), r#"{"kind":"applied","pool":null}"#);
+        assert_eq!(serde_json::to_string(&Outcome::CompactRefused).unwrap(), r#"{"kind":"compactRefused"}"#);
+        let c = Outcome::Compacted { before: 10, after: 4 };
+        assert_eq!(serde_json::from_str::<Outcome>(&serde_json::to_string(&c).unwrap()).unwrap(), c);
+    }
+
+    #[test]
+    fn compaction_script() {
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"M"), "TQ==");
+        assert_eq!(base64(b""), "");
+        // "a" in UTF-16LE.
+        assert_eq!(encoded_command("a"), "YQA=");
+        let s = compact_script(Path::new(r"C:\Users\Jiří O'Brien\AppData\Local\dev.pierside.desktop\engine\distro\ext4.vhdx"), Path::new(r"C:\x\compact.log"));
+        assert!(s.starts_with(r"$v = 'C:\Users\Jiří O''Brien\AppData"), "{s}");
+        assert_eq!(ps_quote("a’b‘c'd"), "'a’’b‘‘c''d'");
+        assert!(s.contains("'compact vdisk'") && s.contains("'attach vdisk readonly'"));
+        assert!(s.contains(r"Set-Content -LiteralPath 'C:\x\compact.log'"));
+        // PowerShell's own parser takes both scripts (Windows; the script comes in the environment).
+        if cfg!(windows) {
+            let check = r#"$e = $null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:PS_CHECK, [ref]$null, [ref]$e); $e | ForEach-Object { $_.Message }; exit $e.Count"#;
+            for script in [s.clone(), elevated(&s)] {
+                let mut c = Command::new(powershell());
+                c.args(["-NoProfile", "-NonInteractive", "-Command", check]).env("PS_CHECK", &script);
+                let out = docker::run_program(c, Duration::from_secs(60));
+                assert!(out.ok(), "{}\n{script}", out.problem());
+            }
+            // The encoded script decodes back (PowerShell's own reading of -EncodedCommand): ř and ’
+            // are one character each there (the console's code page would garble printing them).
+            let mut c = Command::new(powershell());
+            c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded_command(&format!("exit {}.Length", ps_quote("Jiří O’Brien's")))]);
+            assert_eq!(docker::run_program(c, Duration::from_secs(60)).code, Some(14));
+        }
+    }
+
+    /// Live, Windows with WSL2: the engine's settings on a throwaway install. Takes two rootfs files
+    /// (an engine from before the settings, and this one): PIERSIDE_TEST_ROOTFS_OLD / _NEW. Covers the
+    /// update from the old (its /etc/docker/daemon.json goes, a container survives), saving, dockerd's
+    /// and Pierside's refusals, a restart that fails and is reverted, the address pool (refused with a
+    /// network, then changed: new networks, rules, outbound traffic), trim, info and reset.
+    /// `cargo test live_settings -- --ignored --nocapture --test-threads 1`
+    #[test]
+    #[ignore]
+    fn live_settings() {
+        assert!(listed().unwrap().is_none(), "a pierside-engine is installed: this test would remove it");
+        let old = PathBuf::from(std::env::var("PIERSIDE_TEST_ROOTFS_OLD").expect("PIERSIDE_TEST_ROOTFS_OLD"));
+        let new = PathBuf::from(std::env::var("PIERSIDE_TEST_ROOTFS_NEW").expect("PIERSIDE_TEST_ROOTFS_NEW"));
+        let dir = std::env::temp_dir().join(format!("pierside-settings-test-{}", std::process::id()));
+        set_dir(dir.clone());
+        let sh = |cmd: &str| run_wsl(&["-d", DISTRO, "-u", "root", "--exec", "sh", "-c", cmd], LONG);
+        let docker = |args: &[&str]| {
+            let mut v = vec!["-d", DISTRO, "--exec", "docker"];
+            v.extend_from_slice(args);
+            run_wsl(&v, LONG)
+        };
+        let mut keep = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            import(&dir, &old).unwrap_or_else(|p| panic!("{p:?}"));
+            keep = Some(wsl_command(&["-d", DISTRO, "--exec", "cat"]).unwrap().stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap());
+            start().unwrap_or_else(|p| panic!("{p:?}"));
+            assert!(sh("test -f /etc/docker/daemon.json").ok(), "the old engine has it");
+            let ran = docker(&["run", "-d", "--restart", "always", "--name", "keep", "alpine:3.25", "sleep", "1d"]);
+            assert!(ran.ok(), "{}", ran.problem());
+
+            // The update: the old file goes (the old manifest lists it, the new rootfs hasn't it).
+            stop().unwrap();
+            apply_update(&new).unwrap();
+            start().unwrap_or_else(|p| panic!("{p:?}"));
+            assert!(!sh("test -e /etc/docker/daemon.json").ok(), "removed by the update");
+            let labels = docker(&["info", "--format", "{{json .Labels}}"]);
+            assert!(labels.stdout.contains("com.pierside.engine=1"), "{}", labels.problem());
+            assert_eq!(docker(&["inspect", "-f", "{{.State.Running}}", "keep"]).stdout.trim(), "true");
+            let st = status();
+            assert!(st.running && st.rules_ok == Some(true) && st.config_custom == Some(false), "{st:?}");
+
+            let s = settings().unwrap();
+            println!("{s:?}");
+            assert_eq!(s.daemon_text, "{}");
+            assert!(s.running && s.networks == Some(vec![]) && s.pool.is_some());
+            assert!(s.used_bytes.unwrap() > 0 && s.memory_bytes.unwrap() > 0 && s.cpus.unwrap() > 0);
+            let pool0 = s.pool.unwrap();
+
+            // Saved and in use after a restart.
+            save_settings("{\"registry-mirrors\": [\"https://mirror.gcr.io\"]}").unwrap();
+            let steps = std::cell::RefCell::new(Vec::<String>::new());
+            let report = |t: &str| steps.borrow_mut().push(t.to_string());
+            assert_eq!(restart_with(None, &report), Outcome::Applied { pool: None });
+            println!("steps {:?}", steps.borrow());
+            let mirrors = || docker(&["info", "--format", "{{json .RegistryConfig.Mirrors}}"]).stdout;
+            assert!(mirrors().contains("mirror.gcr.io"), "{}", mirrors());
+            assert_eq!(status().config_custom, Some(true));
+            assert_eq!(docker(&["inspect", "-f", "{{.State.Running}}", "keep"]).stdout.trim(), "true", "back by its restart policy");
+
+            // Refused before anything changes: by Pierside, by dockerd.
+            assert!(save_settings("{\"bridge\": \"docker0\"}").unwrap_err().contains("set by Pierside"));
+            let e = save_settings("{\"nope\": 1}").unwrap_err();
+            assert!(e.contains("don't match any configuration option"), "{e}");
+            assert!(save_settings("{").unwrap_err().contains("valid JSON"));
+            assert!(mirrors().contains("mirror.gcr.io"), "unchanged");
+
+            // dockerd's check lets an unknown storage driver through; its start doesn't: put back.
+            save_settings("{\"storage-driver\": \"nope\"}").unwrap();
+            let o = restart_with(None, &|_| {});
+            println!("{o:?}");
+            assert!(matches!(o, Outcome::Reverted { .. }), "{o:?}");
+            assert!(mirrors().contains("mirror.gcr.io"), "the earlier settings are back");
+            assert!(status().running);
+
+            // The pool: refused while the engine has a network of its own, then changed.
+            let other = if pool0 == "10.77.0.0/16" { "10.78.0.0/16" } else { "10.77.0.0/16" };
+            assert!(docker(&["network", "create", "n1"]).ok());
+            let e = check_pool_change(other).unwrap_err();
+            assert!(e.contains("n1"), "{e}");
+            assert!(docker(&["network", "rm", "n1"]).ok());
+            check_pool_change(other).unwrap();
+            save_settings(&settings().unwrap().daemon_text).unwrap();
+            assert_eq!(restart_with(Some(other), &|_| {}), Outcome::Applied { pool: Some(other.into()) });
+            assert_eq!(status().pool.as_deref(), Some(other));
+            let prefix = other.trim_end_matches(".0.0/16");
+            let addrs = sh("ip -4 -o addr show dev pierside0").stdout;
+            assert!(addrs.contains(&format!("{prefix}.0.1/24")) && addrs.lines().count() == 1, "{addrs}");
+            assert!(docker(&["network", "create", "n2"]).ok());
+            let subnet = docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", "n2"]).stdout;
+            assert!(subnet.starts_with(prefix), "{subnet}");
+            assert!(script(&["rules", "--check"], Duration::from_secs(30)).ok());
+            let out = docker(&["run", "--rm", "--network", "n2", "alpine:3.25", "wget", "-qO-", "-T", "15", "http://example.com"]);
+            assert!(out.ok() && out.stdout.contains("<html"), "outbound: {}", out.problem());
+            let out = docker(&["run", "--rm", "alpine:3.25", "wget", "-qO-", "-T", "15", "http://example.com"]);
+            assert!(out.ok() && out.stdout.contains("<html"), "outbound on the default bridge: {}", out.problem());
+            assert_eq!(docker(&["inspect", "-f", "{{.State.Running}}", "keep"]).stdout.trim(), "true");
+            assert!(docker(&["network", "rm", "n2"]).ok());
+
+            let t = script(&["trim"], LONG);
+            println!("trim: {} {}", t.stdout.trim(), t.stderr.trim());
+
+            // Reset.
+            save_settings("{}").unwrap();
+            assert_eq!(restart_with(None, &|_| {}), Outcome::Applied { pool: None });
+            assert_eq!(status().config_custom, Some(false));
+            assert_eq!(mirrors().trim(), "[]");
+        }));
+        if let Some(mut c) = keep.take() {
+            let _ = stop();
+            drop(c.stdin.take());
+            let _ = c.wait();
+        }
+        remove().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    /// Live, Windows with UAC: compacts a throwaway VHDX (diskpart makes it). Press Yes at the prompt.
+    /// `cargo test live_compact -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_compact() {
+        let dir = std::env::temp_dir().join(format!("pierside-compact-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        set_dir(dir.clone());
+        let v = dir.join("t.vhdx");
+        let make = dir.join("make.txt");
+        std::fs::write(&make, format!("create vdisk file=\"{}\" maximum=64 type=expandable\n", v.display())).unwrap();
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-Command", &format!("Start-Process diskpart -ArgumentList '/s','\"{}\"' -Verb RunAs -Wait", make.display())]);
+        println!("{:?}", docker::run_program(c, Duration::from_secs(120)).problem());
+        assert!(v.exists(), "diskpart made the test disk");
+        assert!(wait_released(&v, Duration::from_secs(5)));
+        let r = compact_disk(&v);
+        println!("{r:?}");
+        assert!(r.is_ok() || r == Err(CompactError::Refused));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

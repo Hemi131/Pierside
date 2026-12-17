@@ -18,6 +18,7 @@ from fastapi import APIRouter, WebSocket
 from app.services import imageupdates, registry
 from app.services.docker_client import get_docker
 from app.services.engines import engines
+from app.services.forwards import forwards
 from app.services.notifications import notifications
 from app.services.recreate import SWARM_TASK_LABEL, RecreateError, recreate
 from app.ws.common import accept_authorized
@@ -81,7 +82,7 @@ async def ws_update(ws: WebSocket):
 
     async def replace() -> str:
         try:
-            new_id = await recreate(docker, info)
+            new_id = await recreate(docker, info, on_created=lambda old, new: forwards.retarget(engine_id, old, new))
         except (RecreateError, aiodocker.DockerError) as e:
             message = str(e) if isinstance(e, RecreateError) else str(e.message)
             _record(engine_id, name, ref, None, message)

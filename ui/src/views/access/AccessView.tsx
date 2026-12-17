@@ -195,7 +195,7 @@ const ACTION_GROUPS: { title: string; note?: string; actions: ActionInfo[] }[] =
       { key: "logs", label: "Read logs", help: "Recent log lines of containers and whole Compose projects." },
       { key: "inspect", label: "See configuration and state", help: "Image, command, ports, mounts, networks, labels, the names of environment variables; live stats, processes, health checks, changed files." },
       { key: "control", label: "Start, stop, restart", help: "Also pause, resume and kill; containers and whole Compose projects.", risky: true },
-      { key: "manage", label: "Create, rename, delete", help: "Run new containers from images, recreate, rename and delete containers.", risky: true },
+      { key: "manage", label: "Create, rename, delete", help: "Run new containers from images, edit their settings, recreate, rename and delete containers.", risky: true },
       { key: "compose", label: "Compose up and down", help: "Read a project's Compose files and resolved configuration, bring it up or down. SSH engines only.", risky: true },
       {
         key: "exec",
