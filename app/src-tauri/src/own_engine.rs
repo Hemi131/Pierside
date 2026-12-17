@@ -1395,6 +1395,7 @@ Trvalé trasy:
     }
 
     /// The pipe's access rules as SDDL (D:…). Opening it connects as a client: one relay comes and goes.
+    #[cfg(windows)]
     fn pipe_dacl() -> String {
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
@@ -1422,6 +1423,7 @@ Trvalé trasy:
     /// (make.ps1 engine-rootfs), PIERSIDE_TEST_CLI = the unpacked docker CLI download (make.ps1
     /// engine-cli, then tar -xzf). The CLI's config goes to a temp folder (DOCKER_CONFIG).
     /// `cargo test live_cli_pipe -- --ignored --nocapture --test-threads 1`
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn live_cli_pipe() {
