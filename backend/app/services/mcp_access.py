@@ -824,6 +824,7 @@ class EngineClients:
                 cfg = engines.registry.engines.get(engine_id)
                 if cfg is None:
                     raise EngineError("The engine this connection was set up for no longer exists in Pierside")
+                engines.credentials(cfg)  # signed out: NeedsSignIn now, without a tunnel or a login attempt
                 tunnel = Tunnel(cfg)
                 # Separate from the UI's tunnel, and from a retired one of this pool still held by work
                 # (its stop() unlinks its own socket file, which mustn't be the new tunnel's).
@@ -857,6 +858,13 @@ class EngineClients:
             ssh.close()
             raise EngineError("The connection to the engine was closed; try again")
         return ssh
+
+    def reset_failure(self, engine_id: str) -> None:
+        """The user signed in to the engine: its tunnels here try again at once instead of answering
+        with their last failure."""
+        for conn in (self._open.get(engine_id), *(c for c in self._retired if c.engine_id == engine_id)):
+            if conn is not None and conn.tunnel is not None:
+                conn.tunnel.last_error, conn.tunnel.signed_out = None, False
 
     async def drop(self, engine_id: str) -> None:
         """Forget a connection that failed, so the next call reconnects. Work still running on it keeps

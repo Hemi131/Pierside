@@ -16,7 +16,7 @@ from app.services import downloads, fsbrowse, fswrite, helper, hostenv, volumeco
 from app.services.containers import PROJECT_LABEL
 from app.services.docker_client import get_docker, query_json
 from app.services.engine_client import close_engine, open_engine
-from app.services.engines import EngineError, engines
+from app.services.engines import EngineError, NeedsSignIn, engines
 from app.services.volumexfer import XferError
 
 router = APIRouter(prefix="/volumes", tags=["volumes"])
@@ -161,7 +161,10 @@ class CopyVolume(BaseModel):
 async def copy_volume(body: CopyVolume):
     """Stream a volume into a new or empty volume on this or another engine (background job)."""
     try:
+        engines.require_signed_in(body.target)
         return await volumecopy.start_copy(body.volume, body.target, body.name, body.stop, body.replace, body.size)
+    except NeedsSignIn:
+        raise  # main.py: 409 needsCredentials
     except EngineError as e:
         raise HTTPException(400, str(e))
     except XferError as e:
@@ -189,6 +192,8 @@ async def restore_volume(request: Request, volume: str, create: bool = False, re
         raise HTTPException(411, "Content-Length is required")
     try:
         docker, tunnel = await open_engine(engines.active_id, f"restore-{secrets.token_hex(4)}")
+    except NeedsSignIn:
+        raise  # main.py: 409 needsCredentials
     except EngineError as e:
         raise HTTPException(409, str(e))
     created = False
@@ -277,6 +282,8 @@ async def backup_volume(name: str, gzip: bool = True, stop: bool = False, engine
     `engine`: the one a backup link was issued for (else the active one)."""
     try:
         docker, tunnel = await open_engine(engine or engines.active_id, f"backup-{secrets.token_hex(4)}")
+    except NeedsSignIn:
+        raise  # main.py: 409 needsCredentials
     except EngineError as e:
         raise HTTPException(409, str(e))
     stack = AsyncExitStack()

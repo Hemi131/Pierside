@@ -1,11 +1,12 @@
 /**
  * About → Pierside's engine → Settings: the own engine's daemon.json (a form for the usual settings,
  * or the whole file as JSON), its address pool, compacting its disk, and WSL's memory / CPU limits
- * (shown only: .wslconfig applies to every WSL distro). The app does the work (own_engine.rs); when
+ * (shown only: .wslconfig applies to every WSL distro), and using it from a terminal (the docker context
+ * `pierside`, cli_context.rs; `CliContextPrompt` offers to switch to it once). The app does the work (own_engine.rs); when
  * it runs on this engine a restart or a compaction goes through the start screen, and
  * `OwnEngineResult` says how it ended once the UI is back.
  */
-import { lazy, ReactNode, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, ReactNode, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Box,
@@ -19,6 +20,7 @@ import {
   LinearProgress,
   Link,
   MenuItem,
+  Snackbar,
   Stack,
   Switch,
   Tab,
@@ -28,9 +30,9 @@ import {
 } from "@mui/material";
 import { api, openExternal } from "../api/ddclient";
 import { host } from "../host";
-import type { OwnEngineOutcome, OwnEngineSettings } from "../host/types";
+import type { CliContextStatus, OwnEngineOutcome, OwnEngineSettings } from "../host/types";
 import { useEngine } from "../hooks/useEngine";
-import { formatBytes } from "../utils/format";
+import { copyText, formatBytes } from "../utils/format";
 import { useFeedback } from "./Feedback";
 
 const CodeEditor = lazy(() => import("./CodeEditor").then((m) => ({ default: m.CodeEditor })));
@@ -133,13 +135,15 @@ export function OwnEngineSettingsDialog({ open, onClose }: { open: boolean; onCl
         <Tab label="Docker daemon" />
         <Tab label="Disk" />
         <Tab label="Resources" />
+        {host.cliContext && <Tab label="Terminal" />}
       </Tabs>
       <DialogContent sx={{ minHeight: 420 }}>
-        {loadError && <Alert severity="error">Couldn't read the engine's settings: {loadError}</Alert>}
-        {!s && !loadError && <LinearProgress sx={{ mt: 2 }} />}
+        {tab < 3 && loadError && <Alert severity="error">Couldn't read the engine's settings: {loadError}</Alert>}
+        {tab < 3 && !s && !loadError && <LinearProgress sx={{ mt: 2 }} />}
         {s && tab === 0 && <DaemonTab s={s} inUse={inUse} busy={busy} setBusy={setBusy} onClose={onClose} toast={toast} confirm={confirm} />}
         {s && tab === 1 && <DiskTab s={s} inUse={inUse} busy={busy} setBusy={setBusy} reload={load} toast={toast} confirm={confirm} />}
         {s && tab === 2 && <ResourcesTab s={s} toast={toast} />}
+        {tab === 3 && <TerminalTab inUse={inUse} toast={toast} />}
       </DialogContent>
       <DialogActions>
         <Button onClick={onClose} disabled={busy}>
@@ -560,6 +564,189 @@ function ResourcesTab({ s, toast }: { s: OwnEngineSettings; toast: Feedback["toa
         </Typography>
       )}
     </Stack>
+  );
+}
+
+const errorText = (e: unknown) => String((e as Error)?.message ?? e);
+
+/** The context's state, refreshed every few seconds while `active` (a download or a new context arrives in
+ *  the background). null: not known yet, or the app has no such command (an older app). */
+function useCliContext(active: boolean, everyMs: number) {
+  const [st, setSt] = useState<CliContextStatus | null>(null);
+  const refresh = useCallback(() => {
+    void host.cliContext
+      ?.status()
+      .then(setSt)
+      .catch(() => setSt(null));
+  }, []);
+  useEffect(() => {
+    if (!active || !host.cliContext) return;
+    refresh();
+    const t = window.setInterval(refresh, everyMs);
+    return () => window.clearInterval(t);
+  }, [active, everyMs, refresh]);
+  return [st, refresh] as const;
+}
+
+const PS = "docker --context pierside ps";
+
+function TerminalTab({ inUse, toast }: { inUse: boolean; toast: Feedback["toast"] }) {
+  const [st, refresh] = useCliContext(true, 3000);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const run = async (f: () => Promise<void>, done?: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await f();
+      if (done) toast("success", done);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+  if (!st) return <LinearProgress sx={{ mt: 2 }} />;
+  const d = st.download;
+  const code = (t: string) => (
+    <Box component="code" sx={{ fontFamily: "monospace", px: 0.5, bgcolor: "action.hover", borderRadius: 0.5 }}>
+      {t}
+    </Box>
+  );
+  return (
+    <Stack spacing={2} sx={{ mt: 1 }}>
+      <Typography variant="body2" color="text.secondary">
+        Your terminal can use this engine with the docker context {code("pierside")}, as Docker Desktop's CLI uses its own: {code(PS)}. It works while Pierside runs on this
+        engine (Pierside serves its connection, the named pipe pierside_engine); otherwise the docker command says it can't connect.
+      </Typography>
+      <FormControlLabel
+        control={<Switch checked={st.enabled} disabled={busy} onChange={(e) => void run(() => host.cliContext!.set(e.target.checked))} />}
+        label="Use Pierside's engine from the terminal (docker context pierside)"
+      />
+      {st.enabled && (
+        <>
+          {st.context === "ready" && (
+            <Alert
+              severity={st.pipe.state === "failed" ? "warning" : "success"}
+              action={
+                <Button color="inherit" size="small" onClick={() => void copyText(PS).then(() => toast("success", "Command copied", { keep: false }))}>
+                  Copy command
+                </Button>
+              }
+            >
+              The context is ready{st.current ? " and is your terminal's default" : ""}.{" "}
+              {st.pipe.state === "serving"
+                ? "Pierside serves it now."
+                : st.pipe.state === "failed"
+                  ? `But Pierside couldn't serve it: ${st.pipe.reason}`
+                  : inUse
+                    ? "Pierside serves it once the engine has started."
+                    : "Pierside serves it while it runs on this engine (it uses another one now)."}
+            </Alert>
+          )}
+          {st.context === "taken" && <Alert severity="warning">{st.detail}</Alert>}
+          {st.context === "error" && <Alert severity="error">The docker CLI couldn't read its contexts: {st.detail}</Alert>}
+          {st.context === "missing" && (
+            <Alert severity="info" action={<Button color="inherit" size="small" disabled={busy} onClick={() => void run(() => host.cliContext!.set(true), "The context pierside is ready")}>Make it now</Button>}>
+              The context is made once Pierside runs on this engine.
+            </Alert>
+          )}
+          {st.context === "ready" && !st.current && (
+            <Stack direction="row" spacing={2} alignItems="center">
+              <Typography variant="body2" color="text.secondary" sx={{ flex: 1 }}>
+                Make it your terminal's default, so plain {code("docker ps")} uses this engine ({code("docker context use pierside")}; {code("docker context use default")} goes back).
+              </Typography>
+              <Button variant="outlined" disabled={busy} onClick={() => void run(() => host.cliContext!.use(), "Your terminal's docker now uses Pierside's engine")}>
+                Make it the default
+              </Button>
+            </Stack>
+          )}
+          {st.dockerHost && <Alert severity="info">DOCKER_HOST is set in Pierside's environment: it wins over every docker context, in terminals that have it too.</Alert>}
+        </>
+      )}
+      <Box>
+        <Typography variant="subtitle2">The docker command</Typography>
+        <Typography variant="body2" color="text.secondary">
+          {st.ownCli
+            ? `Your own: ${st.cli}.`
+            : d.state === "installed"
+              ? `Pierside's (${d.version ? `version ${d.version}, ` : ""}with Compose and Buildx), on your PATH: open a new terminal to use it.`
+              : "This computer has no docker command of its own. Pierside downloads one (the Docker CLI with Compose and Buildx) when it runs on this engine, and puts it on your PATH."}
+        </Typography>
+        {d.state === "downloading" && (
+          <Box sx={{ mt: 1 }}>
+            <LinearProgress variant={d.fraction !== null ? "determinate" : "indeterminate"} value={(d.fraction ?? 0) * 100} />
+            <Typography variant="caption" color="text.secondary">
+              Downloading the docker CLI{d.detail ? `: ${d.detail}` : "…"}
+            </Typography>
+          </Box>
+        )}
+        {d.state === "failed" && (
+          <Alert severity="error" sx={{ mt: 1 }} action={<Button color="inherit" size="small" disabled={busy} onClick={() => void run(() => host.cliContext!.download())}>Try again</Button>}>
+            The docker CLI couldn't be downloaded: {d.reason}
+          </Alert>
+        )}
+        {d.state === "absent" && !st.ownCli && d.available && (
+          <Button sx={{ mt: 1 }} variant="outlined" size="small" disabled={busy} onClick={() => void run(() => host.cliContext!.download(), "The docker CLI is installed: open a new terminal to use it")}>
+            Download now{d.bytes ? ` (about ${formatBytes(d.bytes)})` : ""}
+          </Button>
+        )}
+      </Box>
+      {error && <Alert severity="error">{error}</Alert>}
+      {busy && <LinearProgress />}
+    </Stack>
+  );
+}
+
+/** Once the context is ready and served, offers once to make it the terminal's default (never done
+ *  without asking). Layout; only in Pierside's app on its own engine. */
+export function CliContextPrompt() {
+  // Only while the app runs on its own engine: elsewhere the pipe isn't served (and nothing to ask).
+  const [hidden, setHidden] = useState(true);
+  useEffect(() => {
+    void host.dockerPrefix?.().then((p) => setHidden(!(p[0] === "wsl.exe" && p[2] === "pierside-engine")));
+  }, []);
+  const [st] = useCliContext(!hidden, 15000);
+  const [error, setError] = useState<string | null>(null);
+  const { toast } = useFeedback();
+  const show = !!st && !hidden && st.enabled && st.context === "ready" && st.pipe.state === "serving" && !st.current && !st.offered && !st.dockerHost;
+  const answer = (f: () => Promise<void>, done?: string) => {
+    setError(null);
+    f().then(
+      () => {
+        setHidden(true);
+        if (done) toast("success", done);
+      },
+      (e) => setError(errorText(e)),
+    );
+  };
+  return (
+    <Snackbar open={show} anchorOrigin={{ vertical: "bottom", horizontal: "left" }}>
+      <Alert
+        severity="info"
+        variant="outlined"
+        sx={{ bgcolor: "background.paper", maxWidth: 520 }}
+        action={
+          <Stack direction="row" spacing={1}>
+            <Button color="inherit" size="small" onClick={() => answer(() => host.cliContext!.use(), "Your terminal's docker now uses Pierside's engine")}>
+              Switch now
+            </Button>
+            <Button color="inherit" size="small" onClick={() => answer(() => host.cliContext!.answered())}>
+              Not now
+            </Button>
+          </Stack>
+        }
+      >
+        Your terminal can use Pierside's engine: {st?.ownCli ? "" : "Pierside installed the docker command, and "}the docker context <b>pierside</b> is ready. Make it the
+        terminal's default (docker context use pierside)? It works while Pierside runs on its engine; About → Pierside's engine → Settings → Terminal has it later.
+        {error && (
+          <Typography variant="body2" color="error" sx={{ mt: 1 }}>
+            {error}
+          </Typography>
+        )}
+      </Alert>
+    </Snackbar>
   );
 }
 

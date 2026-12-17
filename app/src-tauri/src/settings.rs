@@ -31,11 +31,27 @@ pub struct Settings {
     /// opens with it, so the start screen and the frame match the UI before it has loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// The docker context `pierside` and its named pipe (cli_context.rs, cli_pipe.rs), so terminals
+    /// can use Pierside's own engine.
+    #[serde(default = "yes", rename = "cliContext")]
+    pub cli_context: bool,
+    /// The one-time prompt to make it the terminal's current context was answered (either way).
+    #[serde(default, rename = "cliContextOffered", skip_serializing_if = "std::ops::Not::not")]
+    pub cli_context_offered: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { context: None, wsl: None, own_engine: false, start_minimized: true, started_once: None, theme: None }
+        Settings {
+            context: None,
+            wsl: None,
+            own_engine: false,
+            start_minimized: true,
+            started_once: None,
+            theme: None,
+            cli_context: true,
+            cli_context_offered: false,
+        }
     }
 }
 
@@ -216,7 +232,8 @@ pub fn contexts(dk: Option<&Path>, first_start: bool, send: &(dyn Fn(ContextsPar
         chosen_wsl,
         chosen_own,
         docker_host: docker::docker_host(),
-        no_cli: dk.is_none(),
+        // The bundled CLI doesn't count: no CLI of the user's own still preselects the own engine.
+        no_cli: dk.is_none() || docker::find_own().is_none(),
         first_start,
         wsl_possible,
     }));
@@ -234,7 +251,10 @@ pub fn contexts(dk: Option<&Path>, first_start: bool, send: &(dyn Fn(ContextsPar
         let items = match dk {
             Some(dk) => {
                 let out = docker::run_cli_default(dk, &["context", "ls", "--format", "{{json .}}"], Duration::from_secs(20));
-                let items = parse_contexts(&out.stdout);
+                // Pierside's own `pierside` context is the own engine, listed as that (using it as a
+                // context would reach the engine through the app's own pipe).
+                let mut items = parse_contexts(&out.stdout);
+                items.retain(|c| !crate::cli_context::is_our_endpoint(&c.endpoint));
                 send(ContextsPart::Docker(DockerPart { items: items.clone(), error: (!out.ok()).then(|| out.problem()) }));
                 items
             }
@@ -291,8 +311,10 @@ not json"#;
         let dir = std::env::temp_dir().join(format!("pierside-settings-test-{}", std::process::id()));
         assert_eq!(load(&dir).context, None, "missing file");
         assert!(load(&dir).start_minimized, "missing file");
-        save(&dir, &Settings { context: Some("desktop-linux".into()), wsl: None, own_engine: false, start_minimized: false, started_once: None, theme: Some("dark".into()) }).unwrap();
+        assert!(load(&dir).cli_context, "the terminal's context: on by default");
+        save(&dir, &Settings { context: Some("desktop-linux".into()), start_minimized: false, theme: Some("dark".into()), cli_context: false, ..Settings::default() }).unwrap();
         assert!(!load(&dir).start_minimized);
+        assert!(!load(&dir).cli_context);
         assert_eq!(load(&dir).theme.as_deref(), Some("dark"));
         assert_eq!(load(&dir).context.as_deref(), Some("desktop-linux"));
         assert_eq!(load(&dir).choice(), Choice::Context(Some("desktop-linux".into())));

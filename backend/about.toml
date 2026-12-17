@@ -8,3 +8,12 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
 workarounds = ["ring"]
+
+# bcrypt's own crate (publish = false, in src/_bcrypt) declares no licence; the package is Apache-2.0, its
+# LICENSE at the sdist's root (the checksum fails the build when it changes).
+[bcrypt-rust.clarify]
+license = "Apache-2.0"
+[[bcrypt-rust.clarify.files]]
+path = "../../LICENSE"
+license = "Apache-2.0"
+checksum = "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"

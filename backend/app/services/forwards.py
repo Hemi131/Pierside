@@ -30,7 +30,7 @@ from urllib.parse import quote
 
 import aiodocker
 
-from app.services.engines import DATA_DIR, LOCAL_ID, LOCAL_URL, EngineError, docker_get_via, engines, key_path, ssh_connect
+from app.services.engines import DATA_DIR, LOCAL_ID, LOCAL_URL, EngineError, NeedsSignIn, docker_get_via, engines
 from app.services.store import keep_unreadable, write_json
 
 log = logging.getLogger("pierside.forwards")
@@ -220,16 +220,29 @@ class Forwards:
             cfg = engines.registry.engines.get(engine_id)
             if cfg is None:
                 raise ForwardError("That SSH engine was removed")
-            key_text = None
-            if cfg.hasKey:
-                with open(key_path(cfg.id), encoding="utf-8") as fh:
-                    key_text = fh.read()
             try:
-                conn = await ssh_connect(cfg.host, cfg.port, cfg.user, key_text=key_text, passphrase=cfg.passphrase, password=cfg.password, host_key=cfg.hostKey)
+                conn = await engines.connect(cfg)
+            except NeedsSignIn as e:
+                raise ForwardError(signed_out_text(cfg.name)) from e
             except EngineError as e:
                 raise ForwardError(str(e)) from e
             self._ssh[engine_id] = conn
             return conn
+
+    def reset_ssh(self, engine_id: str) -> None:
+        """New credentials for the engine: forget a connection that is gone, so the next one logs in anew."""
+        conn = self._ssh.get(engine_id)
+        if conn is not None and conn.is_closed():  # type: ignore[attr-defined]
+            self._ssh.pop(engine_id, None)
+        for fid, f in self.items.items():
+            if f["kind"] == "remote" and f["remote"]["engineId"] == engine_id and (self.status.get(fid) or "").startswith("Signed out"):
+                self.status[fid] = ""
+
+    async def drop_ssh(self, engine_id: str) -> None:
+        """The engine's credentials were forgotten: close its SSH connection."""
+        conn = self._ssh.pop(engine_id, None)
+        if conn is not None:
+            conn.close()  # type: ignore[attr-defined]
 
     async def _start_relay(self, f: dict) -> int:
         old = self._relays.pop(f["id"], None)
@@ -253,7 +266,8 @@ class Forwards:
                 r2, w2 = await conn.open_connection(host, port)  # type: ignore[attr-defined]
                 self.status[f["id"]] = ""
             except Exception as e:
-                self.status[f["id"]] = f"Can't reach {host}:{port} on the server: {e}"
+                signed_out = isinstance(e, ForwardError) and str(e).startswith("Signed out")
+                self.status[f["id"]] = str(e) if signed_out else f"Can't reach {host}:{port} on the server: {e}"
                 writer.close()
                 return
 
@@ -325,6 +339,10 @@ class Forwards:
         async def look() -> tuple[str, int] | None:
             return await self._remote_target(await self._ssh_conn(f["remote"]["engineId"]), f)
 
+        if engines.needs_sign_in(f["remote"]["engineId"]):  # never a login attempt from here
+            cfg = engines.registry.engines.get(f["remote"]["engineId"])
+            self.status[fid] = signed_out_text(cfg.name if cfg else f["remote"]["engineId"])
+            return
         try:
             target = await asyncio.wait_for(look(), 30)
         except Exception as e:
@@ -444,6 +462,10 @@ class Forwards:
         conn = self._ssh.pop(engine_id, None)
         if conn is not None:
             conn.close()  # type: ignore[attr-defined]
+
+
+def signed_out_text(engine_name: str) -> str:
+    return f"Signed out: sign in to {engine_name} to use this forward."
 
 
 def remote_endpoint(container: dict, target_port: int) -> tuple[str, int]:

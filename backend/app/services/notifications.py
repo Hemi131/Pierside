@@ -43,6 +43,7 @@ ALERT_TITLES = {
     "service": "Swarm service keeps failing",
     "engine-down": "Engine can't be reached",
     "engine-up": "Engine is back",
+    "engine-signed-out": "Not watching this engine",
     "server-memory": "Server memory almost full",
     "server-swap": "Server is swapping",
     "server-load": "Server under high load",
@@ -253,6 +254,8 @@ class Notifications:
                 if i.get("key") == f"alert:{mute}:engine-down" and not i.get("read"):
                     i["read"] = True
         key = f"alert:{mute}" + (f":{kind}" if kind.startswith("engine-") else "")
+        if kind == "engine-signed-out":  # one per engine; a sign-in marks it read (mark_key_read)
+            key = f"signin:{engine_id}"
         return self.add(
             "alert", severity, ALERT_TITLES.get(kind, "Alert"), problem.get("message") or "",
             engine_id=engine_id, engine_name_=engine_name_, link=_alert_link(engine_id, problem), key=key,
@@ -279,6 +282,17 @@ class Notifications:
         for i in self.items:
             if (all_ or i["id"] in wanted or (i.get("ref") and i["ref"] in wanted_refs)) and bool(i.get("read")) != read:
                 i["read"] = read
+                n += 1
+        if n:
+            self._changed()
+        return n
+
+    def mark_key_read(self, key: str) -> int:
+        """Mark the unread entries with this key read (e.g. an engine's "signed out" once it is signed in)."""
+        n = 0
+        for i in self.items:
+            if i.get("key") == key and not i.get("read"):
+                i["read"] = True
                 n += 1
         if n:
             self._changed()

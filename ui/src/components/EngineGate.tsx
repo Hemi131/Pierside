@@ -1,8 +1,9 @@
 import { ReactNode } from "react";
 import { Box, Button, CircularProgress, Stack, Typography } from "@mui/material";
 import { navigate } from "../hooks/useRoute";
-import { activateEngine } from "../views/engines/engineApi";
+import { activateEngine, isSignedOut, requestSignIn } from "../views/engines/engineApi";
 import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
+import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
 import { useEngine } from "../hooks/useEngine";
 import { EmptyState } from "./common";
 
@@ -25,6 +26,28 @@ export function EngineGate({ children }: { children: ReactNode }) {
             </Button>
           )}
           <Button variant={remote ? "outlined" : "contained"} onClick={() => navigate("engines")}>
+            Manage engines
+          </Button>
+        </Stack>
+      </EmptyState>
+    );
+  }
+  if (engine && !engine.ok && containers === null && engine.engine?.type === "ssh" && isSignedOut(engine.engine.signIn)) {
+    // Nothing to log in with (a password kept only until a restart, imported without it) or refused:
+    // Pierside doesn't try by itself, so the user signs in (the dialog reloads the page once connected).
+    return (
+      <EmptyState icon={<LockOutlinedIcon color="warning" sx={{ fontSize: 48 }} />} title={`Signed out of ${engine.engine.name}`}>
+        <Typography variant="body1" sx={{ mb: 2 }}>
+          {engine.error}
+        </Typography>
+        <Stack direction="row" spacing={1} justifyContent="center">
+          <Button variant="contained" onClick={() => void requestSignIn(engine.engine!.id)}>
+            Sign in…
+          </Button>
+          <Button variant="outlined" onClick={() => void activateEngine("local").catch((e) => window.alert((e as Error).message))}>
+            Switch to local engine
+          </Button>
+          <Button variant="outlined" onClick={() => navigate("engines")}>
             Manage engines
           </Button>
         </Stack>

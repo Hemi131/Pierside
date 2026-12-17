@@ -10,7 +10,7 @@ from app.services import hostenv, imagecopy, registry, remotecli
 from app.services.conflicts import docker_message, safe_start
 from app.services.containers import PROJECT_LABEL
 from app.services.docker_client import get_docker, query_json
-from app.services.engines import EngineError, engines
+from app.services.engines import EngineError, NeedsSignIn, engines
 from app.services.helper import HELPER_LABEL
 from app.services.notifications import notifications
 
@@ -83,7 +83,10 @@ class CopyImage(BaseModel):
 async def copy_image(body: CopyImage):
     """Stream `docker save` from the active engine into `docker load` on another engine (background job)."""
     try:
+        engines.require_signed_in(body.target)
         return await imagecopy.start_copy(body.image, body.target)
+    except NeedsSignIn:
+        raise  # main.py: 409 needsCredentials
     except EngineError as e:
         raise HTTPException(400, str(e))
 

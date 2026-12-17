@@ -94,7 +94,7 @@ You don't need to install Docker first. Pierside sets up a Docker engine of its 
 - Windows 10 version 22H2 or Windows 11, with current updates. Any edition works, Home included.
 - **Hyper-V is not needed.** The engine runs in WSL 2 (Windows Subsystem for Linux), which uses Windows' *Virtual Machine Platform*. Pierside can switch that on for you.
 - **Virtualization switched on in the computer's firmware.** To check, open **Task Manager → Performance → CPU** and look for **Virtualization: Enabled**. If it says *Disabled*, switch it on in the BIOS / UEFI settings, where it is usually called *Intel Virtualization Technology* (VT-x), *AMD-V* or *SVM*; see [Microsoft's guide](https://aka.ms/enablevirtualization). Most computers from the last ten years have it on already.
-- About 110 MB to download, plus disk space for the images you use.
+- About 110 MB to download (about 50 MB more for the `docker` command, if your computer has none), plus disk space for the images you use.
 
 **Steps:**
 
@@ -103,7 +103,7 @@ You don't need to install Docker first. Pierside sets up a Docker engine of its 
 3. If its line says WSL isn't installed, click **Install WSL…** and allow it when Windows asks. When Windows needs a restart, restart it, then open Pierside again; **Pierside's engine** is still selected.
 4. Click **Use this engine**. Pierside downloads its engine, starts it and opens its window. Next time this takes a few seconds.
 
-**Your first container:** in **Images**, click **Pull** and enter `nginx`, then **Run** it with a port such as `8080`. In **Containers**, click the port to open the page in your browser. The **Terminal** at the bottom of Pierside's window is a Docker console where `docker` commands work. In Windows' own terminal, use them through WSL: `wsl -d pierside-engine docker ps`.
+**Your first container:** in **Images**, click **Pull** and enter `nginx`, then **Run** it with a port such as `8080`. In **Containers**, click the port to open the page in your browser. The **Terminal** at the bottom of Pierside's window is a Docker console where `docker` commands work. In Windows' own terminal they work too, as `docker --context pierside ps`, or as a plain `docker ps` once you let Pierside switch your terminal to its engine (see [From your terminal](#from-your-terminal)).
 
 If your organization manages the computer, WSL may be switched off by its policy; the engine's line then says so (see below).
 
@@ -117,15 +117,7 @@ On Windows, Pierside can bring its own Docker engine: a small WSL 2 distro calle
 - **Updates** come with the app: when a new app version brings a new engine version, the next start downloads it and updates the engine in place. Containers, images and volumes stay.
 - **About → Pierside's engine** shows its version, how much disk it uses and whether its network rules are in place. **Settings…** changes the engine's Docker settings, its address range and its disk (see [Engine settings](#engine-settings)). **Remove…** deletes the engine with all its containers, images and volumes. Pierside's own settings live on the engine too (the volume `pierside-app-data`: SSH engines and their keys, AI access connections, scan results), so they go with it; the backends on your other engines keep theirs.
 - **Compose, the Docker console and the AI access command** use the engine's own `docker` command (through `wsl.exe -d pierside-engine`), as with [Docker Engine in WSL](#docker-engine-in-wsl). Files on your Windows drives appear in it under `/mnt/c/…`.
-
-#### Engine settings
-
-**About → Pierside's engine → Settings…** has three tabs. When Pierside runs on the engine, applying a change restarts the engine: its containers stop and start again by their restart policies, and Pierside shows its start screen until the engine is back, then says how it went. When Pierside uses another engine, changes are saved and apply the next time the engine starts.
-
-- **Docker daemon:** the engine's own `daemon.json`. The form covers registry mirrors (used for Docker Hub images only), insecure registries (a host with its port, or a network such as `10.0.0.0/8`), the log driver, and the size and number of log files kept. A new log driver or log limit applies to containers created afterwards. **Edit as JSON** shows the whole file for any other Docker setting. Pierside and then Docker check the settings before anything restarts. If the engine still doesn't start with them, the settings before are put back and Pierside tells you why. **Reset to defaults** empties the file. Pierside sets a few settings itself, because the engine's network rules depend on them, so they can't be in the file: `iptables`, `ip6tables`, `bridge`, `bip`, `fixed-cidr`, `default-address-pools`, `labels`, `shutdown-timeout`, `hosts` and `pidfile`. The file survives engine updates.
-- **Address pool:** the range the engine's networks get their addresses from, a private `a.b.0.0/16`. Change it when it clashes with a network you need, such as a VPN that came later. Pierside refuses a range your computer already reaches. It changes the range only while the engine runs and has no networks of its own besides `bridge`, `host` and `none`, because existing networks keep their old addresses; remove them first. Containers on the default network get new addresses when they start.
-- **Disk:** how large the engine's disk is on Windows and how much of it the engine uses. **Compact…** gives the free space back to Windows. It can clear the build cache and remove untagged images and stopped containers first (while Pierside uses the engine). Then it stops the engine and runs Windows' own `diskpart` on the disk, which needs administrator rights, so Windows asks for permission. Compacting a large disk can take a few minutes. If WSL still has the disk open, nothing is compacted and Pierside says so; **Shut down WSL first** then helps, but it also stops every other WSL distro, Docker Desktop's and Rancher Desktop's included, with their containers.
-- **Resources:** the memory, processors and swap the engine has. WSL sets these for all its distros together, in the `[wsl2]` section of `%USERPROFILE%\.wslconfig`, so Pierside shows them and doesn't change them. **Open .wslconfig** opens the file in Notepad; without the file, the tab says how to create one. A change takes effect after `wsl --shutdown`, which stops every WSL distro.
+- **Your own terminal** can use the engine too, as Docker Desktop's: `docker --context pierside ps` (see [From your terminal](#from-your-terminal)).
 
 **If WSL isn't installed** or not ready, the engine's line says why. When Microsoft's own setup can fix it, **Install WSL…** runs `wsl --install --no-distribution` (Windows asks for permission first). Windows may then need a restart: do it when it suits you, Pierside never restarts your computer. If virtualization is switched off in the computer's firmware (BIOS / UEFI), or your organization's policy turns WSL off, the line explains that and links to Microsoft's help; Pierside can't change either.
 
@@ -137,6 +129,30 @@ On Windows, Pierside can bring its own Docker engine: a small WSL 2 distro calle
 - IPv6 is off, and `--icc=false` on a network has no effect.
 - **Swarm**: Pierside creates the Swarm with data path port 4790, because UDP port 4789 is often already taken in WSL. With `docker swarm init` of your own, add `--data-path-port 4790`.
 - WSL's memory limit (`memory=` in `%USERPROFILE%\.wslconfig`) applies to all WSL distros together. Pierside doesn't change that file; **Settings → Resources** shows what it sets.
+
+#### Engine settings
+
+**About → Pierside's engine → Settings…** has four tabs (the fourth, **Terminal**, is described in [From your terminal](#from-your-terminal)). When Pierside runs on the engine, applying a change restarts the engine: its containers stop and start again by their restart policies, and Pierside shows its start screen until the engine is back, then says how it went. When Pierside uses another engine, changes are saved and apply the next time the engine starts.
+
+- **Docker daemon:** the engine's own `daemon.json`. The form covers registry mirrors (used for Docker Hub images only), insecure registries (a host with its port, or a network such as `10.0.0.0/8`), the log driver, and the size and number of log files kept. A new log driver or log limit applies to containers created afterwards. **Edit as JSON** shows the whole file for any other Docker setting. Pierside and then Docker check the settings before anything restarts. If the engine still doesn't start with them, the settings before are put back and Pierside tells you why. **Reset to defaults** empties the file. Pierside sets a few settings itself, because the engine's network rules depend on them, so they can't be in the file: `iptables`, `ip6tables`, `bridge`, `bip`, `fixed-cidr`, `default-address-pools`, `labels`, `shutdown-timeout`, `hosts` and `pidfile`. The file survives engine updates.
+- **Address pool:** the range the engine's networks get their addresses from, a private `a.b.0.0/16`. Change it when it clashes with a network you need, such as a VPN that came later. Pierside refuses a range your computer already reaches. It changes the range only while the engine runs and has no networks of its own besides `bridge`, `host` and `none`, because existing networks keep their old addresses; remove them first. Containers on the default network get new addresses when they start.
+- **Disk:** how large the engine's disk is on Windows and how much of it the engine uses. **Compact…** gives the free space back to Windows. It can clear the build cache and remove untagged images and stopped containers first (while Pierside uses the engine). Then it stops the engine and runs Windows' own `diskpart` on the disk, which needs administrator rights, so Windows asks for permission. Compacting a large disk can take a few minutes. If WSL still has the disk open, nothing is compacted and Pierside says so; **Shut down WSL first** then helps, but it also stops every other WSL distro, Docker Desktop's and Rancher Desktop's included, with their containers.
+- **Resources:** the memory, processors and swap the engine has. WSL sets these for all its distros together, in the `[wsl2]` section of `%USERPROFILE%\.wslconfig`, so Pierside shows them and doesn't change them. **Open .wslconfig** opens the file in Notepad; without the file, the tab says how to create one. A change takes effect after `wsl --shutdown`, which stops every WSL distro.
+
+#### From your terminal
+
+While Pierside runs on its own engine, the `docker` command in any terminal can use the engine too, through the docker context `pierside`:
+
+```
+docker --context pierside ps
+docker --context pierside compose up -d
+```
+
+- **Pierside sets this up by itself** the first time it runs on the engine: it creates the context `pierside` and serves the engine's connection on the named pipe `\\.\pipe\pierside_engine`, which only your Windows user can open. It never changes your terminal's current context on its own: it asks once, with **Switch now** (runs `docker context use pierside`, so a plain `docker ps` uses the engine) or **Not now**. `docker context use default` goes back.
+- **Without a `docker` command on Windows**, Pierside downloads the Docker CLI with Compose and Buildx (about 50 MB, from the same GitHub release as the app, the same versions as in the engine, checked against a checksum the app carries) into `%LOCALAPPDATA%\dev.pierside.desktop\docker-cli` and adds that folder to the end of your user `PATH`; open a new terminal to use it. Compose and Buildx are registered in `%USERPROFILE%\.docker\config.json` (`cliPluginsExtraDirs`) only while no other Compose is installed, so a Docker Desktop or Rancher Desktop you install later keeps its own. When a new app version brings a new engine, the CLI is updated with it. A `docker` you already have is used as it is.
+- **It works only while Pierside runs on its own engine.** When Pierside is closed or uses another engine, `docker --context pierside …` says it can't connect, like Docker Desktop's context while Docker Desktop isn't running. If your terminal's current context is `pierside`, Pierside's own start still finds its engine.
+- **`DOCKER_HOST`**, when set, wins over every context: the terminal then ignores `pierside`.
+- **Settings → Terminal** shows all of this and switches it off: that removes the context (only if it is still Pierside's; a context of yours called `pierside` is never touched) and stops serving the pipe. A downloaded CLI stays until you uninstall Pierside.
 
 ### Docker Engine in WSL
 
@@ -163,7 +179,7 @@ When a newer release exists, the footer shows **Update available**. In **About**
 
 ## Uninstalling
 
-- **Windows:** **Settings → Apps → Installed apps → Pierside → Uninstall**. This also removes the start at sign-in. If Pierside's own engine is installed, the uninstaller asks whether to remove it too, with all its containers, images and volumes (with **Delete the application data** ticked, it is removed without asking). An update never removes it. To remove it later: `wsl --unregister pierside-engine`.
+- **Windows:** **Settings → Apps → Installed apps → Pierside → Uninstall**. This also removes the start at sign-in. If Pierside's own engine is installed, the uninstaller asks whether to remove it too, with all its containers, images and volumes (with **Delete the application data** ticked, it is removed without asking). An update never removes it. To remove it later: `wsl --unregister pierside-engine`. Uninstalling also removes the docker context `pierside`, the Docker CLI Pierside downloaded and its entries in your `PATH` and `.docker\config.json`; an update keeps them.
 - **AppImage:** delete the file.
 - **.deb:** `sudo apt remove pierside`.
 

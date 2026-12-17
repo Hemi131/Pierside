@@ -54,6 +54,11 @@ import CloseFullscreenIcon from "@mui/icons-material/CloseFullscreen";
 import EditLocationAltOutlinedIcon from "@mui/icons-material/EditLocationAltOutlined";
 import SearchIcon from "@mui/icons-material/Search";
 import DifferenceOutlinedIcon from "@mui/icons-material/DifferenceOutlined";
+import MoreVertIcon from "@mui/icons-material/MoreVert";
+import EditOffOutlinedIcon from "@mui/icons-material/EditOffOutlined";
+import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
+import CheckIcon from "@mui/icons-material/Check";
+import { useElementWidth } from "../hooks/useElementWidth";
 
 export interface FsEntry {
   name: string;
@@ -219,7 +224,19 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
   const [languageChoice, setLanguageChoice] = useState<{ path: string; id: LanguageId } | null>(null);
   const [languageMenu, setLanguageMenu] = useState<HTMLElement | null>(null);
   const [panelWidth, setPanelWidth] = usePersistentState<number | null>("files.previewWidth", null);
-  const container = useRef<HTMLDivElement>(null);
+  const container = useRef<HTMLDivElement | null>(null);
+  // Narrow layouts are decided by the widths of the browser's own boxes (it sits in tabs and dialogs).
+  const [measureBox, boxWidth] = useElementWidth<HTMLDivElement>();
+  const containerRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      container.current = el;
+      measureBox(el);
+    },
+    [measureBox],
+  );
+  const [listRef, listWidth] = useElementWidth<HTMLDivElement>();
+  const [headerRef, headerWidth] = useElementWidth<HTMLDivElement>();
+  const [moreMenu, setMoreMenu] = useState<HTMLElement | null>(null);
   const [saving, setSaving] = useState(false);
   // One setting for preview and editor, so long lines look the same in both.
   const [wrap, setWrap] = usePersistentState("files.wrapLines", true);
@@ -323,15 +340,29 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
     setDraft(shown);
   };
 
-  // Esc leaves the maximized view, unless the editor used the key (e.g. to close its search bar).
+  // Below this width of its own box the preview opens as a drawer over the list instead of beside it.
+  const narrow = boxWidth !== null && boxWidth < 900;
+  const drawer = narrow && !!selected && !maximized;
+  // The list's columns that make way in a narrow list (Modified first, then Mode).
+  const hideModified = listWidth !== null && listWidth < 620;
+  const hideMode = listWidth !== null && listWidth < 500;
+  // The preview header in steps: labelled buttons, then icons, then the extras in one menu.
+  const compactHeader = headerWidth !== null && headerWidth < 520;
+  const tinyHeader = headerWidth !== null && headerWidth < 400;
+
+  // Esc leaves the maximized view, or closes the drawer, unless the editor used the key (e.g. to close its
+  // search bar). Closing goes through closePreview, so an unsaved edit still asks.
+  const closeRef = useRef<() => Promise<void>>(async () => undefined);
   useEffect(() => {
-    if (!maximized) return;
+    if (!maximized && !drawer) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) setMaximized(false);
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (maximized) setMaximized(false);
+      else void closeRef.current();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [maximized]);
+  }, [maximized, drawer]);
 
   // Drag the divider between the list and the preview/editor.
   const startPanelResize = (e: ReactMouseEvent) => {
@@ -399,6 +430,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
     setSelected(null);
     setMaximized(false);
   };
+  closeRef.current = closePreview;
 
   const uploadFiles = async (files: File[]) => {
     const w = fs.write;
@@ -540,10 +572,67 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
   };
 
   const crumbs = path.split("/").filter(Boolean);
+  const narrowToolbar = listWidth !== null && listWidth < 600;
+  const findField = (
+    <TextField
+      size="small"
+      value={find}
+      onChange={(e) => {
+        setFind(e.target.value);
+        setFound(null);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") searchBelow();
+        else if (e.key === "Escape" && find) {
+          e.stopPropagation();
+          setFind("");
+          setFound(null);
+        }
+      }}
+      placeholder="Find by name"
+      InputProps={{
+        startAdornment: <SearchIcon sx={{ fontSize: 16, mr: 0.5, color: "text.secondary" }} />,
+        endAdornment: find ? (
+          <IconButton
+            size="small"
+            edge="end"
+            aria-label="Clear the search"
+            onClick={() => {
+              setFind("");
+              setFound(null);
+            }}
+          >
+            <CloseIcon sx={{ fontSize: 14 }} />
+          </IconButton>
+        ) : undefined,
+      }}
+      inputProps={{ "aria-label": "Find files by name", style: { fontSize: 13, paddingTop: 5, paddingBottom: 5 } }}
+      sx={narrowToolbar ? { width: "100%" } : { width: 190, flexShrink: 0 }}
+    />
+  );
+
+  const cancelEditing = async () => {
+    if (!(await leaveEditor())) return;
+    setDraft(null);
+    if (isNew) {
+      setIsNew(false);
+      setSelected(null);
+    }
+  };
+
+  const reviewButton = !isNew && !tinyHeader && (
+    <Tooltip disableInteractive title={reviewing ? "Back to editing" : "Review changes: compare with the file as loaded"}>
+      <span>
+        <IconButton onClick={() => setReviewing(!reviewing)} disabled={!reviewing && !dirty} color={reviewing ? "primary" : "default"} aria-label="Review changes" aria-pressed={reviewing}>
+          <DifferenceOutlinedIcon fontSize="small" />
+        </IconButton>
+      </span>
+    </Tooltip>
+  );
 
   return (
-    <Box ref={container} sx={{ display: "flex", gap: 2, flex: 1, minHeight: 0 }}>
-      <Paper variant="outlined" sx={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", minHeight: 0 }}>
+    <Box ref={containerRef} sx={{ display: "flex", gap: 2, flex: 1, minHeight: 0, position: "relative" }}>
+      <Paper ref={listRef} variant="outlined" sx={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", minHeight: 0 }}>
         <Stack direction="row" alignItems="center" spacing={1} sx={{ px: 1, py: 0.75, borderBottom: 1, borderColor: "divider" }}>
           <Tooltip title="Up one level">
             <span>
@@ -573,7 +662,20 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
               sx={{ flex: 1 }}
             />
           ) : (
-            <Breadcrumbs sx={{ flex: 1, fontFamily: MONO, fontSize: 13 }} maxItems={8}>
+            <Breadcrumbs
+              // One line: a narrow list collapses the middle (/ … / last) instead of stacking the parts.
+              sx={{
+                flex: 1,
+                minWidth: 0,
+                overflow: "hidden",
+                fontFamily: MONO,
+                fontSize: 13,
+                "& .MuiBreadcrumbs-ol": { flexWrap: "nowrap" },
+                "& .MuiBreadcrumbs-li": { whiteSpace: "nowrap" },
+                "& .MuiBreadcrumbs-li:last-of-type": { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" },
+              }}
+              maxItems={listWidth !== null && listWidth < 600 ? 3 : 8}
+            >
               <Link component="button" underline="hover" onClick={() => load("/")} aria-label="Root folder" sx={{ display: "flex", alignItems: "center" }}>
                 <FolderIcon sx={{ fontSize: 16 }} />
               </Link>
@@ -599,43 +701,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
             </Tooltip>
           )}
           {(loading || finding) && <CircularProgress size={16} />}
-          {fs.search && (
-            <TextField
-              size="small"
-              value={find}
-              onChange={(e) => {
-                setFind(e.target.value);
-                setFound(null);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") searchBelow();
-                else if (e.key === "Escape" && find) {
-                  e.stopPropagation();
-                  setFind("");
-                  setFound(null);
-                }
-              }}
-              placeholder="Find by name"
-              InputProps={{
-                startAdornment: <SearchIcon sx={{ fontSize: 16, mr: 0.5, color: "text.secondary" }} />,
-                endAdornment: find ? (
-                  <IconButton
-                    size="small"
-                    edge="end"
-                    aria-label="Clear the search"
-                    onClick={() => {
-                      setFind("");
-                      setFound(null);
-                    }}
-                  >
-                    <CloseIcon sx={{ fontSize: 14 }} />
-                  </IconButton>
-                ) : undefined,
-              }}
-              inputProps={{ "aria-label": "Find files by name", style: { fontSize: 13, paddingTop: 5, paddingBottom: 5 } }}
-              sx={{ width: 190 }}
-            />
-          )}
+          {fs.search && !narrowToolbar && findField}
           {toolbar}
           {fs.write && (
             <>
@@ -677,6 +743,8 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
             </IconButton>
           </Tooltip>
         </Stack>
+        {/* A narrow list: the search gets its own row, so the path keeps the toolbar's room. */}
+        {fs.search && narrowToolbar && <Box sx={{ px: 1, py: 0.75, borderBottom: 1, borderColor: "divider" }}>{findField}</Box>}
         {uploading && (
           <Box sx={{ px: 1.5, py: 0.75, borderBottom: 1, borderColor: "divider" }}>
             <Typography variant="body2" color="text.secondary" noWrap>
@@ -763,7 +831,14 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
                 )}
               </Stack>
             )}
-            <Table size="small" stickyHeader>
+            <Table
+              size="small"
+              stickyHeader
+              sx={{
+                ...(hideModified && { "& th:nth-of-type(4), & td:nth-of-type(4)": { display: "none" } }),
+                ...(hideMode && { "& th:nth-of-type(5), & td:nth-of-type(5)": { display: "none" } }),
+              }}
+            >
               <TableHead>
                 <TableRow>
                   <TableCell sx={{ width: 32, pr: 0 }} />
@@ -773,7 +848,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
                   </TableCell>
                   <TableCell sx={{ width: 140 }}>Modified</TableCell>
                   <TableCell sx={{ width: 110 }}>Mode</TableCell>
-                  <TableCell sx={{ width: fs.write ? 84 : 48 }} />
+                  <TableCell sx={{ width: (fs.write ? 84 : 48) + (hideMode && fs.write ? 40 : 0) }} />
                 </TableRow>
               </TableHead>
               <TableBody>
@@ -786,7 +861,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
                       <TableCell sx={{ pr: 0 }}>
                         <EntryIcon e={e} />
                       </TableCell>
-                      <TableCell sx={{ fontFamily: MONO, fontSize: 12.5, wordBreak: "break-all" }}>
+                      <TableCell sx={{ fontFamily: MONO, fontSize: 12.5, overflowWrap: "anywhere" }}>
                         {label}
                         {e.type === "dir" || e.linkToDir ? "/" : ""}
                       </TableCell>
@@ -817,6 +892,17 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
                         )}
                       </TableCell>
                       <TableCell sx={{ py: 0, whiteSpace: "nowrap" }} onClick={(ev) => ev.stopPropagation()}>
+                        {/* The Mode column made way: its permissions dialog moves here. */}
+                        {hideMode && fs.write && (e.type === "file" || e.type === "dir") && (
+                          <Tooltip title={`Permissions: ${e.mode} · ${e.owner}`}>
+                            <IconButton
+                              onClick={() => setPermissions({ path: p, mode: e.mode, owner: e.owner, isDir: e.type === "dir" })}
+                              aria-label={`Permissions of ${e.name}`}
+                            >
+                              <LockOutlinedIcon fontSize="small" />
+                            </IconButton>
+                          </Tooltip>
+                        )}
                         {e.type === "file" && (
                           <Tooltip title="Download">
                             <IconButton onClick={() => download(p)} aria-label={`Download ${e.name}`}>
@@ -845,16 +931,20 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
       </Paper>
 
       {selected && maximized && <Box onClick={() => setMaximized(false)} sx={{ position: "fixed", inset: 0, zIndex: 1249, bgcolor: "rgba(0,0,0,0.5)" }} />}
+      {drawer && <Box onClick={() => void closePreview()} sx={{ position: "absolute", inset: 0, zIndex: 4, bgcolor: "rgba(0,0,0,0.25)", borderRadius: 1 }} />}
       {selected && (
         <Paper
           variant="outlined"
           sx={
             maximized
               ? { position: "fixed", inset: 16, zIndex: 1250, display: "flex", flexDirection: "column", minHeight: 0, boxShadow: 24 }
-              : { width: panelWidth ?? "45%", maxWidth: "75%", minWidth: 320, flexShrink: 0, display: "flex", flexDirection: "column", minHeight: 0, position: "relative" }
+              : drawer
+                ? // Narrow: over the list from the right, leaving a strip of it to click back to.
+                  { position: "absolute", top: 0, bottom: 0, right: 0, width: "min(calc(100% - 48px), 720px)", zIndex: 5, display: "flex", flexDirection: "column", minHeight: 0, boxShadow: 8 }
+                : { width: panelWidth ?? "45%", maxWidth: "75%", minWidth: 320, flexShrink: 0, display: "flex", flexDirection: "column", minHeight: 0, position: "relative" }
           }
         >
-          {!maximized && (
+          {!maximized && !drawer && (
             <Box
               onMouseDown={startPanelResize}
               onDoubleClick={() => setPanelWidth(null)}
@@ -862,15 +952,16 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
               sx={{ position: "absolute", left: -12, top: 0, bottom: 0, width: 8, cursor: "col-resize", zIndex: 1, "&:hover": { bgcolor: "action.hover" }, borderRadius: 1 }}
             />
           )}
-          <Stack direction="row" alignItems="center" spacing={1} sx={{ px: 1.5, py: 0.75, borderBottom: 1, borderColor: "divider" }}>
+          <Stack ref={headerRef} direction="row" alignItems="center" spacing={1} sx={{ px: 1.5, py: 0.75, borderBottom: 1, borderColor: "divider" }}>
             {/* Buttons keep their places when switching to edit mode (Edit -> Save, Download -> Cancel), so
-                nothing new appears under the cursor: a tooltip opened that way stuck on screen. */}
-            <Stack direction="row" alignItems="center" spacing={1} sx={{ flex: 1, minWidth: 0 }}>
+                nothing new appears under the cursor: a tooltip opened that way stuck on screen. A narrow header
+                shows them as icons, then moves language, line endings, wrap and review into the ⋮ menu. */}
+            <Stack direction="row" alignItems="center" spacing={1} sx={{ flex: 1, minWidth: 64 }}>
               <Typography sx={{ fontFamily: MONO, fontSize: 13, minWidth: 0 }} noWrap title={selected}>
                 {selected.split("/").pop()}
                 {dirty ? " •" : ""}
               </Typography>
-              {preview && !preview.binary && (
+              {preview && !preview.binary && !tinyHeader && (
                 <Tooltip disableInteractive title="Syntax highlighting. Click to choose a language">
                   <Button
                     size="small"
@@ -884,27 +975,30 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
                 </Tooltip>
               )}
               {draft !== null ? (
-                <Tooltip
-                  disableInteractive
-                  title={
-                    original.mixed && !isNew
-                      ? `This file mixes Windows (CRLF) and Unix (LF) line endings; saving writes all lines as ${eol === "\r\n" ? "CRLF" : "LF"}. Click to switch.`
-                      : `Line endings: ${eol === "\r\n" ? "Windows (CRLF)" : "Unix (LF)"}. Click to switch.`
-                  }
-                >
-                  <Button
-                    size="small"
-                    color={original.mixed && !isNew ? "warning" : "inherit"}
-                    onClick={() => setEol((e) => (e === "\n" ? "\r\n" : "\n"))}
-                    sx={{ minWidth: 0, px: 0.75, flexShrink: 0, fontFamily: MONO, fontSize: 12, color: original.mixed && !isNew ? undefined : "text.secondary" }}
-                    aria-label="Line endings"
+                !tinyHeader && (
+                  <Tooltip
+                    disableInteractive
+                    title={
+                      original.mixed && !isNew
+                        ? `This file mixes Windows (CRLF) and Unix (LF) line endings; saving writes all lines as ${eol === "\r\n" ? "CRLF" : "LF"}. Click to switch.`
+                        : `Line endings: ${eol === "\r\n" ? "Windows (CRLF)" : "Unix (LF)"}. Click to switch.`
+                    }
                   >
-                    {eol === "\r\n" ? "CRLF" : "LF"}
-                    {original.mixed && !isNew ? " (mixed)" : ""}
-                  </Button>
-                </Tooltip>
+                    <Button
+                      size="small"
+                      color={original.mixed && !isNew ? "warning" : "inherit"}
+                      onClick={() => setEol((e) => (e === "\n" ? "\r\n" : "\n"))}
+                      sx={{ minWidth: 0, px: 0.75, flexShrink: 0, fontFamily: MONO, fontSize: 12, color: original.mixed && !isNew ? undefined : "text.secondary" }}
+                      aria-label="Line endings"
+                    >
+                      {eol === "\r\n" ? "CRLF" : "LF"}
+                      {original.mixed && !isNew ? " (mixed)" : ""}
+                    </Button>
+                  </Tooltip>
+                )
               ) : (
-                preview?.size != null && (
+                preview?.size != null &&
+                !compactHeader && (
                   <Typography variant="body2" color="text.secondary" sx={{ flexShrink: 0 }}>
                     {formatBytes(preview.size)}
                   </Typography>
@@ -913,80 +1007,96 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
             </Stack>
             {draft !== null ? (
               <>
-                <Button
-                  size="small"
-                  sx={{ minWidth: isNew ? 104 : 62 }}
-                  onClick={() =>
-                    void leaveEditor().then((ok) => {
-                      if (!ok) return;
-                      setDraft(null);
-                      if (isNew) {
-                        setIsNew(false);
-                        setSelected(null);
-                      }
-                    })
-                  }
-                >
-                  Cancel
-                </Button>
-                {!isNew && (
-                  // Cancel is narrower for it, so Cancel + this take Download's room and Save stays put.
-                  <Tooltip disableInteractive title={reviewing ? "Back to editing" : "Review changes: compare with the file as loaded"}>
+                {/* Icons: Review first, so Cancel and Save land where Download and Edit were. */}
+                {compactHeader && reviewButton}
+                {compactHeader ? (
+                  <Tooltip disableInteractive title="Cancel editing">
+                    <IconButton onClick={() => void cancelEditing()} aria-label="Cancel editing">
+                      <EditOffOutlinedIcon fontSize="small" />
+                    </IconButton>
+                  </Tooltip>
+                ) : (
+                  <Button size="small" sx={{ minWidth: isNew ? 104 : 62 }} onClick={() => void cancelEditing()}>
+                    Cancel
+                  </Button>
+                )}
+                {/* Labels: Cancel is narrower, so Cancel + Review take Download's room and Save stays put. */}
+                {!compactHeader && reviewButton}
+                {compactHeader ? (
+                  <Tooltip disableInteractive title="Save">
                     <span>
-                      <IconButton
-                        onClick={() => setReviewing(!reviewing)}
-                        disabled={!reviewing && !dirty}
-                        color={reviewing ? "primary" : "default"}
-                        aria-label="Review changes"
-                        aria-pressed={reviewing}
-                      >
-                        <DifferenceOutlinedIcon fontSize="small" />
+                      <IconButton color="primary" disabled={saving || !dirty} onClick={() => void save()} aria-label="Save">
+                        {saving ? <CircularProgress size={18} /> : <SaveOutlinedIcon fontSize="small" />}
                       </IconButton>
                     </span>
                   </Tooltip>
+                ) : (
+                  <Button
+                    size="small"
+                    variant="contained"
+                    sx={{ minWidth: 80 }}
+                    startIcon={saving ? <CircularProgress size={14} /> : <SaveOutlinedIcon />}
+                    disabled={saving || !dirty}
+                    onClick={() => void save()}
+                  >
+                    Save
+                  </Button>
                 )}
-                <Button
-                  size="small"
-                  variant="contained"
-                  sx={{ minWidth: 80 }}
-                  startIcon={saving ? <CircularProgress size={14} /> : <SaveOutlinedIcon />}
-                  disabled={saving || !dirty}
-                  onClick={() => void save()}
-                >
-                  Save
-                </Button>
               </>
             ) : (
               <>
-                <Button size="small" sx={{ minWidth: 104 }} startIcon={<FileDownloadOutlinedIcon />} onClick={() => download(selected)}>
-                  Download
-                </Button>
+                {/* Holds Review's place, so Edit -> Save stays under the cursor in the icon layout. */}
+                {compactHeader && !tinyHeader && fs.write && preview && !preview.binary && <Box sx={{ width: 40, flexShrink: 0 }} />}
+                {compactHeader ? (
+                  <Tooltip disableInteractive title="Download">
+                    <IconButton onClick={() => download(selected)} aria-label="Download">
+                      <FileDownloadOutlinedIcon fontSize="small" />
+                    </IconButton>
+                  </Tooltip>
+                ) : (
+                  <Button size="small" sx={{ minWidth: 104 }} startIcon={<FileDownloadOutlinedIcon />} onClick={() => download(selected)}>
+                    Download
+                  </Button>
+                )}
                 {fs.write && preview && !preview.binary && (
-                  <Tooltip disableInteractive title={preview.truncated ? "Files over 1 MB can't be edited here" : ""}>
+                  <Tooltip disableInteractive title={preview.truncated ? "Files over 1 MB can't be edited here" : compactHeader ? "Edit" : ""}>
                     <span>
-                      <Button size="small" sx={{ minWidth: 80 }} startIcon={<EditOutlinedIcon />} disabled={preview.truncated} onClick={startEditing}>
-                        Edit
-                      </Button>
+                      {compactHeader ? (
+                        <IconButton disabled={preview.truncated} onClick={startEditing} aria-label="Edit">
+                          <EditOutlinedIcon fontSize="small" />
+                        </IconButton>
+                      ) : (
+                        <Button size="small" sx={{ minWidth: 80 }} startIcon={<EditOutlinedIcon />} disabled={preview.truncated} onClick={startEditing}>
+                          Edit
+                        </Button>
+                      )}
                     </span>
                   </Tooltip>
                 )}
               </>
+            )}
+            {tinyHeader && preview && !preview.binary && (
+              <IconButton onClick={(e) => setMoreMenu(e.currentTarget)} aria-label="More">
+                <MoreVertIcon fontSize="small" />
+              </IconButton>
             )}
             <Tooltip disableInteractive title={maximized ? "Restore size (Esc)" : "Maximize"}>
               <IconButton onClick={() => setMaximized(!maximized)} aria-label={maximized ? "Restore size" : "Maximize"}>
                 {maximized ? <CloseFullscreenIcon fontSize="small" /> : <OpenInFullIcon fontSize="small" />}
               </IconButton>
             </Tooltip>
-            {preview && !preview.binary && (
+            {preview && !preview.binary && !tinyHeader && (
               <Tooltip disableInteractive title={wrap ? "Long lines wrap. Click to scroll sideways instead" : "Long lines scroll sideways. Click to wrap them"}>
                 <IconButton onClick={() => setWrap(!wrap)} color={wrap ? "primary" : "default"} aria-label="Wrap lines" aria-pressed={wrap}>
                   <WrapTextIcon fontSize="small" />
                 </IconButton>
               </Tooltip>
             )}
-            <IconButton onClick={() => void closePreview()} aria-label="Close preview">
-              <CloseIcon fontSize="small" />
-            </IconButton>
+            <Tooltip disableInteractive title={drawer ? "Close (Esc)" : ""}>
+              <IconButton onClick={() => void closePreview()} aria-label="Close preview">
+                <CloseIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
           </Stack>
           <Box sx={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
             {previewLoading && (
@@ -1058,6 +1168,41 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
             )}
           </MenuItem>
         ))}
+      </Menu>
+      {/* A narrow preview header: what no longer fits beside the file name. */}
+      <Menu anchorEl={moreMenu} open={!!moreMenu} onClose={() => setMoreMenu(null)}>
+        <MenuItem
+          dense
+          onClick={() => {
+            // The language list opens at the ⋮ button, which stays on screen.
+            setLanguageMenu(moreMenu);
+            setMoreMenu(null);
+          }}
+        >
+          Language: {languageLabel(language)}
+        </MenuItem>
+        {draft !== null && (
+          <MenuItem dense onClick={() => setEol((x) => (x === "\n" ? "\r\n" : "\n"))}>
+            Line endings: {eol === "\r\n" ? "CRLF" : "LF"}
+            {original.mixed && !isNew ? " (mixed)" : ""}. Click to switch
+          </MenuItem>
+        )}
+        <MenuItem dense onClick={() => setWrap(!wrap)}>
+          <CheckIcon fontSize="small" sx={{ mr: 1, visibility: wrap ? "visible" : "hidden" }} />
+          Wrap long lines
+        </MenuItem>
+        {draft !== null && !isNew && (
+          <MenuItem
+            dense
+            disabled={!reviewing && !dirty}
+            onClick={() => {
+              setMoreMenu(null);
+              setReviewing(!reviewing);
+            }}
+          >
+            {reviewing ? "Back to editing" : "Review changes"}
+          </MenuItem>
+        )}
       </Menu>
       <PermissionsDialog target={permissions} onClose={(c) => void applyPermissions(c)} noRecursive={fs.cannot?.chmodRecursive} />
       <NameDialog title={naming === "folder" ? "New folder" : naming === "file" ? "New file" : null} dir={path} onClose={(n) => void create(n)} />

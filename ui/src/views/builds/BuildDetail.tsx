@@ -270,11 +270,11 @@ export function BuildDetail({ id, tab }: { id: string; tab?: string }) {
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      <Stack direction="row" alignItems="flex-start" spacing={1.5} sx={{ mb: 1 }}>
+      <Stack direction="row" alignItems="flex-start" spacing={1.5} useFlexGap flexWrap="wrap" sx={{ mb: 1, "& > :last-child": { ml: "auto" } }}>
         <IconButton onClick={() => navigate("builds")} aria-label="Back" sx={{ mt: 0.25 }}>
           <ArrowBackIcon />
         </IconButton>
-        <Box sx={{ flex: 1, minWidth: 0 }}>
+        <Box sx={{ flex: "1 1 320px", minWidth: 0 }}>
           <Typography variant="h2" noWrap title={row.name}>
             {row.name}
           </Typography>
@@ -330,7 +330,7 @@ export function BuildDetail({ id, tab }: { id: string; tab?: string }) {
           </span>
         </Tooltip>
       </Stack>
-      <Tabs value={active} onChange={(_, t) => navigate("builds", id, t)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
+      <Tabs variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile value={active} onChange={(_, t) => navigate("builds", id, t)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
         {TABS.map((t) => (
           <Tab key={t.key} value={t.key} label={t.label} sx={t.key === "error" ? { color: "error.main" } : undefined} />
         ))}

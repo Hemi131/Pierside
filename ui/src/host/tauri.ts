@@ -13,7 +13,7 @@
  */
 import { browserHost } from "./browser";
 import { registryLogins } from "./registryLogins";
-import type { CliHandlers, CliRun, Host, OwnEngineOutcome, OwnEngineSettings, OwnEngineStatus, Severity } from "./types";
+import type { CliContextStatus, CliHandlers, CliRun, Host, OwnEngineOutcome, OwnEngineSettings, OwnEngineStatus, Severity } from "./types";
 
 interface TauriChannel<T> {
   onmessage: (message: T) => void;
@@ -167,6 +167,13 @@ export function tauriHost(): Host {
       compact: (shutdownWsl) => invoke<OwnEngineOutcome | null>("own_engine_compact", { shutdownWsl }),
       takeResult: () => invoke<OwnEngineOutcome | null>("own_engine_take_result"),
       openWslConfig: () => invoke<void>("own_engine_open_wslconfig"),
+    },
+    cliContext: {
+      status: () => invoke<CliContextStatus>("cli_context_status"),
+      set: (enabled) => invoke<void>("cli_context_set", { enabled }),
+      use: () => invoke<void>("cli_context_use"),
+      answered: () => invoke<void>("cli_context_answered"),
+      download: () => invoke<void>("cli_download"),
     },
     dockerPrefix: () => prefix,
     dockerInWsl: () => inWsl,

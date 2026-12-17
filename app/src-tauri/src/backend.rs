@@ -525,6 +525,48 @@ const WAIT_EVERY: Duration = Duration::from_secs(3);
 /// create, start, rm), and the result is then an error nobody shows.
 /// `installed_only`: run the backend container's own image, whatever `image` is (offline after an
 /// update, the start screen's "Continue with the installed version").
+/// `docker save <image>` on the computer's own docker (the terminal's current context) piped into
+/// `docker load` in the WSL distro. Development only (PIERSIDE_IMAGE).
+/// Development: whether the computer's own build of `image` differs from the one in the WSL engine.
+fn dev_image_changed(dk: &Cli, image: &str) -> bool {
+    if dk.wsl_distro().is_none() {
+        return false;
+    }
+    let Some(own) = docker::find_own() else { return false };
+    let mut c = docker::cli_default_command(&own, &["image", "inspect", "--format", "{{.Created}}", image]);
+    c.env_remove("DOCKER_CONTEXT");
+    let Ok(out) = c.output() else { return false };
+    let here = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let there = docker::run(dk, &["image", "inspect", "--format", "{{.Created}}", image], SHORT);
+    out.status.success() && !here.is_empty() && there.ok() && there.stdout.trim() != here
+}
+
+fn copy_dev_image(dk: &Cli, distro: &str, image: &str) -> Result<(), String> {
+    use std::process::Stdio;
+    let own = docker::find_own().ok_or("no docker command on this computer")?;
+    let Cli::Wsl { wsl, .. } = dk else { return Err("not a WSL engine".into()) };
+    let mut save = docker::cli_default_command(&own, &["save", image]);
+    save.env_remove("DOCKER_CONTEXT").stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut save = save.spawn().map_err(|e| format!("docker save: {e}"))?;
+    let out = save.stdout.take().ok_or("docker save: no output")?;
+    let mut load = std::process::Command::new(wsl);
+    load.args(docker::wsl_args(distro, None, &["load"], false)).stdin(Stdio::from(out)).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        load.creation_flags(0x0800_0000);
+    }
+    let load = load.output().map_err(|e| format!("docker load: {e}"))?;
+    let saved = save.wait_with_output().map_err(|e| format!("docker save: {e}"))?;
+    if !saved.status.success() {
+        return Err(format!("docker save: {}", String::from_utf8_lossy(&saved.stderr).trim()));
+    }
+    if !load.status.success() {
+        return Err(format!("docker load: {}", String::from_utf8_lossy(&load.stderr).trim()));
+    }
+    Ok(())
+}
+
 pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event), cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Backend, Problem> {
     let step = |s: Step| report(Event::Step(s));
     let say = |text: &str| step(Step::new(text));
@@ -624,6 +666,19 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
     if let Some(id) = &installed {
         image_id = Output { code: Some(0), stdout: id.clone(), stderr: String::new() };
     }
+    // Development (make.ps1 app-dev): the local build is only on the computer's own docker, not in a
+    // WSL engine such as Pierside's own; copy it over instead of a pull that can't find it.
+    // A rebuild keeps the tag, so it is copied again when the computer's build is another one (by its
+    // creation time: save / load keep it, while the image id can differ between the two image stores).
+    if installed.is_none() && std::env::var_os("PIERSIDE_IMAGE").is_some() && (!image_id.ok() || dev_image_changed(dk, image)) {
+        if let Some(distro) = dk.wsl_distro() {
+            say(&format!("Copying {image} from this computer's docker into the engine (development)"));
+            match copy_dev_image(dk, distro, image) {
+                Ok(()) => image_id = docker::run(dk, &["image", "inspect", "--format", "{{.Id}}", image], SHORT),
+                Err(e) => eprintln!("dev image copy: {e}"),
+            }
+        }
+    }
     if !image_id.ok() {
         let text = format!("Downloading {image}");
         say(&text);
@@ -653,6 +708,12 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
                 p.hint = Some("Check the internet connection and try again, or continue with the backend that is installed; the next start tries the new one again.".into());
             }
             return Err(p);
+        }
+        // The throttle above drops the last lines when they come within 250 ms of each other (the
+        // final layers' "Pull complete"): show where the pull really ended.
+        let last = progress.summary();
+        if last.is_some() && last != shown {
+            step(Step { detail: last, fraction: progress.fraction(), ..Step::new(&text) });
         }
         image_id = docker::run(dk, &["image", "inspect", "--format", "{{.Id}}", image], SHORT);
         if !image_id.ok() {

@@ -4,6 +4,13 @@
 ; leaving WSL with a distro whose disk is gone), else only when the user says so; default: keep it
 ; for a later installation.
 !macro NSIS_HOOK_PREUNINSTALL
+  ; The docker CLI Pierside downloaded for terminals (cli_download.rs), its PATH entry and plugin folder
+  ; in ~/.docker/config.json, and the docker context "pierside": the app itself takes them back (the
+  ; PATH can be longer than NSIS strings). Never on an update.
+  ${If} $UpdateMode <> 1
+    nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --uninstall-cleanup'
+    Pop $R9
+  ${EndIf}
   ${If} $UpdateMode <> 1
   ${AndIf} ${FileExists} "$LOCALAPPDATA\${BUNDLEID}\engine\distro\ext4.vhdx"
     StrCpy $R8 0

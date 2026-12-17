@@ -419,7 +419,7 @@ export function SwarmView({ tab }: { tab?: string }) {
           </>
         }
       />
-      <Tabs value={current} onChange={(_, t) => navigate("swarm", t)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
+      <Tabs variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile value={current} onChange={(_, t) => navigate("swarm", t)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
         {TABS.map((t) => (
           <Tab key={t.key} value={t.key} label={t.label} />
         ))}

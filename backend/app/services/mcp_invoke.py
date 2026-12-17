@@ -33,7 +33,7 @@ import aiohttp
 
 from app import mcp_stdio
 from app.services import hostenv, mcp_tools
-from app.services.engines import EngineError
+from app.services.engines import EngineError, NeedsSignIn, engines
 from app.services.mcp_access import APPROVAL_WAIT_S, Profile, UnsafePath, approvals, begin, clients, record, session_code, waiting
 
 log = logging.getLogger("pierside.mcp")
@@ -220,6 +220,11 @@ async def invoke(profile: Profile, session: str, name, args, via: Via | None = N
     except (EngineError, OSError, aiohttp.ClientError, asyncio.TimeoutError) as e:
         if engine_id:
             await clients.drop(engine_id)  # reconnect on the next call
+        if isinstance(e, NeedsSignIn) or (engine_id and engines.needs_sign_in(engine_id)):
+            # Never a question from here: only the user, in Pierside, can sign in.
+            message = f"Engine {mcp_tools.engine_name(engine_id)} is signed out: the user has to sign in to it in Pierside first."
+            record(row, "error", message)
+            return Called("unreachable", message)
         record(row, "error", str(e))
         return Called("unreachable", f"The Docker engine can't be reached: {e or type(e).__name__}")
     except Exception as e:  # a bug in a tool must not take the whole exchange down

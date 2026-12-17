@@ -2,9 +2,9 @@
 # Usage: ./make.ps1 <target> [-Suite <part of a test file name>] [-Full] [-Serial] [-DdContext <context>] [-Version X.Y.Z]
 #   Rancher Desktop:  build | install | uninstall | reinstall | dev | logs | test
 #   Docker Desktop:   dd-build | dd-install | dd-uninstall | dd-reinstall | dd-dev | dd-logs
-#   Desktop app:      app-dev | app-build | app-build-docker | engine-rootfs | engine-notices
+#   Desktop app:      app-dev | app-build | app-build-docker | engine-rootfs | engine-cli | engine-notices
 param(
-    [Parameter(Position = 0)][ValidateSet("build", "install", "uninstall", "reinstall", "dev", "logs", "test", "app-dev", "app-build", "app-build-docker", "engine-rootfs", "engine-notices", "dd-build", "dd-install", "dd-reinstall", "dd-uninstall", "dd-dev", "dd-logs")]
+    [Parameter(Position = 0)][ValidateSet("build", "install", "uninstall", "reinstall", "dev", "logs", "test", "app-dev", "app-build", "app-build-docker", "engine-rootfs", "engine-cli", "engine-notices", "dd-build", "dd-install", "dd-reinstall", "dd-uninstall", "dd-dev", "dd-logs")]
     [string]$Target = "build",
     [string]$Image = "pierside/extension",
     [string]$Tag = "dev",
@@ -227,8 +227,11 @@ switch ($Target) {
         # Pierside's own engine from engine-rootfs, when built (a development build has no download of its own).
         $rootfs = Get-ChildItem app/engine/out -Filter "pierside-engine-*-x86_64.tar.gz" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
         if ($rootfs) { $env:PIERSIDE_ENGINE_ROOTFS = $rootfs.FullName }
+        # The docker CLI for terminals from engine-cli, when built (cli_download.rs takes the file instead of a download).
+        $cli = Get-ChildItem app/engine/out -Filter "pierside-docker-cli-*-windows-x86_64.tar.gz" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($cli) { $env:PIERSIDE_CLI_ARCHIVE = $cli.FullName }
         try { Invoke-Checked npm (@("--prefix", "app", "run", "tauri", "dev", "--") + (Get-AppConfigArgs)) }
-        finally { Remove-Item Env:PIERSIDE_IMAGE, Env:PIERSIDE_ENGINE_ROOTFS -ErrorAction SilentlyContinue }
+        finally { Remove-Item Env:PIERSIDE_IMAGE, Env:PIERSIDE_ENGINE_ROOTFS, Env:PIERSIDE_CLI_ARCHIVE -ErrorAction SilentlyContinue }
     }
     "app-build" {
         Get-Sidecar
@@ -258,6 +261,28 @@ switch ($Target) {
         elseif (git status --porcelain -- app/engine) { $v = "$v-dev" }
         Invoke-Checked docker @("buildx", "build", "--target", "out", "--build-arg", "VERSION=$v", "--output", "type=local,dest=app/engine/out", "app/engine")
         Get-ChildItem app/engine/out -Filter "pierside-engine-$v-*" | ForEach-Object { Write-Host "Engine: $($_.FullName)" }
+    }
+    # The docker CLI for Windows terminals that the app downloads on demand (cli_download.rs), cross-built from
+    # the engine's own docker sources (sources/, from engine-notices) with the engine's version, into
+    # app/engine/out/pierside-docker-cli-<v>-windows-x86_64.tar.gz (+ .sha256, cli-licenses.txt).
+    "engine-cli" {
+        $env:DOCKER_BUILDKIT = "1"
+        $v = git rev-parse --short=12 HEAD:app/engine 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $v) { $v = "dev" }
+        elseif (git status --porcelain -- app/engine) { $v = "$v-dev" }
+        # Only the docker origins' sources: BuildKit refuses some files elsewhere in sources/.
+        $src = Join-Path ([System.IO.Path]::GetTempPath()) "pierside-cli-sources"
+        Remove-Item -Recurse -Force $src -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force $src | Out-Null
+        $dirs = Get-ChildItem app/engine/sources -Directory | Where-Object { $_.Name -match '^docker(-cli-compose|-cli-buildx)?-\d' }
+        if (-not $dirs) { throw "app/engine/sources has no docker sources: run ./make.ps1 engine-notices first" }
+        $dirs | ForEach-Object { Copy-Item -Recurse $_.FullName (Join-Path $src $_.Name) }
+        try {
+            Invoke-Checked docker @("buildx", "build", "--target", "cli-out", "--build-context", "sources=$src", "--build-context", "extra=app/licenses-extra",
+                "--build-arg", "VERSION=$v", "--output", "type=local,dest=app/engine/out", "app/engine")
+        }
+        finally { Remove-Item -Recurse -Force $src -ErrorAction SilentlyContinue }
+        Get-ChildItem app/engine/out -Filter "pierside-docker-cli-$v-*" | ForEach-Object { Write-Host "Docker CLI: $($_.FullName)" }
     }
     "engine-notices" {
         # After a package change in app/engine/Dockerfile: the packages' licence files (notices/) and the

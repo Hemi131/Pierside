@@ -84,6 +84,25 @@ The **Root terminal** switch in the terminal's header opens that server's termin
 
 ## Where credentials are stored
 
-Keys and passwords are stored in Pierside's data volume on your local engine (`pierside-app-data` for the desktop app, a volume whose name ends in `pierside-data` for an extension) and are only used to open the SSH connection. Removing an engine deletes its stored key. Anyone who can use Docker on your machine can read that volume, as they can read any volume.
+**SSH keys** are stored in Pierside's data volume on your local engine (`pierside-app-data` for the desktop app, a volume whose name ends in `pierside-data` for an extension) until you remove them, and are only used to open the SSH connection. Anyone who can use Docker on your machine can read that volume, as they can read any volume.
 
-They are stored as they are needed to connect: a password in plain text, a key together with its passphrase. A passphrase therefore doesn't protect the key while it is stored there; a backend that has to connect on its own, inside a container, couldn't keep it better. Give Pierside a key of its own (for example `ssh-keygen -t ed25519 -f ~/.ssh/pierside`, added to the server's `authorized_keys`) rather than your personal one, so you can revoke it on its own.
+**Passwords and key passphrases** are kept as you choose when you add the engine or sign in to it:
+
+- **Remember** ticked: saved in that volume too, in plain text, as Pierside needs it to connect on its own. A saved passphrase therefore doesn't protect the key while it is stored there.
+- **Remember** unticked (the default): kept only in the memory of Pierside's backend, never written to disk, until the backend restarts: when you quit and start Pierside or the app it runs in (Rancher Desktop, Docker Desktop), after an update, or a reboot. After that the engine is [signed out](#signed-out) until you sign in again.
+
+The engine's **⋮** on the Engines page has **Sign in again…** (another key or password, or change Remember), **Forget password** / **Forget passphrase** (saved and in memory) and **Remove key…** (Pierside deletes its copy of the key; the server's `authorized_keys` isn't changed). Removing an engine deletes all of them.
+
+Give Pierside a key of its own (for example `ssh-keygen -t ed25519 -f ~/.ssh/pierside`, added to the server's `authorized_keys`) rather than your personal one, so you can revoke it on its own.
+
+Two-factor logins (a code asked at every SSH login) aren't supported: Pierside reconnects on its own and couldn't answer them.
+
+## Signed out
+
+An SSH engine is **Signed out** when Pierside has nothing to log in with (a password or passphrase that wasn't remembered, after a restart; an engine [imported](install.md#move-your-settings) without its key or password) or when the server refused what Pierside had (for example after the password was changed on the server). Pierside then doesn't try to log in at all until you sign in: servers that block an address after a few failed logins would otherwise lock you out, as Pierside connects from several places at once.
+
+- The Engines page shows **Signed out** with **Sign in…**; switching to the engine asks you to sign in first. An engine still kept until a restart shows **Until restart**.
+- If the active engine is signed out, its views say so, with **Sign in…** and **Switch to local engine**.
+- **Engines at a glance** shows it as signed out. A watched engine (or one with server alerts or image update alerts) isn't watched meanwhile, and Pierside tells you once, in a notification; signing in picks it up again.
+- **AI access**: a call on a signed-out engine fails with a message that you need to sign in in Pierside; the assistant can't sign in for you.
+- **Port forwards** to a container on that server say **Signed out** until you sign in.

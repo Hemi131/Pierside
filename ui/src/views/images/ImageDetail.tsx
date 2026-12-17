@@ -150,12 +150,12 @@ export function ImageDetail({ imageRef, tab }: { imageRef: string; tab?: string 
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      <Stack direction="row" alignItems="flex-start" spacing={1.5} sx={{ mb: 1 }}>
+      <Stack direction="row" alignItems="flex-start" spacing={1.5} useFlexGap flexWrap="wrap" sx={{ mb: 1, "& > :last-child": { ml: "auto" } }}>
         <IconButton onClick={() => navigate("images")} aria-label="Back" sx={{ mt: 0.25 }}>
           <ArrowBackIcon />
         </IconButton>
         <LayersOutlinedIcon sx={{ fontSize: 32, mt: 0.25, color: data.containers.length ? "success.main" : "text.disabled" }} />
-        <Box sx={{ flex: 1, minWidth: 0 }}>
+        <Box sx={{ flex: "1 1 320px", minWidth: 0 }}>
           <Typography variant="h2" noWrap>
             {title}
           </Typography>
@@ -212,7 +212,7 @@ export function ImageDetail({ imageRef, tab }: { imageRef: string; tab?: string 
           </IconButton>
         </Tooltip>
       </Stack>
-      <Tabs value={active} onChange={(_, t) => navigate("images", imageRef, t)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
+      <Tabs variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile value={active} onChange={(_, t) => navigate("images", imageRef, t)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
         {TABS.map((t) => (
           <Tab key={t.key} value={t.key} label={t.key === "containers" ? `Containers (${data.containers.length})` : t.label} />
         ))}

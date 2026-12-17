@@ -27,7 +27,7 @@ import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
 import WarningAmberIcon from "@mui/icons-material/WarningAmber";
 import CheckCircleOutlineIcon from "@mui/icons-material/CheckCircleOutline";
 import { Glance, GlanceAlert, GlanceEngine, GlanceProblem, loadGlance, refreshGlance, saveGlanceSettings } from "../../api/glance";
-import { activateEngine, cancelSwitch, switchFailed, useSwitching } from "../engines/engineApi";
+import { activateEngine, cancelSwitch, requestSignIn, switchFailed, useSwitching } from "../engines/engineApi";
 import { PageHeader } from "../../components/common";
 import { useFeedback } from "../../components/Feedback";
 import { formatBytes, relativeTime } from "../../utils/format";
@@ -118,7 +118,19 @@ function EngineCard({ e, now, busy, switching, onWatch, onImageAlerts, imageChec
         )}
       </Stack>
 
-      {!loaded ? (
+      {e.signedOut ? (
+        <Box sx={{ mt: 1, flex: 1 }}>
+          <Stack direction="row" spacing={1} alignItems="center">
+            <Chip size="small" color="warning" label="Signed out" />
+            <Button size="small" variant="outlined" onClick={() => void requestSignIn(e.id)}>
+              Sign in…
+            </Button>
+          </Stack>
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, wordBreak: "break-word" }}>
+            {e.error ?? "Pierside can't log in to it until you sign in, so it isn't watched meanwhile."}
+          </Typography>
+        </Box>
+      ) : !loaded ? (
         <Stack direction="row" alignItems="center" spacing={1} sx={{ mt: 1.5, flex: 1 }}>
           <CircularProgress size={14} />
           <Typography variant="body2" color="text.secondary">

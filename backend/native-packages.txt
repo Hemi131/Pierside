@@ -6,6 +6,7 @@
 # The image build (native.py check) fails on a package with compiled code that isn't listed here, and on
 # a "vendored" package that ships no such licence: find out what its wheel contains, then add it.
 aiohttp       vendored
+bcrypt        rust
 cffi          libffi
 cryptography  openssl rust
 frozenlist    own

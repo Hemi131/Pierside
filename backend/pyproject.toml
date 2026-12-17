@@ -9,6 +9,7 @@ dependencies = [
     "aiodocker>=0.24",
     "aiohttp>=3.10",  # ConnectionTimeoutError (main.py)
     "asyncssh>=2.17",
+    "bcrypt>=4.1",  # asyncssh: passphrase-protected keys in OpenSSH format (ssh-keygen's default)
 ]
 
 [build-system]

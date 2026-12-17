@@ -8,6 +8,9 @@
 mod autostart;
 mod backend;
 mod bridge;
+mod cli_context;
+mod cli_download;
+mod cli_pipe;
 mod docker;
 mod engines;
 mod hostbin;
@@ -42,9 +45,6 @@ enum Status {
 }
 
 struct Shell {
-    /// The docker CLI on this computer (None: not found); the one to run comes from the app's
-    /// choice at each start (`cli`).
-    docker: Option<PathBuf>,
     /// WSL: keeps the chosen distro running while the app runs (`keep_distro`).
     keepalive: Mutex<Option<(String, std::process::Child)>>,
     image: String,
@@ -72,7 +72,13 @@ struct Shell {
 impl Shell {
     /// The CLI for the app's choice: the docker on this computer, or the one in the chosen WSL distro.
     fn cli(&self) -> Option<docker::Cli> {
-        docker::cli(self.docker.as_deref())
+        docker::cli(self.docker().as_deref())
+    }
+
+    /// The docker CLI on this computer (None: not found): the user's own, else the one Pierside
+    /// downloaded (cli_download.rs), which may arrive while the app runs.
+    fn docker(&self) -> Option<PathBuf> {
+        docker::find()
     }
 
     /// A WSL distro stops a few seconds after its last wsl.exe session ends, with dockerd and every
@@ -82,6 +88,16 @@ impl Shell {
     /// Letting go of Pierside's own engine (quit, another engine chosen) stops its dockerd first, so
     /// its containers stop cleanly instead of dying with the distro.
     fn keep_distro(&self, distro: Option<&str>) {
+        self.hold_distro(distro);
+        // The named pipe to the own engine (cli_pipe.rs) is there while the app holds it.
+        if distro == Some(own_engine::DISTRO) && cli_context::enabled() {
+            cli_pipe::serve();
+        } else {
+            cli_pipe::stop();
+        }
+    }
+
+    fn hold_distro(&self, distro: Option<&str>) {
         let mut k = self.keepalive.lock().unwrap();
         if let Some((d, child)) = k.as_mut() {
             if Some(d.as_str()) == distro && matches!(child.try_wait(), Ok(None)) {
@@ -202,7 +218,19 @@ fn launch(app: AppHandle) {
             return;
         }
         timing("launch");
-        let cli = shell.cli();
+        // The CLI's current context is Pierside's own `pierside` (the user made it current): start on
+        // the own engine directly, not through the app's own pipe (cli_context.rs).
+        if let Some(dk) = shell.docker() {
+            if cli_context::app_would_use_ours(&dk, &docker::choice()) {
+                docker::set_choice(docker::Choice::Wsl(own_engine::DISTRO.into()));
+            }
+        }
+        // The CLI's own context with only the CLI Pierside downloaded: that CLI has no engine of its
+        // own (its `default` is Docker Desktop's pipe), so this is the no-CLI case.
+        let cli = match docker::choice() {
+            docker::Choice::Context(None) if docker::find_own().is_none() => None,
+            _ => shell.cli(),
+        };
         match cli.as_ref().and_then(|c| c.wsl_distro()) {
             // Pierside's own engine may not be installed yet: own_engine::ensure holds it once it is
             // (and letting go of it here would stop it, on every reconnect).
@@ -288,6 +316,18 @@ fn launch(app: AppHandle) {
                 if !b.exec_seen {
                     check_exec = cli.clone();
                 }
+                // On the own engine: the docker CLI for terminals (when the user has none) and the
+                // `pierside` context, in the background.
+                if cli.as_ref().is_some_and(own_engine::is_own_cli) && cli_context::enabled() {
+                    std::thread::spawn(|| {
+                        let _ = cli_download::ensure(docker::find_own().is_none());
+                        if let Some(dk) = docker::find() {
+                            if let Err(e) = cli_context::ensure(&dk) {
+                                eprintln!("docker context {}: {e}", cli_context::NAME);
+                            }
+                        }
+                    });
+                }
             }
             // Cancelled: whoever cancelled starts again.
             Err(_) if cancelled() => {}
@@ -355,7 +395,7 @@ fn start_installed(app: AppHandle, shell: State<'_, Shell>) {
 /// `on_part` as each is known, then a check of each context, then `Done`.
 #[tauri::command]
 async fn contexts(app: AppHandle, on_part: Channel<settings::ContextsPart>) -> Result<(), String> {
-    let docker = app.state::<Shell>().docker.clone();
+    let docker = app.state::<Shell>().docker();
     let first_start = !app.state::<Shell>().picked.load(Ordering::SeqCst)
         && app.path().app_config_dir().is_ok_and(|d| settings::load(&d).started_once == Some(false));
     tauri::async_runtime::spawn_blocking(move || {
@@ -488,6 +528,82 @@ fn engine_prefix(choice: &docker::Choice, docker_host: bool) -> Vec<String> {
         docker::Choice::Context(_) => vec!["docker"],
     };
     v.into_iter().map(String::from).collect()
+}
+
+/// About → Pierside's engine → Settings → Use from your terminal: the context, the pipe, the CLI.
+#[tauri::command]
+async fn cli_context_status(app: AppHandle) -> Result<cli_context::Status, String> {
+    let offered = app.path().app_config_dir().map(|d| settings::load(&d).cli_context_offered).unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || cli_context::status(offered)).await.map_err(|e| e.to_string())
+}
+
+/// The switch: on makes the context (and serves the pipe while the app runs on the own engine),
+/// off stops the pipe and removes the context (only ours).
+#[tauri::command]
+async fn cli_context_set(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let mut s = settings::load(&dir);
+    s.cli_context = enabled;
+    settings::save(&dir, &s)?;
+    cli_context::set_enabled(enabled);
+    let own = own_engine::is_own(&docker::choice());
+    if enabled && own {
+        cli_pipe::serve();
+    } else {
+        cli_pipe::stop();
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if enabled {
+            let _ = cli_download::ensure(own && docker::find_own().is_none());
+            let dk = docker::find().ok_or("There is no docker CLI to make the context with yet.")?;
+            cli_context::ensure(&dk)
+        } else {
+            docker::find().map(|dk| cli_context::remove(&dk)).unwrap_or(Ok(()))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// "Make it your terminal's default" / the one-time prompt's Switch now: `docker context use pierside`.
+#[tauri::command]
+async fn cli_context_use(app: AppHandle) -> Result<(), String> {
+    cli_context_answered(app.clone())?;
+    tauri::async_runtime::spawn_blocking(|| {
+        let dk = docker::find().ok_or("The docker CLI isn't there yet.")?;
+        cli_context::use_ours(&dk)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The one-time prompt was answered (Not now, or Switch now).
+#[tauri::command]
+fn cli_context_answered(app: AppHandle) -> Result<(), String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let mut s = settings::load(&dir);
+    if !s.cli_context_offered {
+        s.cli_context_offered = true;
+        settings::save(&dir, &s)?;
+    }
+    Ok(())
+}
+
+/// Download (or try again) the docker CLI for terminals.
+#[tauri::command]
+async fn cli_download(app: AppHandle) -> Result<(), String> {
+    let _ = app;
+    tauri::async_runtime::spawn_blocking(|| {
+        cli_download::ensure(true)?;
+        if let Some(dk) = docker::find() {
+            if cli_context::enabled() {
+                cli_context::ensure(&dk)?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// About → Pierside's engine: installed, running, version, disk, network rules.
@@ -902,6 +1018,11 @@ fn window_flags() -> tauri_plugin_window_state::StateFlags {
     StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
 }
 
+/// `pierside-app --uninstall-cleanup`, run by the uninstaller (nsis/hooks.nsh) before Tauri starts.
+pub fn uninstall_cleanup() {
+    cli_download::uninstall_cleanup();
+}
+
 pub fn run() {
     app_started(); // PIERSIDE_TIMING counts from here
     let context = tauri::generate_context!();
@@ -909,7 +1030,6 @@ pub fn run() {
     // The app's version picks the backend image (0.0.0, a build that isn't a release: :edge).
     let version = context.package_info().version.to_string();
     let shell = Shell {
-        docker: docker::find(),
         keepalive: Mutex::new(None),
         image: backend::image(&version),
         port: Arc::new(AtomicU16::new(0)),
@@ -958,6 +1078,11 @@ pub fn run() {
             own_engine_compact,
             own_engine_take_result,
             own_engine_open_wslconfig,
+            cli_context_status,
+            cli_context_set,
+            cli_context_use,
+            cli_context_answered,
+            cli_download,
             choose_context,
             app_engine,
             reconnect,
@@ -1030,12 +1155,20 @@ pub fn run() {
             }
             let _ = w.show();
             docker::set_choice(stored.choice());
+            cli_context::set_enabled(stored.cli_context);
             // %LOCALAPPDATA%\<identifier>\engine: Pierside's own engine (its disk, download, record).
             if let Ok(dir) = app.path().app_local_data_dir() {
                 own_engine::set_dir(dir.join("engine"));
             }
             let version = app.package_info().version.to_string();
             std::thread::spawn(move || autostart::refresh(&version));
+            // A docker CLI downloaded before: updated when this build carries another version, and
+            // kept on PATH.
+            if cli_download::installed_docker().is_some() {
+                std::thread::spawn(|| {
+                    let _ = cli_download::ensure(false);
+                });
+            }
             launch(app.handle().clone());
             Ok(())
         })

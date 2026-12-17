@@ -1754,6 +1754,7 @@ async def request_access(cx: Ctx, args: dict) -> Out:
                 dockerVersion=_opt(_null(_S)),
                 os=_opt(_S),
                 error=_opt(_S),
+                signedOut=_opt(_B),
             )
         )
     ),
@@ -1768,6 +1769,10 @@ async def list_engines(cx: Ctx, args: dict) -> Out:
         cfg = engines.registry.engines.get(engine_id)
         if cfg:
             row["address"] = f"{cfg.user}@{cfg.host}:{cfg.port}"
+        if engines.needs_sign_in(engine_id):  # never a login attempt from here: only the user signs in
+            row.update(reachable=False, signedOut=True, error="Signed out: the user has to sign in to this engine in Pierside first.")
+            rows.append(row)
+            continue
         try:
             docker = await asyncio.wait_for(clients.get(engine_id), 15)
             version = await asyncio.wait_for(docker._query_json("version"), 15)

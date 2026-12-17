@@ -39,11 +39,22 @@ impl Output {
     }
 }
 
-/// `docker.exe` on PATH, else where Rancher Desktop and Docker Desktop install it.
+/// The docker CLI the app runs: the user's own (`find_own`), else the one Pierside downloaded for
+/// its own engine (cli_download.rs), so Compose, builds and the console work with only Pierside.
 pub fn find() -> Option<PathBuf> {
+    find_own().or_else(crate::cli_download::installed_docker)
+}
+
+/// `docker.exe` on PATH, else where Rancher Desktop and Docker Desktop install it; never the one
+/// Pierside downloaded (its folder is on the user's PATH too, after the others).
+pub fn find_own() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "docker.exe" } else { "docker" };
+    let bundled = crate::cli_download::dir();
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
+            if bundled.as_deref().is_some_and(|b| crate::cli_download::same_dir(&dir, b)) {
+                continue;
+            }
             let p = dir.join(exe);
             if p.is_file() {
                 return Some(p);

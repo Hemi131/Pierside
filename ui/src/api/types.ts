@@ -68,7 +68,16 @@ export interface EngineStatus {
   /** The engine answers but isn't one Pierside supports (Podman's Docker-compatible API). */
   unsupported?: "podman";
   /** Which engine the backend is talking to (local Rancher or a remote SSH host). */
-  engine?: { id: string; name: string; type: "local" | "ssh"; publicHost?: string; target?: string; color?: string };
+  engine?: {
+    id: string;
+    name: string;
+    type: "local" | "ssh";
+    publicHost?: string;
+    target?: string;
+    color?: string;
+    /** SSH engines: needed / refused = signed out (see SignInState in engineApi.ts). */
+    signIn?: "saved" | "memory" | "needed" | "refused";
+  };
 }
 
 export interface EngineEvent {

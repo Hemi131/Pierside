@@ -13,6 +13,7 @@ import { useFeedback } from "./Feedback";
 import { LicensesDialog } from "./LicensesDialog";
 import { openAlertSettings } from "./NotificationCenter";
 import { OwnEngineSettingsDialog } from "./OwnEngineSettingsDialog";
+import { SettingsExportDialog, SettingsImportDialog } from "./SettingsTransferDialogs";
 
 interface VersionInfo {
   version: string;
@@ -209,18 +210,29 @@ function SignInStart() {
   );
 }
 
+/** Open the settings import (the Engines page's hint on a backend with nothing set up yet). */
+export function openSettingsImport() {
+  window.dispatchEvent(new Event("pierside:import-settings"));
+}
+
 export function VersionFooter() {
   const { toast } = useFeedback();
   const [info, setInfo] = useState<VersionInfo | null>(null);
   const [open, setOpen] = useState(false);
   const [licensesOpen, setLicensesOpen] = useState(false);
+  const [transfer, setTransfer] = useState<"export" | "import" | null>(null);
   const themeChoice = useThemeChoice();
 
   // The notification center's "Update available" opens this dialog.
   useEffect(() => {
     const show = () => setOpen(true);
+    const importSettings = () => setTransfer("import");
     window.addEventListener("pierside:open-about", show);
-    return () => window.removeEventListener("pierside:open-about", show);
+    window.addEventListener("pierside:import-settings", importSettings);
+    return () => {
+      window.removeEventListener("pierside:open-about", show);
+      window.removeEventListener("pierside:import-settings", importSettings);
+    };
   }, []);
 
   useEffect(() => {
@@ -400,6 +412,21 @@ export function VersionFooter() {
           {host.ownEngine && <OwnEngine open={open} />}
           <Stack direction="row" alignItems="center" spacing={2} sx={{ mt: 2 }}>
             <Box sx={{ flex: 1, minWidth: 0 }}>
+              <Typography>Your settings</Typography>
+              <Typography variant="body2" color="text.secondary">
+                Take your SSH engines, AI access connections, commands and other settings to Pierside elsewhere: the app, an extension, another local engine or another
+                computer.
+              </Typography>
+            </Box>
+            <Button size="small" variant="outlined" onClick={() => setTransfer("export")}>
+              Export…
+            </Button>
+            <Button size="small" variant="outlined" onClick={() => setTransfer("import")}>
+              Import…
+            </Button>
+          </Stack>
+          <Stack direction="row" alignItems="center" spacing={2} sx={{ mt: 2 }}>
+            <Box sx={{ flex: 1, minWidth: 0 }}>
               <Typography>Appearance</Typography>
               <Typography variant="body2" color="text.secondary">
                 {host.kind === "rancher" || host.kind === "docker-desktop"
@@ -455,6 +482,8 @@ export function VersionFooter() {
         </DialogActions>
       </Dialog>
       <LicensesDialog open={licensesOpen} onClose={() => setLicensesOpen(false)} />
+      <SettingsExportDialog open={transfer === "export"} onClose={() => setTransfer(null)} />
+      <SettingsImportDialog open={transfer === "import"} onClose={() => setTransfer(null)} />
     </>
   );
 }

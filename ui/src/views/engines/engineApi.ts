@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api } from "../../api/ddclient";
+import { api, ApiError } from "../../api/ddclient";
 
 export interface EngineMeta {
   id: string;
@@ -8,7 +8,15 @@ export interface EngineMeta {
   publicHost?: string;
   target?: string;
   color?: string;
+  /** SSH engines: see EngineEntry.signIn. */
+  signIn?: SignInState;
 }
+
+/** saved: connects after a restart too; memory: until Pierside's backend restarts; needed: signed out
+ *  (nothing to log in with); refused: signed out (the server refused what Pierside had). */
+export type SignInState = "saved" | "memory" | "needed" | "refused";
+
+export const isSignedOut = (s: SignInState | undefined) => s === "needed" || s === "refused";
 
 export interface EngineEntry {
   id: string;
@@ -23,7 +31,14 @@ export interface EngineEntry {
   publicHost?: string;
   fingerprint?: string | null;
   hasKey?: boolean;
+  /** A saved password (not one kept in memory only). */
   hasPassword?: boolean;
+  /** How it signs in: "" = not known (imported without its key or password). */
+  authKind?: "key" | "password" | "";
+  keyEncrypted?: boolean;
+  signIn?: SignInState;
+  /** Where its password / passphrase is: saved, in memory until a restart, or none. */
+  secret?: "saved" | "memory" | null;
   color?: string;
 }
 
@@ -83,6 +98,31 @@ export function useSwitching(): string | null {
   );
 }
 
+type SignInListener = (engineId: string, done: (signedIn: boolean) => void) => void;
+let signInListener: SignInListener | null = null;
+
+/** EngineSignInHost (Layout) answers sign-in requests; returns the unsubscribe. */
+export function onSignInRequest(listener: SignInListener): () => void {
+  signInListener = listener;
+  return () => {
+    if (signInListener === listener) signInListener = null;
+  };
+}
+
+/** Ask the user to sign in to an engine (EngineSignInHost's dialog); true once they did. */
+export function requestSignIn(engineId: string): Promise<boolean> {
+  const listener = signInListener;
+  if (!listener) return Promise.resolve(false);
+  return new Promise((resolve) => listener(engineId, resolve));
+}
+
+/** Forget an engine's password / passphrase ("secret", saved and in memory) or its key ("key"). */
+export function forgetCredentials(id: string, what: "secret" | "key"): Promise<EngineEntry> {
+  return api.del<EngineEntry>(`/engines/${encodeURIComponent(id)}/credentials?what=${what}`);
+}
+
+const needsCredentials = (e: unknown) => e instanceof ApiError && (e.detail as { needsCredentials?: boolean } | undefined)?.needsCredentials === true;
+
 /** Switch engines and start over on `hash` (a page of the new engine), reloading the UI so every view
  *  and socket starts clean. Rejects with `SwitchCancelled` after `cancelSwitch()`. */
 export async function activateEngine(id: string, hash = "#/containers"): Promise<void> {
@@ -92,10 +132,18 @@ export async function activateEngine(id: string, hash = "#/containers"): Promise
   let from: string | undefined;
   try {
     from = (await api.get<EngineList>("/engines")).active?.id;
-    await api.post(`/engines/${encodeURIComponent(id)}/activate`);
+    try {
+      await api.post(`/engines/${encodeURIComponent(id)}/activate`);
+    } catch (e) {
+      if (!needsCredentials(e)) throw e;
+      // Signed out (imported without its secrets, a password kept only until a restart, refused): sign
+      // in, then go on with the switch.
+      if (!(await requestSignIn(id))) throw new SwitchCancelled("Switch cancelled");
+      await api.post(`/engines/${encodeURIComponent(id)}/activate`);
+    }
   } catch (e) {
     setSwitching(null);
-    throw (e as Error).message === "Switch cancelled" ? new SwitchCancelled("Switch cancelled") : e;
+    throw e instanceof SwitchCancelled || (e as Error).message === "Switch cancelled" ? new SwitchCancelled("Switch cancelled") : e;
   }
   if (cancelPressed && from && from !== id) {
     // Cancelled too late to stop it: back to where it came from, rather than staying (and loading) there.

@@ -86,6 +86,35 @@ export interface OwnEngineSettings {
   wslconfigPath: string | null;
 }
 
+/** The docker CLI Pierside downloads for terminals (cli_download.rs). */
+export type CliDownload =
+  | { state: "absent"; available: boolean; bytes: number | null }
+  | { state: "installed"; version: string }
+  | { state: "downloading"; detail: string | null; fraction: number | null }
+  | { state: "failed"; reason: string };
+
+/** The docker context `pierside`, the named pipe behind it and the CLI terminals get (cli_context.rs). */
+export interface CliContextStatus {
+  /** The switch (on by default). */
+  enabled: boolean;
+  /** "ready": ours; "taken": someone else's context has the name; "noCli": no docker CLI to make it with yet. */
+  context: "ready" | "missing" | "taken" | "error" | "noCli";
+  detail: string | null;
+  /** It is the CLI's current context (`docker context use`). */
+  current: boolean;
+  /** The pipe is served only while the app runs on its own engine. */
+  pipe: { state: "serving" } | { state: "notServing" } | { state: "failed"; reason: string };
+  /** The docker CLI terminals get (null: none yet). */
+  cli: string | null;
+  /** The user has a docker CLI of their own. */
+  ownCli: boolean;
+  download: CliDownload;
+  /** DOCKER_HOST is set: it wins over every context. */
+  dockerHost: boolean;
+  /** The one-time prompt to switch was answered. */
+  offered: boolean;
+}
+
 /** How a settings change or a compaction that went through the start screen ended. */
 export type OwnEngineOutcome =
   | { kind: "applied"; pool: string | null }
@@ -167,6 +196,19 @@ export interface Host {
     takeResult(): Promise<OwnEngineOutcome | null>;
     /** .wslconfig in Notepad (fails when there is none). */
     openWslConfig(): Promise<void>;
+  };
+  /** Pierside's own engine from the user's terminal: the docker context `pierside` (a named pipe the app
+   *  serves while it runs on the engine) and the docker CLI downloaded when the user has none. */
+  cliContext?: {
+    status(): Promise<CliContextStatus>;
+    /** On: make the context (and the CLI when needed); off: remove the context (only ours). */
+    set(enabled: boolean): Promise<void>;
+    /** `docker context use pierside`, only when the user asks. */
+    use(): Promise<void>;
+    /** The one-time prompt was answered ("Not now"). */
+    answered(): Promise<void>;
+    /** Download (or try again) the docker CLI. */
+    download(): Promise<void>;
   };
   /** How a command meant for the app's engine starts (the AI access bridge): `["docker"]`,
    *  `["docker", "--context", <chosen>]`, or `["wsl.exe", "-d", <distro>, "--exec", "docker"]` for

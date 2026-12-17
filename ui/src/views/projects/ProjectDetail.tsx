@@ -167,13 +167,13 @@ export function ProjectDetail({ name }: { name: string }) {
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      <Stack direction="row" alignItems="flex-start" spacing={1.5} sx={{ mb: 2 }}>
+      <Stack direction="row" alignItems="flex-start" spacing={1.5} useFlexGap flexWrap="wrap" sx={{ mb: 2, "& > :last-child": { ml: "auto" } }}>
         <IconButton onClick={() => navigate("containers")} aria-label="Back" sx={{ mt: 0.25 }}>
           <ArrowBackIcon />
         </IconButton>
         <LayersIcon sx={{ fontSize: 32, color: stateColor(state), mt: 0.25 }} />
-        <Box sx={{ flex: 1, minWidth: 0 }}>
-          <Stack direction="row" alignItems="center" spacing={1.5}>
+        <Box sx={{ flex: "1 1 320px", minWidth: 0 }}>
+          <Stack direction="row" alignItems="center" spacing={1.5} useFlexGap flexWrap="wrap">
             <Typography variant="h2" noWrap>
               {name}
             </Typography>

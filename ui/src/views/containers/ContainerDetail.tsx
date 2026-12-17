@@ -70,15 +70,15 @@ function Header({ c }: { c: Container }) {
   );
 
   return (
-    <Stack direction="row" alignItems="flex-start" spacing={1.5} sx={{ mb: 1 }}>
+    <Stack direction="row" alignItems="flex-start" spacing={1.5} useFlexGap flexWrap="wrap" sx={{ mb: 1, "& > :last-child": { ml: "auto" } }}>
       <Tooltip title={c.project ? `Back to ${c.project}` : "Back to containers"}>
         <IconButton onClick={back} aria-label="Back" sx={{ mt: 0.25 }}>
           <ArrowBackIcon />
         </IconButton>
       </Tooltip>
       <ViewInArOutlinedIcon sx={{ fontSize: 32, color: stateColor(c.state, c.health), mt: 0.25 }} />
-      <Box sx={{ flex: 1, minWidth: 0 }}>
-        <Stack direction="row" alignItems="center" spacing={1.5}>
+      <Box sx={{ flex: "1 1 320px", minWidth: 0 }}>
+        <Stack direction="row" alignItems="center" spacing={1.5} useFlexGap flexWrap="wrap">
           <RenameableName c={c} />
           <Stack direction="row" alignItems="center" spacing={0.75}>
             <StatusDot state={c.state} health={c.health} size={8} />
@@ -279,7 +279,7 @@ export function ContainerDetail({ id, tab }: { id: string; tab?: string }) {
   return (
     <Box sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
       <Header c={c} />
-      <Tabs value={active} onChange={(_, v) => navigate("containers", id, v)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
+      <Tabs variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile value={active} onChange={(_, v) => navigate("containers", id, v)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
         {tabs.map((t) => (
           <Tab
             key={t.key}

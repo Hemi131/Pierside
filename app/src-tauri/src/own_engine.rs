@@ -82,7 +82,7 @@ pub fn rootfs() -> Option<Rootfs> {
     .clone()
 }
 
-fn sha256_file(p: &Path) -> Result<String, String> {
+pub fn sha256_file(p: &Path) -> Result<String, String> {
     let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
     let mut h = Sha256::new();
     std::io::copy(&mut f, &mut h).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -382,7 +382,7 @@ fn needs_update(current: Option<&Installed>, rf: &Rootfs) -> bool {
 fn fetch(rf: &Rootfs, dir: &Path, text: &str, report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool) -> Result<(PathBuf, bool), Problem> {
     match &rf.source {
         Source::File(p) => Ok((p.clone(), false)),
-        Source::Url(url) => download(url, &rf.sha256, dir, text, report, cancelled)
+        Source::Url(url) => download(url, &rf.sha256, dir, "rootfs.tar.gz", text, report, cancelled)
             .map(|p| (p, true))
             .map_err(|e| fail("Pierside's engine couldn't be downloaded", e, Some("Check the internet connection and try again, or choose another engine."))),
     }
@@ -435,14 +435,16 @@ impl Rate {
     }
 }
 
-fn download(url: &str, sha256: &str, dir: &Path, text: &str, report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool) -> Result<PathBuf, String> {
+/// `url` into `dir/name` (through `name.part`), checked against `sha256`; progress as `text` steps.
+/// Also the docker CLI's download (cli_download.rs).
+pub fn download(url: &str, sha256: &str, dir: &Path, name: &str, text: &str, report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool) -> Result<PathBuf, String> {
     // As the updater does: rustls needs a crypto provider installed once per process.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let part = dir.join("rootfs.tar.gz.part");
-    let done = dir.join("rootfs.tar.gz");
+    let part = dir.join(format!("{name}.part"));
+    let done = dir.join(name);
     tauri::async_runtime::block_on(async {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
@@ -480,7 +482,7 @@ fn download(url: &str, sha256: &str, dir: &Path, text: &str, report: &dyn Fn(Ste
         let have = hex(&h.finalize());
         if have != sha256 {
             let _ = std::fs::remove_file(&part);
-            return Err(format!("The download isn't the engine this version of Pierside expects (sha256 {have}, expected {sha256})."));
+            return Err(format!("The download isn't the file this version of Pierside expects (sha256 {have}, expected {sha256})."));
         }
         std::fs::rename(&part, &done).map_err(|e| e.to_string())?;
         Ok(done)
@@ -618,6 +620,8 @@ pub fn remove() -> Result<(), String> {
     let _ = std::fs::remove_file(dir.join("rootfs.tar.gz"));
     let _ = std::fs::remove_file(dir.join("rootfs.tar.gz.part"));
     let _ = std::fs::remove_dir_all(distro_dir(&dir));
+    // Its docker context goes with it (the downloaded CLI stays: it may serve other contexts).
+    crate::cli_context::forget();
     Ok(())
 }
 
@@ -1390,6 +1394,192 @@ Trvalé trasy:
         }
     }
 
+    /// The pipe's access rules as SDDL (D:…). Opening it connects as a client: one relay comes and goes.
+    fn pipe_dacl() -> String {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+        let name: Vec<u16> = crate::cli_pipe::PIPE.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut sd = std::ptr::null_mut();
+            let e = GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sd);
+            assert_eq!(e, 0, "GetNamedSecurityInfoW");
+            let mut text = std::ptr::null_mut();
+            assert!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, DACL_SECURITY_INFORMATION, &mut text, std::ptr::null_mut()) != 0);
+            let mut n = 0;
+            while *text.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text.cast());
+            LocalFree(sd);
+            s
+        }
+    }
+
+    /// Live, Windows: the user's docker CLI through the named pipe (cli_pipe.rs) and the `pierside`
+    /// context (cli_context.rs) on a throwaway engine. PIERSIDE_TEST_ROOTFS = a rootfs
+    /// (make.ps1 engine-rootfs), PIERSIDE_TEST_CLI = the unpacked docker CLI download (make.ps1
+    /// engine-cli, then tar -xzf). The CLI's config goes to a temp folder (DOCKER_CONFIG).
+    /// `cargo test live_cli_pipe -- --ignored --nocapture --test-threads 1`
+    #[test]
+    #[ignore]
+    fn live_cli_pipe() {
+        use crate::{cli_context, cli_pipe};
+        use std::io::Read as _;
+        assert!(listed().unwrap().is_none(), "a pierside-engine is installed: this test would remove it");
+        let rootfs = PathBuf::from(std::env::var("PIERSIDE_TEST_ROOTFS").expect("PIERSIDE_TEST_ROOTFS"));
+        let cli = PathBuf::from(std::env::var("PIERSIDE_TEST_CLI").expect("PIERSIDE_TEST_CLI"));
+        let exe = cli.join("docker.exe");
+        let dir = std::env::temp_dir().join(format!("pierside-pipe-test-{}", std::process::id()));
+        let config = dir.join("docker-config");
+        std::fs::create_dir_all(&config).unwrap();
+        let plugins = serde_json::json!({ "cliPluginsExtraDirs": [cli.join("cli-plugins")] });
+        std::fs::write(config.join("config.json"), plugins.to_string()).unwrap();
+        std::env::set_var("DOCKER_CONFIG", &config);
+        std::env::remove_var("DOCKER_HOST");
+        std::env::remove_var("DOCKER_CONTEXT");
+        set_dir(dir.clone());
+        let dk = |args: &[&str]| docker::run_cli_default(&exe, &[&["--context", "pierside"], args].concat(), LONG);
+        let in_distro = |cmd: &str| run_wsl(&["-d", DISTRO, "-u", "root", "--exec", "sh", "-c", cmd], LONG);
+        let mut keep = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            import(&dir, &rootfs).unwrap_or_else(|p| panic!("{p:?}"));
+            keep = Some(wsl_command(&["-d", DISTRO, "--exec", "cat"]).unwrap().stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap());
+            start().unwrap_or_else(|p| panic!("{p:?}"));
+
+            // The context: made, ours, never current until asked; the app then avoids its own pipe.
+            assert_eq!(cli_context::found(&exe), Ok(cli_context::Found::Missing));
+            cli_context::ensure(&exe).unwrap();
+            assert_eq!(cli_context::found(&exe), Ok(cli_context::Found::Ours));
+            assert_eq!(cli_context::current_name(), None);
+            assert!(!cli_context::app_would_use_ours(&exe, &Choice::Context(None)));
+            assert!(cli_context::app_would_use_ours(&exe, &Choice::Context(Some("pierside".into()))));
+
+            // No pipe yet: the CLI says so the way Docker Desktop's does when it isn't running.
+            let off = dk(&["version", "--format", "{{.Server.Version}}"]);
+            assert!(!off.ok() && docker::engine_down(&off), "{}", off.problem());
+
+            cli_pipe::serve();
+            for _ in 0..50 {
+                if cli_pipe::state() == cli_pipe::PipeState::Serving {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(cli_pipe::state(), cli_pipe::PipeState::Serving);
+            let v = dk(&["version", "--format", "{{.Server.Version}}"]);
+            assert!(v.ok() && !v.stdout.trim().is_empty(), "{}", v.problem());
+            println!("server {}", v.stdout.trim());
+
+            // What a connection costs: the pipe against wsl.exe --exec docker.
+            let t = Instant::now();
+            for _ in 0..5 {
+                assert!(dk(&["ps"]).ok());
+            }
+            let pipe_ms = t.elapsed().as_millis() / 5;
+            let t = Instant::now();
+            for _ in 0..5 {
+                assert!(run_wsl(&["-d", DISTRO, "--exec", "docker", "ps"], LONG).ok());
+            }
+            println!("docker ps: pipe {pipe_ms} ms, wsl --exec {} ms", t.elapsed().as_millis() / 5);
+
+            let hi = dk(&["run", "--rm", "alpine:3.25", "echo", "hi"]);
+            assert_eq!(hi.stdout.trim(), "hi", "{}", hi.problem());
+
+            // Hijacked streams: stdin into a container and its output back.
+            let mut c = docker::cli_default_command(&exe, &["--context", "pierside", "run", "-i", "--rm", "alpine:3.25", "sh", "-c", "cat; echo done"]);
+            c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = c.spawn().unwrap();
+            // Fails instead of hanging when the end of stdin doesn't reach the container.
+            let pid = child.id();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(60));
+                let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output();
+            });
+            child.stdin.take().unwrap().write_all(b"from stdin\n").unwrap();
+            let mut out = String::new();
+            child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(out, "from stdin\ndone\n");
+
+            assert!(dk(&["run", "-d", "--name", "pipe-t", "alpine:3.25", "sh", "-c", "while true; do date; sleep 1; done"]).ok());
+            let e = dk(&["exec", "pipe-t", "sh", "-c", "echo in-exec"]);
+            assert_eq!(e.stdout.trim(), "in-exec", "{}", e.problem());
+
+            // A followed log cut by the client: its relay ends in the distro too.
+            let mut f = docker::cli_default_command(&exe, &["--context", "pierside", "logs", "-f", "pipe-t"]);
+            f.stdout(Stdio::null()).stderr(Stdio::null());
+            let mut follow = f.spawn().unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            assert!(in_distro("pgrep -f 'system dial-stdi[o]'").stdout.lines().count() >= 1, "a relay while following");
+            follow.kill().unwrap();
+            let _ = follow.wait();
+            let mut left = String::new();
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(500));
+                left = in_distro("pgrep -fl 'system dial-stdi[o]' || true").stdout;
+                if left.trim().is_empty() {
+                    break;
+                }
+            }
+            assert!(left.trim().is_empty(), "relays left: {left}");
+            assert!(dk(&["rm", "-f", "pipe-t"]).ok());
+
+            // Compose and a build, through the plugins in the downloaded CLI's folder.
+            let project = dir.join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("compose.yaml"), "services:\n  s:\n    image: alpine:3.25\n    command: sleep 1d\n").unwrap();
+            std::fs::write(project.join("Dockerfile"), "FROM alpine:3.25\nRUN echo built > /built\n").unwrap();
+            let p = project.to_string_lossy().into_owned();
+            let up = dk(&["compose", "--project-directory", &p, "-p", "pipe-t", "up", "-d"]);
+            assert!(up.ok(), "{}", up.problem());
+            let down = dk(&["compose", "--project-directory", &p, "-p", "pipe-t", "down"]);
+            assert!(down.ok(), "{}", down.problem());
+            let b = dk(&["build", "-q", "-t", "pipe-t:1", &p]);
+            assert!(b.ok(), "{}", b.problem());
+            assert_eq!(dk(&["run", "--rm", "pipe-t:1", "cat", "/built"]).stdout.trim(), "built");
+
+            // Who may open the pipe.
+            let acl = pipe_dacl();
+            println!("pipe DACL: {acl}");
+            assert!(acl.starts_with("D:P") && acl.contains(";;;SY)") && acl.matches("(A;").count() == 2 && !acl.contains(";;;WD)"), "{acl}");
+
+            // The terminal's current context: only when asked, and the app then avoids it.
+            cli_context::use_ours(&exe).unwrap();
+            assert_eq!(cli_context::current_name().as_deref(), Some("pierside"));
+            assert!(cli_context::app_would_use_ours(&exe, &Choice::Context(None)));
+
+            // Another program holding the name: not served, said why.
+            cli_pipe::stop();
+            std::thread::sleep(Duration::from_millis(500));
+            let squatter = tauri::async_runtime::block_on(async {
+                tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).create(cli_pipe::PIPE)
+            })
+            .unwrap();
+            cli_pipe::serve();
+            std::thread::sleep(Duration::from_secs(1));
+            let st = cli_pipe::state();
+            assert!(matches!(&st, cli_pipe::PipeState::Failed { reason } if reason.contains("another program")), "{st:?}");
+            drop(squatter);
+
+            cli_context::remove(&exe).unwrap();
+            assert_eq!(cli_context::found(&exe), Ok(cli_context::Found::Missing));
+            assert_eq!(cli_context::current_name(), None, "back to default");
+        }));
+        cli_pipe::stop();
+        if let Some(mut c) = keep.take() {
+            let _ = stop();
+            drop(c.stdin.take());
+            let _ = c.wait();
+        }
+        let _ = run_wsl(&["--unregister", DISTRO], Duration::from_secs(180));
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
     /// Live, Windows with UAC: compacts a throwaway VHDX (diskpart makes it). Press Yes at the prompt.
     /// `cargo test live_compact -- --ignored --nocapture`
     #[test]
@@ -1526,9 +1716,9 @@ Trvalé trasy:
         let dir = std::env::temp_dir().join(format!("pierside-download-test-{}", std::process::id()));
         let steps = std::cell::RefCell::new(Vec::<String>::new());
         let url = "https://github.com/Hemi131/Pierside/releases/latest/download/latest.json";
-        let r = download(url, &"0".repeat(64), &dir, "Downloading", &|s| steps.borrow_mut().push(s.detail.unwrap_or_default()), &|| false);
+        let r = download(url, &"0".repeat(64), &dir, "rootfs.tar.gz", "Downloading", &|s| steps.borrow_mut().push(s.detail.unwrap_or_default()), &|| false);
         println!("{r:?} {:?}", steps.borrow());
-        assert!(r.unwrap_err().contains("isn't the engine"), "reached the checksum");
+        assert!(r.unwrap_err().contains("isn't the file"), "reached the checksum");
         assert!(!dir.join("rootfs.tar.gz.part").exists() && !dir.join("rootfs.tar.gz").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

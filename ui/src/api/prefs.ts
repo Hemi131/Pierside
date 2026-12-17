@@ -46,6 +46,36 @@ export function readPref<T>(key: string): T | undefined {
   }
 }
 
+/** Every view setting of this view (settings export). */
+export function allPrefs(): Record<string, unknown> {
+  if (windowPrefs) return { ...windowPrefs };
+  const out: Record<string, unknown> = {};
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k?.startsWith(PREFIX)) continue;
+      try {
+        out[k.slice(PREFIX.length)] = JSON.parse(localStorage.getItem(k) ?? "null");
+      } catch {
+        /* not ours to read */
+      }
+    }
+  } catch {
+    /* storage unavailable */
+  }
+  return out;
+}
+
+/** Take imported view settings over (each key replaced; others kept), saved before the caller reloads. */
+export async function applyPrefs(prefs: Record<string, unknown>): Promise<void> {
+  for (const [k, v] of Object.entries(prefs)) writePref(k, v);
+  if (windowPrefs) {
+    window.clearTimeout(saveTimer);
+    saveTimer = undefined;
+    await api.put("/standalone/prefs", windowPrefs);
+  }
+}
+
 export function writePref(key: string, value: unknown): void {
   if (windowPrefs) {
     windowPrefs[key] = value;

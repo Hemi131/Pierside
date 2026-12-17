@@ -21,12 +21,13 @@ const APP_TITLES: Record<string, string> = {
   "webview2.txt": "Microsoft Edge WebView2 loader",
   "linux-libraries.txt": "Libraries and tools bundled in the AppImage",
   "engine.txt": "Pierside's own engine (Alpine packages)",
+  "docker-cli.txt": "Docker CLI for terminals (downloaded on demand)",
   "go.txt": "Setup helper: Go standard library and runtime",
   LICENSE: "Pierside (Apache-2.0)",
   NOTICE: "Pierside NOTICE",
   "THIRD_PARTY_NOTICES.md": "Overview of third-party components",
 };
-const APP_ORDER = ["app.txt", "webview2.txt", "linux-libraries.txt", "engine.txt", "go.txt", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"];
+const APP_ORDER = ["app.txt", "webview2.txt", "linux-libraries.txt", "engine.txt", "docker-cli.txt", "go.txt", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"];
 
 export function LicensesDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { toast } = useFeedback();

@@ -8,7 +8,7 @@ A running container's **Files** tab is a file browser for its filesystem:
 - upload with the button or by dropping files on the list;
 - create files and folders, delete them;
 - edit text files up to 1 MB;
-- change permissions by clicking a value in the **Mode** column (a read/write/execute grid or an octal number; for folders optionally everything inside).
+- change permissions by clicking a value in the **Mode** column (a read/write/execute grid or an octal number; for folders optionally everything inside); in a narrow window, where the column is left out, through the lock button on each row.
 
 Edits keep the file's owner and permissions. New files belong to the container's user.
 

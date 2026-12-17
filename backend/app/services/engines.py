@@ -60,6 +60,11 @@ class EngineConfig:
     hostKey: str = ""  # pinned OpenSSH public key of the server
     color: str = ""  # "#rrggbb": frame + banner around the UI while this engine is active ("" = none)
     hasKey: bool = False
+    # How it signs in: "key" | "password" | "" (not known: imported without its key or password).
+    authKind: str = ""
+    keyEncrypted: bool = False  # the stored key needs a passphrase
+    # The saved password / passphrase ("" = not saved; one the user didn't want remembered is in
+    # EngineManager._session, memory only).
     passphrase: str = ""
     password: str = ""
     createdAt: float = field(default_factory=time.time)
@@ -71,6 +76,8 @@ class EngineConfig:
         d["hasPassword"] = bool(self.password)
         d["type"] = "ssh"
         d["fingerprint"] = fingerprint(self.hostKey) if self.hostKey else None
+        d["signIn"] = engines.sign_in_state(self)
+        d["secret"] = engines.secret_kept(self)  # where the password / passphrase is: saved | memory | None
         return d
 
 
@@ -105,6 +112,22 @@ class Registry:
         self.local_color = raw.get("localColor", "")
         if self.active != LOCAL_ID and self.active not in self.engines:
             self.active = LOCAL_ID
+        # Engines saved before sign-in states existed: how they sign in, and whether their key is encrypted.
+        derived = False
+        for e in raw.get("engines", []):
+            cfg = self.engines.get(e.get("id"))
+            if cfg is None or "authKind" in e:
+                continue
+            cfg.authKind = "key" if cfg.hasKey else ("password" if cfg.password else "")
+            if cfg.hasKey:
+                try:
+                    with open(key_path(cfg.id), encoding="utf-8") as f:
+                        cfg.keyEncrypted = key_encrypted(f.read())
+                except OSError:
+                    pass
+            derived = True
+        if derived:
+            self.save()
 
     def save(self) -> None:
         write_json(REGISTRY, {"active": self.active, "localColor": self.local_color, "engines": [asdict(e) for e in self.engines.values()]}, mode=0o600)
@@ -137,13 +160,59 @@ class EngineError(Exception):
     pass
 
 
+class AuthRefused(EngineError):
+    """The server refused the key or password (asyncssh.PermissionDenied)."""
+
+
+class BadPassphrase(EngineError):
+    """The stored key can't be opened: no passphrase or a wrong one (nothing reached the server)."""
+
+
+_SIGN_IN_TEXT = {
+    "password": "{name} is signed out: Pierside has no password for it (one that isn't remembered is kept only until Pierside restarts). Sign in to it.",
+    "passphrase": "{name} is signed out: Pierside has no passphrase for its key (one that isn't remembered is kept only until Pierside restarts). Sign in to it.",
+    "credentials": "{name} has no key or password yet: sign in to it.",
+    "refused": "{name} is signed out: the server refused its password or key. Sign in to it again.",
+}
+
+
+class NeedsSignIn(EngineError):
+    """An SSH engine can't connect until the user signs in: nothing is tried meanwhile."""
+
+    def __init__(self, cfg: "EngineConfig", reason: str) -> None:
+        self.engine_id, self.engine_name, self.reason = cfg.id, cfg.name, reason
+        super().__init__(_SIGN_IN_TEXT[reason].format(name=cfg.name))
+
+
+@dataclass
+class Creds:
+    key_text: str | None
+    passphrase: str
+    password: str
+
+    def __repr__(self) -> str:  # never the secrets, also not in a traceback's locals
+        return f"Creds(key={'yes' if self.key_text else 'no'}, passphrase={'yes' if self.passphrase else 'no'}, password={'yes' if self.password else 'no'})"
+
+
+def key_encrypted(key_text: str) -> bool:
+    """Whether a private key needs a passphrase to be opened."""
+    try:
+        asyncssh.import_private_key(key_text, None)
+        return False
+    except (asyncssh.KeyImportError, ValueError) as e:
+        # Also an encrypted OpenSSH-format key where bcrypt is missing ("... encryption requires
+        # bcrypt"; the image has it): it needs a passphrase, and the sign-in's test then says what's wrong.
+        text = str(e).lower()
+        return "passphrase" in text or "encrypt" in text
+
+
 def _client_keys(key_text: str | None, passphrase: str) -> list | None:
     if not key_text:
         return None
     try:
         return [asyncssh.import_private_key(key_text, passphrase or None)]
     except (asyncssh.KeyImportError, ValueError) as e:
-        raise EngineError(f"Can't read the private key: {e}. If it's encrypted, enter its passphrase.")
+        raise BadPassphrase(f"Can't read the private key: {e}. If it's encrypted, enter its passphrase.")
 
 
 async def ssh_connect(host: str, port: int, user: str, *, key_text: str | None, passphrase: str, password: str, host_key: str | None):
@@ -169,7 +238,7 @@ async def ssh_connect(host: str, port: int, user: str, *, key_text: str | None, 
     except asyncssh.HostKeyNotVerifiable:
         raise EngineError("The server's host key doesn't match the pinned key. If the host was reinstalled, remove and re-add the engine.")
     except asyncssh.PermissionDenied:
-        raise EngineError(f"SSH authentication failed for {user}@{host}")
+        raise AuthRefused(f"SSH authentication failed for {user}@{host}")
     except (OSError, asyncssh.Error) as e:
         raise EngineError(f"SSH connection to {host}:{port} failed: {e}")
 
@@ -334,6 +403,7 @@ class Tunnel:
         self.lock = asyncio.Lock()
         self.last_error: str | None = None
         self.failed_at = 0.0
+        self.signed_out = False  # the last failure was NeedsSignIn (not cached: it costs nothing to ask again)
 
     @property
     def url(self) -> str:
@@ -350,19 +420,16 @@ class Tunnel:
                 return self.conn
             # Callers that queued behind a failed attempt get its answer instead of trying again one by
             # one (each up to CONNECT_TIMEOUT): with a server switched off, a dozen requests waited minutes.
-            if self.last_error is not None and asyncio.get_running_loop().time() - self.failed_at < RETRY_AFTER_FAILURE:
+            if self.last_error is not None and not self.signed_out and asyncio.get_running_loop().time() - self.failed_at < RETRY_AFTER_FAILURE:
                 raise EngineError(self.last_error)
-            key_text = None
-            if self.cfg.hasKey:
-                with open(key_path(self.cfg.id), encoding="utf-8") as f:
-                    key_text = f.read()
             try:
-                self.conn = await ssh_connect(
-                    self.cfg.host, self.cfg.port, self.cfg.user, key_text=key_text, passphrase=self.cfg.passphrase, password=self.cfg.password, host_key=self.cfg.hostKey
-                )
-                self.last_error = None
+                self.conn = await engines.connect(self.cfg)
+                self.last_error, self.signed_out = None, False
+            except NeedsSignIn as e:
+                self.last_error, self.signed_out = str(e), True
+                raise
             except EngineError as e:
-                self.last_error = str(e)
+                self.last_error, self.signed_out = str(e), False
                 self.failed_at = asyncio.get_running_loop().time()
                 raise
             return self.conn
@@ -439,6 +506,14 @@ class EngineManager:
         self.error: str | None = None
         self._startup: asyncio.Task | None = None
         self._switches: set[_Switch] = set()  # waiting for their turn or connecting; each can be cancelled
+        # Sign-in (see connect): passwords / passphrases the user didn't want remembered, in this process
+        # only (never written, logged, exported or sent to the UI); engines whose server refused what
+        # Pierside has (never tried again until the user signs in); a generation per engine, moved by
+        # every change of its credentials; one login at a time per engine.
+        self._session: dict[str, dict[str, str]] = {}
+        self._refused: set[str] = set()
+        self._gen: dict[str, int] = {}
+        self._login_locks: dict[str, asyncio.Lock] = {}
 
     @property
     def active_id(self) -> str:
@@ -461,7 +536,15 @@ class EngineManager:
         if self.is_local:
             return {"id": LOCAL_ID, "name": hostenv.local_engine_name(), "type": "local", "publicHost": "localhost", "color": self.registry.local_color}
         cfg = self.registry.engines[self.registry.active]
-        return {"id": cfg.id, "name": cfg.name, "type": "ssh", "publicHost": cfg.publicHost or cfg.host, "target": f"{cfg.user}@{cfg.host}:{cfg.port}", "color": cfg.color}
+        return {
+            "id": cfg.id,
+            "name": cfg.name,
+            "type": "ssh",
+            "publicHost": cfg.publicHost or cfg.host,
+            "target": f"{cfg.user}@{cfg.host}:{cfg.port}",
+            "color": cfg.color,
+            "signIn": self.sign_in_state(cfg),
+        }
 
     def list(self) -> list[dict]:
         local = {"id": LOCAL_ID, "name": hostenv.local_engine_name(), "type": "local", "active": self.is_local, "color": self.registry.local_color}
@@ -566,14 +649,186 @@ class EngineManager:
                 s.connecting.cancel()
         return bool(mine)
 
-    def add(self, cfg: EngineConfig, key_text: str | None) -> EngineConfig:
+    def add(self, cfg: EngineConfig, key_text: str | None, remember: bool = True) -> EngineConfig:
+        """A new SSH engine. Its password / passphrase (on `cfg`) is saved with `remember`, else kept in
+        memory only."""
         cfg.id = cfg.id or secrets.token_hex(6)
         if key_text:
             store_key(cfg.id, key_text)
             cfg.hasKey = True
+            cfg.keyEncrypted = key_encrypted(key_text)
+            cfg.authKind = "key"
+            cfg.password = ""
+        else:
+            cfg.authKind = "password" if cfg.password else ""
+            cfg.passphrase = ""
+        if not remember:
+            mem = {k: getattr(cfg, k) for k in ("password", "passphrase") if getattr(cfg, k)}
+            if mem:
+                self._session[cfg.id] = mem
+            cfg.password = cfg.passphrase = ""
         self.registry.engines[cfg.id] = cfg
         self.registry.save()
         return cfg
+
+    # ---- sign-in -----------------------------------------------------------------------------------
+
+    def secret_kept(self, cfg: EngineConfig) -> str | None:
+        """Where the password / passphrase of an engine is: "saved", "memory" or None (none)."""
+        name = "passphrase" if cfg.hasKey else "password"
+        if getattr(cfg, name):
+            return "saved"
+        if (self._session.get(cfg.id) or {}).get(name):
+            return "memory"
+        return None
+
+    def sign_in_state(self, cfg: EngineConfig) -> str:
+        """saved (can connect after a restart) | memory (until the backend restarts) | needed | refused."""
+        if cfg.id in self._refused:
+            return "refused"
+        kept = self.secret_kept(cfg)
+        if cfg.hasKey:
+            if not cfg.keyEncrypted:
+                return "saved"
+            return kept or "needed"
+        return kept or "needed"
+
+    def needs_sign_in(self, engine_id: str) -> bool:
+        cfg = self.registry.engines.get(engine_id)
+        return cfg is not None and self.sign_in_state(cfg) in ("needed", "refused")
+
+    def require_signed_in(self, engine_id: str) -> None:
+        """NeedsSignIn for an SSH engine that can't connect until the user signs in (a quick check
+        before starting a job on it)."""
+        cfg = self.registry.engines.get(engine_id)
+        if cfg is not None and self.needs_sign_in(engine_id):
+            self.credentials(cfg)
+
+    def credentials(self, cfg: EngineConfig) -> Creds:
+        """What a connection to this engine logs in with: the only way connections get them. Raises
+        NeedsSignIn when something is missing or the server refused what Pierside has."""
+        if cfg.id in self._refused:
+            raise NeedsSignIn(cfg, "refused")
+        mem = self._session.get(cfg.id) or {}
+        password = cfg.password or mem.get("password", "")
+        if cfg.hasKey:
+            try:
+                with open(key_path(cfg.id), encoding="utf-8") as f:
+                    key_text = f.read()
+            except FileNotFoundError:
+                raise NeedsSignIn(cfg, "credentials")
+            passphrase = cfg.passphrase or mem.get("passphrase", "")
+            if cfg.keyEncrypted and not passphrase:
+                raise NeedsSignIn(cfg, "passphrase")
+            return Creds(key_text, passphrase, password)
+        if not password:
+            raise NeedsSignIn(cfg, "password" if cfg.authKind == "password" else "credentials")
+        return Creds(None, "", password)
+
+    async def connect(self, cfg: EngineConfig):
+        """An SSH connection to the engine's server. One login at a time per engine, so connections
+        opened together (tunnels, watching, AI access, forwards) make one attempt; a refused one marks
+        the engine (never tried again until the user signs in: servers ban an address after a few)."""
+        async with self._login_locks.setdefault(cfg.id, asyncio.Lock()):
+            creds = self.credentials(cfg)
+            gen = self._gen.get(cfg.id, 0)
+            try:
+                return await ssh_connect(cfg.host, cfg.port, cfg.user, key_text=creds.key_text, passphrase=creds.passphrase, password=creds.password, host_key=cfg.hostKey)
+            except (AuthRefused, BadPassphrase) as e:
+                if self._gen.get(cfg.id, 0) != gen or cfg.id not in self.registry.engines:
+                    raise  # the user signed in (or removed it) meanwhile: not about the current credentials
+                if isinstance(e, BadPassphrase) and not creds.passphrase:
+                    # The key turned out to be encrypted: it needs a passphrase, nothing was refused.
+                    cfg.keyEncrypted = True
+                    self.registry.save()
+                    self._signed_out(cfg.id)
+                    raise NeedsSignIn(cfg, "passphrase") from None
+                self._refused.add(cfg.id)
+                self._session.pop(cfg.id, None)
+                log.warning("%s: the server refused the login (%s); not trying again until the user signs in", cfg.name, type(e).__name__)
+                self._signed_out(cfg.id)
+                raise NeedsSignIn(cfg, "refused") from None
+
+    def _signed_out(self, engine_id: str) -> None:
+        """An engine just became signed out: background watching picks it up at once."""
+        from app.services.watch import watch  # late: watch imports this module
+
+        watch.refresh_sign_in(engine_id)
+
+    def set_credentials(self, engine_id: str, key_text: str | None, passphrase: str, password: str, remember: bool = False) -> None:
+        """Sign in: new credentials for an SSH engine. Check them first with probe(); the next connection
+        uses them. `key_text` None with a key stored: only the passphrase is new. The password /
+        passphrase is saved with `remember`, else kept in memory until the backend restarts."""
+        cfg = self.registry.engines.get(engine_id)
+        if cfg is None:
+            raise EngineError("Unknown engine")
+        if key_text:
+            store_key(engine_id, key_text)
+            cfg.hasKey, cfg.keyEncrypted, cfg.authKind = True, key_encrypted(key_text), "key"
+        elif password:
+            delete_key(engine_id)
+            cfg.hasKey, cfg.keyEncrypted, cfg.authKind = False, False, "password"
+        elif not cfg.hasKey:
+            raise EngineError("Provide a private key or a password")
+        field_name, value = ("passphrase", passphrase if cfg.keyEncrypted else "") if cfg.hasKey else ("password", password)
+        cfg.password = cfg.passphrase = ""
+        self._session.pop(engine_id, None)
+        if remember:
+            setattr(cfg, field_name, value)
+        elif value:
+            self._session[engine_id] = {field_name: value}
+        self.registry.save()
+        self._refused.discard(engine_id)
+        self._gen[engine_id] = self._gen.get(engine_id, 0) + 1
+        self._credentials_changed(engine_id)
+
+    def _credentials_changed(self, engine_id: str) -> None:
+        """After a sign-in: every connection that failed for want of them tries again at once."""
+        from app.services import notifications
+        from app.services.forwards import forwards
+        from app.services.mcp_access import clients as mcp_clients
+        from app.services.watch import watch
+
+        if self.tunnel is not None and self.tunnel.cfg.id == engine_id:
+            self.tunnel.last_error, self.tunnel.signed_out = None, False
+            if self.tunnel.conn is not None:
+                self.tunnel.conn.close()  # the next request logs in with the new credentials
+        mcp_clients.reset_failure(engine_id)
+        watch.signed_in(engine_id)
+        forwards.reset_ssh(engine_id)
+        notifications.notifications.mark_key_read(f"signin:{engine_id}")
+
+    async def forget(self, engine_id: str, what: str) -> None:
+        """Forget an engine's password / passphrase ("secret", saved and in memory) or its key ("key",
+        with its passphrase), and close its SSH connections everywhere, so nothing keeps using them."""
+        cfg = self.registry.engines.get(engine_id)
+        if cfg is None:
+            raise EngineError("Unknown engine")
+        if what not in ("secret", "key"):
+            raise EngineError("Forget what: secret or key")
+        cfg.password = cfg.passphrase = ""
+        self._session.pop(engine_id, None)
+        if what == "key":
+            delete_key(engine_id)
+            cfg.hasKey, cfg.keyEncrypted = False, False
+        self.registry.save()
+        self._refused.discard(engine_id)
+        self._gen[engine_id] = self._gen.get(engine_id, 0) + 1
+        await self.close_connections(engine_id)
+        self._signed_out(engine_id)
+
+    async def close_connections(self, engine_id: str) -> None:
+        from app.services.forwards import forwards
+        from app.services.mcp_access import clients as mcp_clients
+        from app.services.watch import watch
+
+        if self.tunnel is not None and self.tunnel.cfg.id == engine_id and self.tunnel.conn is not None:
+            self.tunnel.conn.close()
+        for close in (mcp_clients.close(engine_id), watch.close_engine(engine_id), forwards.drop_ssh(engine_id)):
+            try:
+                await close
+            except Exception as e:
+                log.warning("closing %s's connections: %s", engine_id, e)
 
     def update(self, engine_id: str, name: str | None, color: str | None) -> None:
         if engine_id == LOCAL_ID:
@@ -595,6 +850,9 @@ class EngineManager:
         self.registry.engines.pop(engine_id, None)
         delete_key(engine_id)
         self.registry.save()
+        self._session.pop(engine_id, None)
+        self._refused.discard(engine_id)
+        self._gen[engine_id] = self._gen.get(engine_id, 0) + 1  # a login still under way isn't marked
 
 
 engines = EngineManager()

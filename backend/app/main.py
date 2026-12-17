@@ -15,10 +15,10 @@ from app import timing
 from app.config import WS_TOKEN, public_port
 from app.security import DEV_ORIGINS
 from app.routers import downloads as downloads_router
-from app.routers import builds as builds_router, commands, compose, glance, hostperf, containers, imageupdates as imageupdates_router, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, notifications as notifications_router, projects, registries, scans, standalone, swarm, system, volumes
+from app.routers import builds as builds_router, commands, compose, glance, hostperf, containers, imageupdates as imageupdates_router, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, notifications as notifications_router, projects, registries, scans, settingsxfer as settingsxfer_router, standalone, swarm, system, volumes
 from app.services import hostenv, scanjobs, scanner, scanstore, snapshot, volumecopy, volumexfer
 from app.services.docker_client import POOL_WAIT_S, close_docker, get_docker
-from app.services.engines import LOCAL_URL, engines
+from app.services.engines import LOCAL_URL, NeedsSignIn, engines
 from app.services.hub import hub
 from app.services.forwards import forwards
 from app.services.selfport import discover_public_port
@@ -155,6 +155,13 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(NeedsSignIn)
+async def needs_sign_in_handler(_req: Request, exc: NeedsSignIn):
+    # An SSH engine that can't connect until the user signs in: the UI offers its sign-in dialog.
+    answer = engines_router.sign_in_needed(exc)
+    return JSONResponse(status_code=answer.status_code, content={"detail": answer.detail})
+
+
 @app.exception_handler(aiodocker.DockerError)
 async def docker_error_handler(_req: Request, exc: aiodocker.DockerError):
     msg = exc.message.get("message") if isinstance(exc.message, dict) else str(exc.message)
@@ -235,6 +242,7 @@ app.include_router(swarm.router)
 app.include_router(engines_router.router)
 app.include_router(standalone.router)
 app.include_router(commands.router)
+app.include_router(settingsxfer_router.router)
 app.include_router(glance.router)
 app.include_router(imageupdates_router.router)
 app.include_router(registries.router)

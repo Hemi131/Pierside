@@ -20,6 +20,8 @@ export interface GlanceEngine {
   polling: boolean;
   /** A watched engine whose connection keeps failing. */
   down: boolean;
+  /** An SSH engine Pierside can't log in to until the user signs in: never connected to meanwhile. */
+  signedOut?: boolean;
   /** An alert when a running container's image has a newer one in its registry. */
   imageUpdateAlerts?: boolean;
   // The last snapshot (absent until the first one).

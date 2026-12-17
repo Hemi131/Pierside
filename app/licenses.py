@@ -3,8 +3,9 @@
   python app/licenses.py prepare [--strict]
       Pierside's LICENSE, NOTICE and THIRD_PARTY_NOTICES.md, the crates' licences (cargo about generate,
       src-tauri/about.toml and about.hbs), the Go licence of the setup helper (licenses-extra/go.txt) and,
-      on Windows, the WebView2 loader's licence and the package list of Pierside's own engine
-      (app/engine/out/engine-licenses.txt, when built). Without cargo-about a placeholder says so,
+      on Windows, the WebView2 loader's licence, the package list of Pierside's own engine
+      (app/engine/out/engine-licenses.txt, when built) and the licences of the docker CLI it downloads
+      for terminals (app/engine/out/cli-licenses.txt, when built). Without cargo-about a placeholder says so,
       unless --strict (CI), which fails instead.
   python app/licenses.py linux-libs <AppImage> [<version>]
       Lists what the AppImage carries besides Pierside's own files: each library and data file with its
@@ -69,6 +70,13 @@ def prepare(strict: bool) -> None:
             shutil.copyfile(engine, OUT / "engine.txt")
         elif strict and os.environ.get("PIERSIDE_ENGINE_URL"):
             sys.exit(f"{engine} is missing (make.ps1 engine-rootfs, or the CI's engine job)")
+        # The docker CLI for terminals the app downloads with it (cli_download.rs): written and checked by
+        # its build (app/engine/cli-licenses.sh). A build that carries its download must carry the list.
+        cli = APP / "engine" / "out" / "cli-licenses.txt"
+        if cli.is_file():
+            shutil.copyfile(cli, OUT / "docker-cli.txt")
+        elif strict and os.environ.get("PIERSIDE_CLI_URL"):
+            sys.exit(f"{cli} is missing (make.ps1 engine-cli, or the CI's engine job)")
     target = OUT / "app.txt"
     if shutil.which("cargo-about") is None:
         if strict:

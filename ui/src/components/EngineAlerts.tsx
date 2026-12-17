@@ -97,6 +97,7 @@ const TITLES: Record<string, string> = {
   "server-load": "Server under high load",
   "server-disk": "Server disk almost full",
   "engine-up": "Engine is back",
+  "engine-signed-out": "Not watching this engine",
   "image-update": "Newer image available",
 };
 

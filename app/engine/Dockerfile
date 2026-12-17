@@ -45,3 +45,31 @@ RUN mkdir /out \
 
 FROM scratch AS out
 COPY --from=pack /out/ /
+
+# The docker CLI for Windows terminals, which the desktop app downloads on demand (cli_download.rs):
+# cross-built from the source archives of the engine's own docker packages (sources/, made by
+# notices.sh: make.ps1 engine-notices), so the versions match the engine's. Built by
+# `make.ps1 engine-cli` / CI into out/pierside-docker-cli-<VERSION>-windows-x86_64.tar.gz (+ .sha256)
+# and out/cli-licenses.txt. Two named contexts: `sources`, a folder with only the docker, docker-cli-compose
+# and docker-cli-buildx folders of sources/ (all of sources/ isn't sendable: BuildKit refuses some of
+# aports' files), and `extra`, app/licenses-extra (Go's licence, go.txt):
+#   docker buildx build --target cli-out --build-context sources=<that folder> \
+#     --build-context extra=app/licenses-extra --build-arg VERSION=<v> \
+#     --output type=local,dest=app/engine/out app/engine
+FROM base AS windows-cli
+RUN apk add --no-cache go
+COPY windows-cli.sh cli-licenses.sh /cli/
+COPY notices/ /cli/notices/
+COPY license-texts/ /cli/license-texts/
+COPY --from=extra go.txt /cli/go.txt
+ARG VERSION=0.0.0
+RUN --mount=type=bind,from=sources,target=/sources \
+    sh /cli/windows-cli.sh /sources /out "$VERSION" \
+ && sh /cli/cli-licenses.sh /cli /b/modules /cli/go.txt /out/cli-licenses.txt "$VERSION" \
+ && cp /out/cli-licenses.txt /out/docker-cli/LICENSES.txt \
+ && f=pierside-docker-cli-$VERSION-windows-x86_64.tar.gz \
+ && tar -C /out/docker-cli --numeric-owner --owner=0 --group=0 --mtime=@0 --sort=name -cf - . | gzip -9n >/out/$f \
+ && cd /out && sha256sum $f >$f.sha256
+
+FROM scratch AS cli-out
+COPY --from=windows-cli /out/pierside-docker-cli-* /out/cli-licenses.txt /

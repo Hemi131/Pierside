@@ -18,9 +18,11 @@ Free and open source (Apache-2.0). No account, no telemetry.
 
 ## Get Pierside
 
+Start with no Docker at all, or with the engine you have. Your servers come along either way: every way below has the same features, SSH engines and AI access included.
+
 | | How | Details |
 |---|---|---|
-| **Desktop app** (recommended) | From the [newest release](https://github.com/Hemi131/Pierside/releases/latest): Windows `Pierside_<version>_x64-setup.exe`, Linux `Pierside_<version>_amd64.AppImage` or `.deb`. Works with Rancher Desktop, Docker Desktop or Docker Engine (on Linux, or in WSL on Windows); no Docker on Windows yet? It can bring its own engine, so you need only WSL 2. Updates itself. | [Desktop app](docs/desktop-app.md) |
+| **Desktop app** (recommended) | From the [newest release](https://github.com/Hemi131/Pierside/releases/latest): Windows `Pierside_<version>_x64-setup.exe`, Linux `Pierside_<version>_amd64.AppImage` or `.deb`. Works with Rancher Desktop, Docker Desktop or Docker Engine (on Linux, or in WSL on Windows); no Docker on Windows yet? It can bring its own engine, usable from your terminal too, so you need only WSL 2. Updates itself. | [Desktop app](docs/desktop-app.md) |
 | **Rancher Desktop extension** | `rdctl extension install ghcr.io/hemi131/pierside:latest` | [Rancher Desktop](docs/rancher-desktop.md) |
 | **Docker Desktop extension** | `docker extension install ghcr.io/hemi131/pierside-extension:latest` | [Docker Desktop](docs/docker-desktop.md) |
 
@@ -69,7 +71,7 @@ Also on [pierside.dev](https://pierside.dev), with search.
 Pierside runs entirely on your machine and has no telemetry. An AI assistant only sees what you share with it under [AI access](docs/ai-access.md), which is off until you create a connection. The requests Pierside makes on its own:
 
 - a once-a-day check of this repository's newest release number on GitHub, which sends nothing about your installation and can be switched off (click the version in the footer);
-- in the desktop app: pulling its backend image from ghcr.io when it starts a new version, and, after that check found a newer release, downloading the update's description (`latest.json`) and package from GitHub;
+- in the desktop app: pulling its backend image from ghcr.io when it starts a new version, and, after that check found a newer release, downloading the update's description (`latest.json`) and package from GitHub; on Windows, when you choose Pierside's own engine, downloading the engine (and the Docker CLI, if your computer has no `docker` command) from the same GitHub release, again when a new version of the app brings a new one;
 - when you scan an image for vulnerabilities: the engine downloads the scanner from ghcr.io and its vulnerability database (at most once a day); and while the Images list or an image's Vulnerabilities tab is open, Pierside asks ghcr.io (at most every 30 minutes) when the newest database was published. See [Vulnerability scanning](docs/image-scanning.md).
 - for running containers: Pierside asks the registry of each container's image (Docker Hub, ghcr.io, …) for the newest digest of its tag, without downloading it, at most every six hours per image. This can be switched off in About. See [Image updates](docs/image-updates.md).
 - when you search in the Pull dialog: Pierside sends what you typed to Docker Hub's search, and the chosen repository's name to Docker Hub for its tags, without any login.

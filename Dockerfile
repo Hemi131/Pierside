@@ -52,10 +52,18 @@ RUN case "$BUILDARCH" in \
  && rm "$f"
 COPY --from=native-sources /sdists /sdists
 COPY backend/about.toml backend/about.hbs /cfg/
+# A crate in a subfolder of its sdist (bcrypt: src/_bcrypt) is the one folder with a Cargo.lock.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     mkdir -p /out && while read -r name version file; do \
       mkdir -p "/src/$name" && tar -xzf "/sdists/$file" -C "/src/$name" --strip-components=1 \
-      && cargo about generate --fail --workspace -c /cfg/about.toml -m "/src/$name/Cargo.toml" /cfg/about.hbs -o "/out/$name-$version.txt" \
+      && m="/src/$name/Cargo.toml" \
+      && if [ ! -f "$m" ]; then \
+           locks=$(find "/src/$name" -name Cargo.lock) \
+           && [ "$(printf '%s\n' "$locks" | grep -c .)" = 1 ] \
+           || { echo "$file: no Cargo.toml at the root and not exactly one Cargo.lock: $locks" >&2; exit 1; }; \
+           m="$(dirname "$locks")/Cargo.toml"; \
+         fi \
+      && cargo about generate --fail --workspace -c /cfg/about.toml -m "$m" /cfg/about.hbs -o "/out/$name-$version.txt" \
       || exit 1; \
     done < /sdists/list
 

@@ -41,6 +41,18 @@ auto-launch = "0.6"
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows-core = "0.62"
+# The named pipe that lets the user's docker CLI reach Pierside's own engine (cli_pipe.rs): tokio's pipe
+# server and processes (the version Tauri already runs on), its security descriptor, the user's PATH
+# and the broadcast that tells running programs about it (cli_path.rs).
+tokio = { version = "1", features = ["net", "io-util", "process", "rt", "macros", "sync", "time"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.56"
 
 # The notification plugin shows notifications in the background and reports success either way; asking
 # the session bus for the notification service first tells the UI when nothing can appear.

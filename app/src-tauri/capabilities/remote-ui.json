@@ -29,6 +29,11 @@
     "allow-own-engine-compact",
     "allow-own-engine-take-result",
     "allow-own-engine-open-wslconfig",
+    "allow-cli-context-status",
+    "allow-cli-context-set",
+    "allow-cli-context-use",
+    "allow-cli-context-answered",
+    "allow-cli-download",
     "dialog:allow-open",
     "notification:default",
     "opener:default"

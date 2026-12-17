@@ -10,7 +10,13 @@ Pierside comes three ways. All three are the same Pierside, with the same featur
 | **Updates** | Updates itself: **Update and restart** in About | Three commands, shown in Pierside when a new version is out | One or two commands, shown in Pierside |
 | **What differs** | Its own window; Compose and the Docker console use your own `docker` command | **Open in separate window** for a second monitor | No system notifications (alerts show in Pierside's window) |
 
-Not sure? Take the **desktop app**; on Windows without Docker, it sets up an engine for you. If you already live in Rancher Desktop or Docker Desktop and want Pierside right there, take that extension. Several can be installed together: each keeps its own settings (see [Using the app next to an extension](desktop-app.md#using-the-app-next-to-an-extension)).
+Not sure? Start where you are:
+
+- **No Docker yet** (Windows): the **desktop app** sets up an engine of its own, with the `docker` command for your terminal. Nothing else to install.
+- **You already have an engine**: the **desktop app** works with it. If you live in Rancher Desktop, the **Rancher Desktop extension** puts Pierside right there.
+- **Just trying it**: the **Docker Desktop extension**, without switching anything.
+
+Whichever way you start, your [servers over SSH](remote-engines.md), [AI access](ai-access.md) and everything else come along. Several can be installed together: each keeps its own settings (see [Using the app next to an extension](desktop-app.md#using-the-app-next-to-an-extension)).
 
 macOS: the Rancher Desktop and Docker Desktop extensions work there; the desktop app isn't available for macOS yet.
 
@@ -27,6 +33,17 @@ Pierside follows the theme around it: Rancher Desktop's or Docker Desktop's own 
 ### Update check
 
 Once a day Pierside asks GitHub for the newest release number. Nothing about your installation is sent. When a newer release exists, the footer shows **Update available**, with what to do for your installation. To switch the check off, click the version in the footer and turn off **Check for new versions**. In the desktop app this also stops it from looking for updates of itself.
+
+### Move your settings
+
+Each Pierside keeps its settings on its own: the desktop app, each extension, and the app on each local engine (choosing another engine starts a new backend there). To take them along, click the version in the footer, then **Your settings → Export…** in one Pierside and **Import…** in the other.
+
+- **What can go along:** SSH engines, AI access connections, terminal commands, remembered Compose projects, alerts and Engines at a glance, the scanner source, the update and registry login switches, and, if you tick them, Server files and root terminal permissions, port forwards and the view's own choices (columns, filters, appearance). Scan results, build history and notifications stay where they are.
+- **Keys and passwords** go along only if you tick **Include SSH keys and passwords**, encrypted with a password you choose; the import asks for it. Anyone with the file and the password can log in to your servers, so keep it safe. Without them, the Engines page shows **Sign in…** next to each imported engine: give its key or password there, and Pierside checks it against the server's host key it already knows. A password or passphrase Pierside keeps only until it restarts (**Remember** unticked, see [Where credentials are stored](remote-engines.md#where-credentials-are-stored)) is never in the file: sign in to that engine after importing. Imported passwords and passphrases are saved.
+- **AI access connections** keep their ids, so assistants already set up still find them, but not their trust periods. A connection using a token needs a new token.
+- **The import** shows what the file holds and what it would change. Nothing is deleted; where the file and this Pierside differ, such as a command with the same name, you choose which to keep. An SSH engine already there (same server, port and user) is kept as it is, and the file's settings for it are applied to it. Settings for the file's local engine go to this local engine. Pierside reloads when the import is done.
+
+A Pierside with nothing set up yet offers the import on its Engines page.
 
 ### Which tag?
 

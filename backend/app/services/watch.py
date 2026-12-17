@@ -15,6 +15,10 @@ notification center (services/notifications.py, also the page's recent alerts) a
 
 Alerts are shown by the UI (toast / desktop notification), so only while a Pierside page is open;
 the notification center keeps what happened in between, across restarts too.
+
+A signed-out SSH engine (engines.sign_in_state: needed / refused) is never connected to from here:
+its snapshot says so, its watching waits until the user signs in (signed_in), and a watched one gets
+one notification (key signin:<id>) while it stays signed out.
 """
 
 import asyncio
@@ -28,7 +32,7 @@ import aiodocker
 
 from app.services import docker_client
 from app.services.alerts import Alerts, ServerRules, _timestamp, confirm
-from app.services.engines import DATA_DIR, LOCAL_ID, engines
+from app.services.engines import DATA_DIR, LOCAL_ID, NeedsSignIn, engines
 from app.services.notifications import notifications
 from app.services.mcp_access import EngineClients
 from app.services.store import write_json
@@ -149,6 +153,8 @@ class Watch:
         self._down: set[str] = set()
         self._clients = EngineClients("watch", idle_close_s=None)
         self._wake = asyncio.Event()
+        self._signin_events: dict[str, asyncio.Event] = {}  # set (and replaced) when the user signs in
+        self._told_signed_out: set[str] = set()  # watched engines told about while signed out
         self._task: asyncio.Task | None = None
 
     # ---- settings ----------------------------------------------------------------------------
@@ -229,6 +235,49 @@ class Watch:
         self._forced = {e["id"] for e in engines.list()}
         self._wake.set()
 
+    # ---- sign-in (engines.py) ------------------------------------------------------------------
+    def refresh_sign_in(self, engine_id: str) -> None:
+        """The engine just became signed out (refused, forgotten): take its snapshot again now."""
+        self._forced.add(engine_id)
+        self._wake.set()
+
+    def signed_in(self, engine_id: str) -> None:
+        """The user signed in to the engine: its watching goes on at once."""
+        self._told_signed_out.discard(engine_id)
+        ev = self._signin_events.pop(engine_id, None)
+        if ev is not None:
+            ev.set()
+        self._clients.reset_failure(engine_id)
+        self._forced.add(engine_id)
+        self._wake.set()
+
+    async def close_engine(self, engine_id: str) -> None:
+        """Its credentials were forgotten: close this module's connections to it."""
+        await self._clients.close(engine_id)
+
+    async def _wait_signed_in(self, engine_id: str) -> None:
+        """Return when the engine can connect; while it is signed out, tell the user once (a watched
+        engine) and wait for the sign-in, without any attempt to connect."""
+        while engines.needs_sign_in(engine_id):
+            await self._clients.close(engine_id)
+            self._tell_signed_out(engine_id)
+            ev = self._signin_events.setdefault(engine_id, asyncio.Event())
+            try:
+                await asyncio.wait_for(ev.wait(), 60)  # and look again now and then
+            except asyncio.TimeoutError:
+                pass
+
+    def _tell_signed_out(self, engine_id: str) -> None:
+        if engine_id in self._told_signed_out:
+            return
+        if engine_id not in self.background and engine_id not in self.server_alerts and engine_id not in self.image_alerts:
+            return
+        self._told_signed_out.add(engine_id)
+        self.emit(
+            engine_id,
+            _engine_alert("engine-signed-out", "warning", engine_id, "is signed out, so Pierside isn't watching it right now: sign in to it to watch it again."),
+        )
+
     async def forget(self, engine_id: str) -> None:
         """An engine was removed: stop following it and close its connection now."""
         for tasks in (self._followers, self._server_checks, self._image_checks):
@@ -236,6 +285,8 @@ class Watch:
             if task:
                 task.cancel()
         self._down.discard(engine_id)
+        self._told_signed_out.discard(engine_id)
+        self._signin_events.pop(engine_id, None)
         self.snaps.pop(engine_id, None)
         self._used.pop(engine_id, None)
         if engine_id in self.background or engine_id in self.server_alerts or engine_id in self.image_alerts:
@@ -267,6 +318,8 @@ class Watch:
                     "imageUpdateAlerts": e["id"] in self.image_alerts,
                     "polling": e["id"] in self._polling,
                     "down": e["id"] in self._down,
+                    "signIn": e.get("signIn"),
+                    "signedOut": e.get("signIn") in ("needed", "refused"),
                 }
             )
         from app.services import imageupdates
@@ -359,6 +412,16 @@ class Watch:
         return await asyncio.wait_for(self._clients.get(engine_id), TIMEOUT_S)
 
     async def _poll(self, engine_id: str) -> None:
+        if engines.needs_sign_in(engine_id):  # nothing to connect with: no attempt
+            self._polling.discard(engine_id)
+            reason = "Signed out"
+            cfg = engines.registry.engines.get(engine_id)
+            try:
+                engines.credentials(cfg)
+            except Exception as e:  # NeedsSignIn: its text names the reason
+                reason = str(e)
+            self.snaps[engine_id] = {"reachable": False, "signedOut": True, "error": reason, "updatedAt": time.time()}
+            return
         try:
             docker = await self._docker_for(engine_id)
             snap, running = await overview(docker)
@@ -426,6 +489,7 @@ class Watch:
 
         await asyncio.sleep(5)  # not in the middle of startup
         while True:
+            await self._wait_signed_in(engine_id)
             if imageupdates.enabled():
                 try:
                     docker = await self._docker_for(engine_id)
@@ -438,6 +502,8 @@ class Watch:
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
+                    if engines.needs_sign_in(engine_id):
+                        continue  # the loop's start waits for the sign-in
                     log.info("image update check %s: %s", engine_id, e)  # an unreachable engine is the follower's to report
                     if engine_id != engines.active_id and not self.covers(engine_id):
                         await self._clients.drop(engine_id)
@@ -453,6 +519,7 @@ class Watch:
         prev_vm: dict | None = None
         prev_at = 0.0
         while True:
+            await self._wait_signed_in(engine_id)
             try:
                 conn = await asyncio.wait_for(self._clients.ssh(engine_id), TIMEOUT_S)
                 # The script on stdin, with its own marker (see hostperf: never in a command line).
@@ -479,6 +546,8 @@ class Watch:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                if engines.needs_sign_in(engine_id):
+                    continue  # the loop's start waits for the sign-in
                 log.info("server check %s: %s", engine_id, e)  # an unreachable server is the follower's to report
                 # A followed engine's connection belongs to its event follower (which reconnects itself):
                 # dropping it here would cut the event stream every time a check fails.
@@ -491,6 +560,7 @@ class Watch:
         failures = 0
         while True:
             swarm: asyncio.Task | None = None
+            await self._wait_signed_in(engine_id)
             try:
                 docker = await asyncio.wait_for(self._clients.get(engine_id), TIMEOUT_S)
                 await asyncio.wait_for(docker._query_json("version"), TIMEOUT_S)
@@ -509,9 +579,11 @@ class Watch:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                await self._clients.drop(engine_id)
+                if isinstance(e, NeedsSignIn) or engines.needs_sign_in(engine_id):
+                    continue  # not down: signed out (the loop's start waits for the sign-in)
                 failures += 1
                 log.info("watch %s: %s", engine_id, e)
-                await self._clients.drop(engine_id)
                 if failures >= DOWN_AFTER_FAILURES and engine_id not in self._down:
                     self._down.add(engine_id)
                     self.emit(engine_id, _engine_alert("engine-down", "error", engine_id, f"can't be reached: {(str(e) or type(e).__name__)[:200]}"))

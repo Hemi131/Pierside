@@ -1,5 +1,5 @@
 import { ReactNode, useEffect, useState } from "react";
-import { Box, Button, CircularProgress, Divider, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack, Tooltip, Typography } from "@mui/material";
+import { Box, Button, CircularProgress, Divider, IconButton, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack, Tooltip, Typography, useMediaQuery } from "@mui/material";
 import CloseIcon from "@mui/icons-material/Close";
 import ComputerIcon from "@mui/icons-material/Computer";
 import CloudOutlinedIcon from "@mui/icons-material/CloudOutlined";
@@ -9,6 +9,7 @@ import { api, openExternal } from "../api/ddclient";
 import { host } from "../host";
 import { useHostInfo } from "../hooks/useHostInfo";
 import { usePersistentState } from "../hooks/usePersistentState";
+import { useElementWidth } from "../hooks/useElementWidth";
 import OpenInNewIcon from "@mui/icons-material/OpenInNew";
 import KeyboardDoubleArrowLeftIcon from "@mui/icons-material/KeyboardDoubleArrowLeft";
 import KeyboardDoubleArrowRightIcon from "@mui/icons-material/KeyboardDoubleArrowRight";
@@ -25,6 +26,8 @@ import { EngineAlerts } from "./EngineAlerts";
 import { RegistryCredentialsSync } from "../api/registries";
 import { ComposeDialogHost } from "./compose/ComposeDialog";
 import { BuildDialogHost } from "../views/builds/BuildDialog";
+import { EngineSignInHost } from "./EngineSignIn";
+import { useFeedback } from "./Feedback";
 import { ContainerUpdateHost } from "./ContainerUpdate";
 import { EditContainerHost } from "./EditContainerDialog";
 import { RenameContainerHost } from "./RenameContainer";
@@ -32,7 +35,7 @@ import { TerminalPanel } from "./terminal/TerminalPanel";
 import { ForwardDialogHost } from "./ForwardDialog";
 import { AccessPrompt } from "../views/access/AccessPrompt";
 import { VersionFooter } from "./AboutDialog";
-import { OwnEngineResult } from "./OwnEngineSettingsDialog";
+import { CliContextPrompt, OwnEngineResult } from "./OwnEngineSettingsDialog";
 import SettingsEthernetIcon from "@mui/icons-material/SettingsEthernet";
 import TerminalIcon from "@mui/icons-material/Terminal";
 import LanOutlinedIcon from "@mui/icons-material/LanOutlined";
@@ -68,6 +71,7 @@ function EngineSwitcher({ collapsed, glance }: { collapsed: boolean; glance: boo
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const [list, setList] = useState<EngineList | null>(null);
   const switching = useSwitching();
+  const { toast } = useFeedback();
   const meta = engine?.engine;
   const open = (el: HTMLElement) => {
     setAnchor(el);
@@ -130,7 +134,7 @@ function EngineSwitcher({ collapsed, glance }: { collapsed: boolean; glance: boo
             onClick={() => {
               if (e.active) return setAnchor(null);
               activateEngine(e.id).catch((err) => {
-                switchFailed(err, window.alert);
+                switchFailed(err, (m) => toast("error", m)); // never window.alert unbound: it threw, so nothing was shown
               });
             }}
           >
@@ -177,7 +181,16 @@ async function openSeparateWindow() {
 
 function Sidebar({ route }: { route: string[] }) {
   const active = sectionOf(route);
-  const [collapsed, setCollapsed] = usePersistentState("sidebar.collapsed", false);
+  const [savedCollapsed, setSavedCollapsed] = usePersistentState("sidebar.collapsed", false);
+  // A narrow window shows the sidebar collapsed. Expanding it there holds only while the window stays
+  // narrow, and never changes the saved choice, which a wide window keeps using.
+  const narrowWindow = useMediaQuery("(max-width: 1100px)", { noSsr: true });
+  const [narrowExpanded, setNarrowExpanded] = useState(false);
+  useEffect(() => {
+    if (!narrowWindow) setNarrowExpanded(false);
+  }, [narrowWindow]);
+  const collapsed = narrowWindow ? !narrowExpanded : savedCollapsed;
+  const setCollapsed = (c: boolean) => (narrowWindow ? setNarrowExpanded(!c) : setSavedCollapsed(c));
   const { containers } = useEngine();
   // Containers needing attention: unhealthy, or stuck restarting.
   const troubled = (containers ?? []).filter((c) => !c.isSystem && !c.isExtension && (c.health === "unhealthy" || c.state === "restarting"));
@@ -286,12 +299,31 @@ function Footer({ route, terminalOpen, onToggleTerminal }: { route: string[]; te
   const ok = engine?.ok;
   const ncpu = totals?.ncpu ?? engine?.info?.ncpu;
   const memTotal = totals?.memTotal ?? engine?.info?.memTotal;
+  // A narrow footer shows its buttons as icons, then drops the totals after CPU and RAM.
+  const [footerRef, width] = useElementWidth<HTMLDivElement>();
+  const iconsOnly = width !== null && width < 1100;
+  const noTotals = width !== null && width < 800;
+  const footButton = (label: string, tip: string, icon: ReactNode, on: boolean, onClick: () => void) =>
+    iconsOnly ? (
+      <Tooltip title={`${label}: ${tip}`}>
+        <IconButton size="small" color={on ? "primary" : "inherit"} onClick={onClick} aria-label={label} sx={{ p: 0.5 }}>
+          {icon}
+        </IconButton>
+      </Tooltip>
+    ) : (
+      <Tooltip describeChild title={tip}>
+        <Button size="small" color={on ? "primary" : "inherit"} startIcon={icon} onClick={onClick} sx={{ minHeight: 0, py: 0.25, whiteSpace: "nowrap" }}>
+          {label}
+        </Button>
+      </Tooltip>
+    );
   return (
     <Stack
+      ref={footerRef}
       direction="row"
       alignItems="center"
-      spacing={3}
-      sx={{ height: 32, px: 2, borderTop: 1, borderColor: "divider", bgcolor: "background.paper", flexShrink: 0, fontSize: 12, color: "text.secondary" }}
+      spacing={iconsOnly ? 1.5 : 3}
+      sx={{ height: 32, px: 2, overflow: "hidden", whiteSpace: "nowrap", borderTop: 1, borderColor: "divider", bgcolor: "background.paper", flexShrink: 0, fontSize: 12, color: "text.secondary" }}
     >
       <Tooltip title={ok ? `Engine ${engine?.version ?? ""} · ${engine?.info?.os ?? ""}` : (engine?.error ?? "Connecting…")}>
         <Stack direction="row" alignItems="center" spacing={1}>
@@ -302,11 +334,11 @@ function Footer({ route, terminalOpen, onToggleTerminal }: { route: string[]; te
       {ok && totals && (
         <>
           <Typography variant="body2">
-            CPU {totals.cpu.toFixed(2)}%{ncpu ? ` / ${ncpu * 100}%` : ""}
+            CPU {totals.cpu.toFixed(2)}%{ncpu && !noTotals ? ` / ${ncpu * 100}%` : ""}
           </Typography>
           <Typography variant="body2">
             RAM {formatBytes(totals.mem)}
-            {memTotal ? ` / ${formatBytes(memTotal)}` : ""}
+            {memTotal && !noTotals ? ` / ${formatBytes(memTotal)}` : ""}
           </Typography>
         </>
       )}
@@ -318,51 +350,27 @@ function Footer({ route, terminalOpen, onToggleTerminal }: { route: string[]; te
           </Typography>
         </Tooltip>
       )}
-      {/* Only while an SSH engine is active: the files of that server (views/serverfiles). */}
+      {/* Only while an SSH engine is active: that server's files, performance and disk (views/server*). */}
       {engine?.engine?.type === "ssh" && (
-        <Tooltip describeChild title="Browse and edit the files of this server">
-          <Button
-            size="small"
-            color={route[0] === "server-files" ? "primary" : "inherit"}
-            startIcon={<FolderOpenOutlinedIcon fontSize="small" />}
-            onClick={() => navigate("server-files")}
-            sx={{ minHeight: 0, py: 0.25 }}
-          >
-            Server files
-          </Button>
-        </Tooltip>
+        <>
+          {footButton("Server files", "Browse and edit the files of this server", <FolderOpenOutlinedIcon fontSize="small" />, route[0] === "server-files", () => navigate("server-files"))}
+          {footButton(
+            "Server performance",
+            "See what uses the CPU, memory, disks and network of this server, by process and container",
+            <SpeedOutlinedIcon fontSize="small" />,
+            route[0] === "server-perf",
+            () => navigate("server-perf"),
+          )}
+          {footButton("Server disk", "See what takes the disk space on this server", <DonutLargeOutlinedIcon fontSize="small" />, route[0] === "server-disk", () => navigate("server-disk"))}
+        </>
       )}
-      {engine?.engine?.type === "ssh" && (
-        <Tooltip describeChild title="See what uses the CPU, memory, disks and network of this server, by process and container">
-          <Button
-            size="small"
-            color={route[0] === "server-perf" ? "primary" : "inherit"}
-            startIcon={<SpeedOutlinedIcon fontSize="small" />}
-            onClick={() => navigate("server-perf")}
-            sx={{ minHeight: 0, py: 0.25 }}
-          >
-            Server performance
-          </Button>
-        </Tooltip>
+      {footButton(
+        "Terminal",
+        terminalOpen ? "Hide the terminal" : "Docker console (local engine) or a shell on the server (SSH engine)",
+        <TerminalIcon fontSize="small" />,
+        terminalOpen,
+        onToggleTerminal,
       )}
-      {engine?.engine?.type === "ssh" && (
-        <Tooltip describeChild title="See what takes the disk space on this server">
-          <Button
-            size="small"
-            color={route[0] === "server-disk" ? "primary" : "inherit"}
-            startIcon={<DonutLargeOutlinedIcon fontSize="small" />}
-            onClick={() => navigate("server-disk")}
-            sx={{ minHeight: 0, py: 0.25 }}
-          >
-            Server disk
-          </Button>
-        </Tooltip>
-      )}
-      <Tooltip describeChild title={terminalOpen ? "Hide the terminal" : "Docker console (local engine) or a shell on the server (SSH engine)"}>
-        <Button size="small" color={terminalOpen ? "primary" : "inherit"} startIcon={<TerminalIcon fontSize="small" />} onClick={onToggleTerminal} sx={{ minHeight: 0, py: 0.25 }}>
-          Terminal
-        </Button>
-      </Tooltip>
       <VersionFooter />
     </Stack>
   );
@@ -376,9 +384,11 @@ export function Layout({ route, children }: { route: string[]; children: ReactNo
       <NotificationsSync />
       <RegistryCredentialsSync />
       <OwnEngineResult />
+      {host.cliContext && <CliContextPrompt />}
       <AlertSettingsDialog />
       <ComposeDialogHost />
       <BuildDialogHost />
+      <EngineSignInHost />
       <ContainerUpdateHost />
       <EditContainerHost />
       <RenameContainerHost />

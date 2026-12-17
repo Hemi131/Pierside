@@ -10,7 +10,7 @@ DD_CONTEXT ?= desktop-linux
 # Rancher names the compose project rd-extension-<sanitised image id>.
 BACKEND_FILTER = label=com.docker.compose.service=pierside
 
-.PHONY: build install uninstall reinstall dev logs test dd-build dd-install dd-reinstall dd-uninstall dd-dev dd-logs app-sidecar app-dev app-build app-build-docker engine-rootfs engine-notices
+.PHONY: build install uninstall reinstall dev logs test dd-build dd-install dd-reinstall dd-uninstall dd-dev dd-logs app-sidecar app-dev app-build app-build-docker engine-rootfs engine-cli engine-notices
 
 build:
 	docker build $(if $(VERSION),--build-arg VERSION=$(VERSION)) -t $(REF) .
@@ -153,6 +153,17 @@ engine-rootfs:
 
 # After a package change: the packages' licence files and texts (committed), sources/ (gitignored).
 # --no-cache: apk add takes Alpine's newest revisions now, as CI does (a cached layer keeps old ones).
+# The docker CLI for Windows terminals the app downloads on demand (cli_download.rs), from the engine's
+# own docker sources (sources/, from engine-notices; only those folders: BuildKit refuses some others).
+engine-cli:
+	rm -rf /tmp/pierside-cli-sources && mkdir -p /tmp/pierside-cli-sources
+	cp -r $(wildcard app/engine/sources/docker-[0-9]*) $(wildcard app/engine/sources/docker-cli-compose-*) \
+	  $(wildcard app/engine/sources/docker-cli-buildx-*) /tmp/pierside-cli-sources/
+	DOCKER_BUILDKIT=1 docker buildx build --target cli-out --build-context sources=/tmp/pierside-cli-sources \
+	  --build-context extra=app/licenses-extra --build-arg VERSION=$(ENGINE_VERSION) \
+	  --output type=local,dest=app/engine/out app/engine
+	rm -rf /tmp/pierside-cli-sources
+
 engine-notices:
 	DOCKER_BUILDKIT=1 docker buildx build --no-cache --target base --load -t pierside-engine-base:notices app/engine
 	docker run --rm -v "$(CURDIR)/app/engine:/e" pierside-engine-base:notices sh -c \

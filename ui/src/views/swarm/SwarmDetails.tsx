@@ -127,13 +127,13 @@ export function ServiceDetail({ id, tab }: { id: string; tab?: string }) {
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      <Stack direction="row" alignItems="flex-start" spacing={1.5} sx={{ mb: 1 }}>
+      <Stack direction="row" alignItems="flex-start" spacing={1.5} useFlexGap flexWrap="wrap" sx={{ mb: 1, "& > :last-child": { ml: "auto" } }}>
         <IconButton onClick={() => (s.stack ? navigate("swarm", "stacks", s.stack) : navigate("swarm", "services"))} aria-label="Back" sx={{ mt: 0.25 }}>
           <ArrowBackIcon />
         </IconButton>
         <HubOutlinedIcon sx={{ fontSize: 32, mt: 0.25, color: (s.running ?? 0) >= (s.desired ?? 0) && s.desired ? "success.main" : "warning.main" }} />
-        <Box sx={{ flex: 1, minWidth: 0 }}>
-          <Stack direction="row" spacing={1.5} alignItems="center">
+        <Box sx={{ flex: "1 1 320px", minWidth: 0 }}>
+          <Stack direction="row" spacing={1.5} alignItems="center" useFlexGap flexWrap="wrap">
             <Typography variant="h2" noWrap>
               {s.name}
             </Typography>
@@ -176,7 +176,7 @@ export function ServiceDetail({ id, tab }: { id: string; tab?: string }) {
           {iconBtn("Remove service", <DeleteOutlineIcon fontSize="small" />, () => void actions.remove(s).then((ok) => ok && navigate("swarm", "services")), { danger: true })}
         </Stack>
       </Stack>
-      <Tabs value={active} onChange={(_, t) => navigate("swarm", "services", id, t)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
+      <Tabs variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile value={active} onChange={(_, t) => navigate("swarm", "services", id, t)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
         {SERVICE_TABS.map((t) => (
           <Tab key={t.key} value={t.key} label={t.label} />
         ))}
@@ -239,13 +239,13 @@ export function StackDetail({ name, tab }: { name: string; tab?: string }) {
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      <Stack direction="row" alignItems="flex-start" spacing={1.5} sx={{ mb: 1 }}>
+      <Stack direction="row" alignItems="flex-start" spacing={1.5} useFlexGap flexWrap="wrap" sx={{ mb: 1, "& > :last-child": { ml: "auto" } }}>
         <IconButton onClick={() => navigate("swarm", "stacks")} aria-label="Back" sx={{ mt: 0.25 }}>
           <ArrowBackIcon />
         </IconButton>
         <HubOutlinedIcon sx={{ fontSize: 32, mt: 0.25, color: running >= desired && desired ? "success.main" : "warning.main" }} />
-        <Box sx={{ flex: 1 }}>
-          <Stack direction="row" spacing={1.5} alignItems="center">
+        <Box sx={{ flex: "1 1 320px", minWidth: 0 }}>
+          <Stack direction="row" spacing={1.5} alignItems="center" useFlexGap flexWrap="wrap">
             <Typography variant="h2">{name}</Typography>
             <ReplicaBar running={running} desired={desired} />
           </Stack>
@@ -255,7 +255,7 @@ export function StackDetail({ name, tab }: { name: string; tab?: string }) {
         </Box>
         {iconBtn("Remove stack", <DeleteOutlineIcon fontSize="small" />, () => void removeStack(name).then((ok) => ok && navigate("swarm", "stacks")), { danger: true })}
       </Stack>
-      <Tabs value={active} onChange={(_, t) => navigate("swarm", "stacks", name, t)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
+      <Tabs variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile value={active} onChange={(_, t) => navigate("swarm", "stacks", name, t)} sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}>
         {STACK_TABS.map((t) => (
           <Tab key={t.key} value={t.key} label={t.label} />
         ))}

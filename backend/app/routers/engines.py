@@ -10,7 +10,7 @@ from pydantic import BaseModel, field_validator
 from app.services import containers as containers_svc
 from app.services import builds, credentials, docker_client, imageupdates, scanner
 from app.services.mcp_access import clients as mcp_clients, profiles as mcp_profiles
-from app.services.engines import LOCAL_ID, EngineConfig, EngineError, engines, probe, server_host_key
+from app.services.engines import LOCAL_ID, EngineConfig, EngineError, NeedsSignIn, engines, key_path, probe, server_host_key
 from app.services.helper import forget_helpers, remove_all_helpers
 from app.services.hub import hub
 from app.services.watch import watch
@@ -46,6 +46,7 @@ class AddEngine(SshParams):
     hostKey: str  # confirmed by the user after /probe
     resolvedMode: str  # socket | stdio, as returned by /probe
     color: str = ""
+    remember: bool = False  # the password / passphrase: saved, or kept only until the backend restarts
 
     @field_validator("color")
     @classmethod
@@ -65,6 +66,12 @@ class UpdateEngine(BaseModel):
 
 def _err(e: Exception) -> HTTPException:
     return HTTPException(400, str(e))
+
+
+def sign_in_needed(e: NeedsSignIn) -> HTTPException:
+    """The answer for an SSH engine that can't connect until the user signs in: the UI offers its sign-in
+    dialog (also main.py's handler for NeedsSignIn raised anywhere else)."""
+    return HTTPException(409, {"message": str(e), "needsCredentials": True, "engine": e.engine_id, "reason": e.reason})
 
 
 @router.get("")
@@ -120,7 +127,68 @@ async def add_engine(p: AddEngine):
         password=p.password,
         color=p.color,
     )
-    return engines.add(cfg, p.privateKey or None).public()
+    return engines.add(cfg, p.privateKey or None, p.remember).public()
+
+
+class Credentials(BaseModel):
+    privateKey: str = ""  # left out with a key stored: sign in with the passphrase only
+    passphrase: str = ""
+    password: str = ""
+    remember: bool = False  # the password / passphrase: saved, or kept only until the backend restarts
+
+
+@router.put("/{engine_id}/credentials")
+async def set_credentials(engine_id: str, p: Credentials):
+    """Sign in to an engine: one imported without its secrets, one whose password / passphrase wasn't
+    remembered across a restart, one whose server refused it; or replace its key or password. Tested
+    first against the host key pinned when it was added, so they go only to that server; a refusal here
+    is the user's own single attempt (never marked as refused)."""
+    cfg = engines.registry.engines.get(engine_id)
+    if cfg is None:
+        raise HTTPException(404, "Unknown engine")
+    key_text = p.privateKey or None
+    if key_text is None and not p.password:
+        if not cfg.hasKey:
+            raise HTTPException(400, "Provide a private key or a password")
+        try:  # the passphrase for the key Pierside has
+            with open(key_path(cfg.id), encoding="utf-8") as f:
+                stored_key = f.read()
+        except OSError:
+            raise HTTPException(400, "Pierside's copy of the key is gone: provide the private key again")
+    else:
+        stored_key = key_text
+    try:
+        await probe(cfg.host, cfg.port, cfg.user, stored_key, p.passphrase, "" if stored_key else p.password, cfg.socketPath, cfg.mode, cfg.hostKey)
+    except EngineError as e:
+        raise _err(e)
+    except Exception as e:  # never a bare 500 for a connection test
+        raise HTTPException(400, f"Connection test failed: {e or type(e).__name__}")
+    engines.set_credentials(engine_id, key_text, p.passphrase, "" if stored_key else p.password, p.remember)
+    reconnected = None
+    if engine_id == engines.active_id and (engines.tunnel is None or engines.tunnel.server is None):
+        # The active engine never connected (signed out since the backend started): connect it now.
+        try:
+            await engines.activate(engine_id, _switch)
+            reconnected = True
+        except Exception as e:
+            reconnected = False
+            engines.error = str(e)
+    return {**cfg.public(), "reconnected": reconnected}
+
+
+@router.delete("/{engine_id}/credentials")
+async def forget_credentials(engine_id: str, what: str):
+    """Forget the password / passphrase (`what=secret`: saved and in memory) or the key (`what=key`, with
+    its passphrase). The server's authorized_keys isn't touched."""
+    if engine_id not in engines.registry.engines:
+        raise HTTPException(404, "Unknown engine")
+    try:
+        await engines.forget(engine_id, what)
+    except EngineError as e:
+        raise _err(e)
+    if engine_id == engines.active_id:
+        hub.refresh_engine_meta()
+    return engines.registry.engines[engine_id].public()
 
 
 @router.patch("/{engine_id}")
@@ -196,8 +264,13 @@ async def cancel_switch(body: CancelSwitch):
 
 @router.post("/{engine_id}/activate")
 async def activate_engine(engine_id: str):
+    # Signed out (imported without its secrets, a password kept only until a restart, refused): the UI
+    # asks the user to sign in and switches then (main.py's NeedsSignIn handler: 409 needsCredentials).
     try:
+        engines.require_signed_in(engine_id)
         await engines.activate(engine_id, _switch, _before_switch)
+    except NeedsSignIn as e:
+        raise sign_in_needed(e)
     except EngineError as e:
         raise _err(e)
     except Exception as e:
