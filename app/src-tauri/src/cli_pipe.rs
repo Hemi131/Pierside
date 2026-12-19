@@ -219,6 +219,9 @@ mod imp {
     /// ends (or the pipe stops being served), then the relay is ended inside the distro too: killing
     /// wsl.exe would leave its process there.
     async fn relay(pipe: NamedPipeServer, mut stop: watch::Receiver<bool>) {
+        if docker::session_ending() {
+            return; // the client sees the pipe close
+        }
         let Some(wsl) = wsl::exe() else { return };
         let mut cmd = tokio::process::Command::new(&wsl);
         cmd.args(docker::wsl_args(own_engine::DISTRO, None, &["system", "dial-stdio"], true))

@@ -521,6 +521,9 @@ fn script_with_stdin(args: &[&str], stdin: Stdio, bytes: Option<&[u8]>) -> Resul
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    if docker::session_ending() {
+        return Err(docker::SESSION_ENDING.into());
+    }
     let mut child = c.spawn().map_err(|e| format!("can't run wsl.exe: {e}"))?;
     if let (Some(b), Some(mut pipe)) = (bytes, child.stdin.take()) {
         pipe.write_all(b).map_err(|e| format!("couldn't hand the engine its input: {e}"))?;
@@ -542,6 +545,42 @@ pub fn start() -> Result<(), Problem> {
         out.problem(),
         "Try again. If it keeps failing, its log is in the distro: wsl -d pierside-engine cat /var/log/pierside-engine.log",
     ))
+}
+
+/// The session that holds the distro (lib.rs `hold_distro`): it waits for a line on its stdin. `stop`
+/// stops dockerd cleanly from inside, without a new wsl.exe, which Windows refuses while it shuts
+/// down. The end of the input alone (the app crashed) only ends the session.
+pub fn hold_args() -> Vec<String> {
+    let wait = format!(r#"read -r l && [ "$l" = stop ] && exec {SCRIPT} stop"#);
+    ["-d", DISTRO, "-u", "root", "--exec", "sh", "-c", &wait].map(String::from).to_vec()
+}
+
+/// How long `stop_held` waits: the script's own 30 s and some. While Windows shuts down, less than
+/// the 5 s after which it calls a program hanging; dockerd has its signal by then and goes on.
+const STOP_WAIT: Duration = Duration::from_secs(45);
+const STOP_WAIT_SESSION_END: Duration = Duration::from_secs(4);
+
+/// Ask the holding session to stop dockerd. false: it is gone, or it didn't finish in time.
+pub fn stop_held(child: &mut std::process::Child) -> bool {
+    let Some(mut pipe) = child.stdin.take() else { return false };
+    if pipe.write_all(b"stop\n").is_err() {
+        return false;
+    }
+    drop(pipe);
+    let asked = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Err(_) => return false,
+            Ok(None) => {}
+        }
+        // Asked each time: the shutdown may begin during a quit.
+        let limit = if docker::session_ending() { STOP_WAIT_SESSION_END } else { STOP_WAIT };
+        if asked.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A clean stop of dockerd, so containers end as on `docker stop` (restart policies bring them back

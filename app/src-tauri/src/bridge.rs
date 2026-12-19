@@ -98,6 +98,11 @@ pub fn start(runs: Arc<Runs>, dk: Option<Cli>, args: Vec<String>, cwd: Option<St
         let _ = ch.send(CliEvent::Close { code: -1 });
         return id;
     };
+    if docker::session_ending() {
+        let _ = ch.send(CliEvent::Error { message: docker::SESSION_ENDING.into() });
+        let _ = ch.send(CliEvent::Close { code: -1 });
+        return id;
+    }
     // WSL: Compose files and folders picked on Windows, as the distro sees them.
     let (args, cwd) = wsl::translate(&dk, &args, cwd);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();

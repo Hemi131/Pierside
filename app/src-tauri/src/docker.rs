@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +16,29 @@ use std::os::windows::process::CommandExt;
 /// CREATE_NO_WINDOW: docker.exe is a console program; without this every call flashes a window.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static SESSION_ENDS: AtomicBool = AtomicBool::new(false);
+
+/// Windows told the app that the session ends (lib.rs, `RunEvent::Exit` without a quit).
+pub fn session_ends() {
+    SESSION_ENDS.store(true, Ordering::SeqCst);
+}
+
+/// Windows is shutting down, restarting or signing the user out. A program started now can fail with
+/// an error box of its own ("wsl.exe - Application Error", 0xc0000142), so nothing is started any more.
+pub fn session_ending() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+        if unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 {
+            return true;
+        }
+    }
+    SESSION_ENDS.load(Ordering::SeqCst)
+}
+
+/// What a command answers instead of running then.
+pub const SESSION_ENDING: &str = "Windows is shutting down";
 
 #[derive(Debug, Clone)]
 pub struct Output {
@@ -272,6 +296,9 @@ pub fn run_program(mut cmd: Command, timeout: Duration) -> Output {
 }
 
 fn run_untimed(mut cmd: Command, what: &str, timeout: Duration, cancel: &dyn Fn() -> bool) -> Output {
+    if session_ending() {
+        return Output { code: Some(-1), stdout: String::new(), stderr: SESSION_ENDING.into() };
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -285,6 +312,9 @@ fn run_untimed(mut cmd: Command, what: &str, timeout: Duration, cancel: &dyn Fn(
 
 /// Like `run`, with each stdout line handed to `on_line` as it comes (on this thread).
 pub fn run_lines(docker: &Cli, args: &[&str], timeout: Duration, cancel: &dyn Fn() -> bool, on_line: &mut dyn FnMut(&str)) -> Output {
+    if session_ending() {
+        return Output { code: Some(-1), stdout: String::new(), stderr: SESSION_ENDING.into() };
+    }
     let mut cmd = command(docker, args);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
@@ -376,6 +406,9 @@ fn wait(child: &mut Child, timeout: Duration, cancel: &dyn Fn() -> bool) -> Opti
 
 /// End a docker process and everything it started (compose runs as a child of docker.exe).
 pub fn kill_tree(pid: u32) {
+    if session_ending() {
+        return; // Windows ends it
+    }
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill")

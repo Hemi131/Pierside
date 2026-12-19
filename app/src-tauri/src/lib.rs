@@ -90,7 +90,7 @@ impl Shell {
 
     /// A WSL distro stops a few seconds after its last wsl.exe session ends, with dockerd and every
     /// container in it, systemd or not (verified with WSL 2.6). While the app runs on one, it holds
-    /// one session: a `cat` reading a pipe from the app, which ends when the app does (even when it
+    /// one session: a `cat` (the own engine: own_engine::hold_args) reading a pipe from the app, which ends when the app does (even when it
     /// crashes: the pipe closes). Killing wsl.exe instead would leave its process in the distro.
     /// Letting go of Pierside's own engine (quit, another engine chosen) stops its dockerd first, so
     /// its containers stop cleanly instead of dying with the distro.
@@ -117,17 +117,27 @@ impl Shell {
         }
         if let Some((d, mut old)) = k.take() {
             if d == own_engine::DISTRO && distro != Some(own_engine::DISTRO) {
-                let _ = own_engine::stop();
+                // Over the session it holds; a new wsl.exe only when that one is gone.
+                if !own_engine::stop_held(&mut old) && !docker::session_ending() {
+                    let _ = own_engine::stop();
+                }
             }
-            drop(old.stdin.take()); // EOF: its cat ends
+            drop(old.stdin.take()); // EOF: it ends
             std::thread::spawn(move || {
                 let _ = old.wait();
             });
         }
         let (Some(d), Some(wsl)) = (distro, wsl::exe()) else { return };
+        if docker::session_ending() {
+            return;
+        }
         let mut cmd = std::process::Command::new(wsl);
-        cmd.args(["-d", d, "--exec", "cat"])
-            .stdin(std::process::Stdio::piped())
+        if d == own_engine::DISTRO {
+            cmd.args(own_engine::hold_args());
+        } else {
+            cmd.args(["-d", d, "--exec", "cat"]);
+        }
+        cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         #[cfg(windows)]
@@ -1353,6 +1363,11 @@ pub fn run() {
         .expect("error while building Pierside");
     app.run(|app, event| {
         if let RunEvent::Exit = event {
+            // On Windows every end of our own goes through `quit` or the updater's stop_all first, so
+            // this is Windows ending the session (WM_ENDSESSION; tao exits the process afterwards).
+            if cfg!(windows) && !app.state::<Shell>().quitting.load(Ordering::SeqCst) {
+                docker::session_ends();
+            }
             // Already done after `quit`; nothing is left to stop then.
             stop_all(app);
         }

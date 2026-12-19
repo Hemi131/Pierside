@@ -4,6 +4,10 @@ Each release of Pierside, newest first. The desktop app, the Rancher Desktop ext
 
 ## Unreleased
 
+## 2.7.1 - 2026-12-19
+
+- **Fixed: "wsl.exe - Application Error (0xc0000142)" when Windows shuts down while Pierside runs.** With Pierside's own engine, also in the tray, shutting down, restarting or signing out of Windows could show this error, and the engine wasn't asked to stop its containers. Pierside now starts nothing more while Windows shuts down, and tells the engine to stop its containers.
+
 ## 2.7.0 - 2026-12-19
 
 - **Desktop app on Windows: closing the window can keep Pierside in the tray.** The first time you close the window, Pierside asks whether to quit or to keep running next to the clock. In the tray, Pierside's own engine (or your WSL distro) keeps running with its containers, and port forwards, AI access and desktop notifications go on. Click the icon to open the window again; its menu quits Pierside. **About → When I close the window** changes the choice, and with it **Start minimized** starts Pierside in the tray. See [Closing the window](docs/desktop-app.md#closing-the-window-windows).
