@@ -4,9 +4,13 @@ Each release of Pierside, newest first. The desktop app, the Rancher Desktop ext
 
 ## Unreleased
 
+## 2.7.2 - 2026-12-20
+
+- **Desktop app on Windows: shutting down Windows stops the containers on Pierside's own engine cleanly.** When you shut down, restart or sign out while Pierside runs, also in the tray, it now stops them as `docker stop` would. Before, they were cut off. Windows waits for this, up to 20 seconds, and may show "Stopping the containers on Pierside's engine" meanwhile. If Pierside itself crashes, the engine now stops its containers cleanly too.
+
 ## 2.7.1 - 2026-12-19
 
-- **Fixed: "wsl.exe - Application Error (0xc0000142)" when Windows shuts down while Pierside runs.** With Pierside's own engine, also in the tray, shutting down, restarting or signing out of Windows could show this error, and the engine wasn't asked to stop its containers. Pierside now starts nothing more while Windows shuts down, and tells the engine to stop its containers.
+- **Fixed: "wsl.exe - Application Error (0xc0000142)" when Windows shuts down while Pierside runs.** With Pierside's own engine, also in the tray, shutting down, restarting or signing out of Windows could show this error. Pierside now starts nothing more while Windows shuts down. The engine's containers are still cut off then instead of being stopped: choose **Quit Pierside** in the tray icon's menu before you shut down.
 
 ## 2.7.0 - 2026-12-19
 

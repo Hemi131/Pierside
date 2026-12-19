@@ -300,7 +300,7 @@ pub fn set_dir(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
-fn dir_hint() -> PathBuf {
+pub fn dir_hint() -> PathBuf {
     DIR.get().cloned().unwrap_or_default()
 }
 
@@ -536,7 +536,10 @@ fn script_with_stdin(args: &[&str], stdin: Stdio, bytes: Option<&[u8]>) -> Resul
 /// first time.
 pub fn start() -> Result<(), Problem> {
     let pool = pick_pool(&windows_routes());
-    let out = script(&["start", "--pool", pool], Duration::from_secs(120));
+    // A stop of the session before (the app crashed and was started again) ends first. The lock isn't
+    // kept: dockerd would inherit it.
+    let run = format!(r#"flock {STOP_LOCK} true; exec {SCRIPT} "$@""#);
+    let out = run_wsl(&["-d", DISTRO, "-u", "root", "--exec", "sh", "-c", &run, "sh", "start", "--pool", pool], Duration::from_secs(160));
     if out.ok() {
         return Ok(());
     }
@@ -547,22 +550,30 @@ pub fn start() -> Result<(), Problem> {
     ))
 }
 
+/// In the distro: held while the holding session stops dockerd.
+const STOP_LOCK: &str = "/run/pierside-stop.lock";
+
 /// The session that holds the distro (lib.rs `hold_distro`): it waits for a line on its stdin. `stop`
 /// stops dockerd cleanly from inside, without a new wsl.exe, which Windows refuses while it shuts
-/// down. The end of the input alone (the app crashed) only ends the session.
+/// down. The end of the input alone (the app or its wsl.exe is gone) stops it too: WSL ends the distro
+/// seconds later anyway, with every container in it. `start` waits for a stop under way (STOP_LOCK).
 pub fn hold_args() -> Vec<String> {
-    let wait = format!(r#"read -r l && [ "$l" = stop ] && exec {SCRIPT} stop"#);
+    let wait = format!(
+        r#"trap '' HUP; l=gone; read -r l; echo "$(date -u +%FT%TZ) hold: ${{l:-input ended}}" >>/var/log/pierside-engine.log; flock {STOP_LOCK} {SCRIPT} stop; r=$?; sync; exit $r"#
+    );
     ["-d", DISTRO, "-u", "root", "--exec", "sh", "-c", &wait].map(String::from).to_vec()
 }
 
-/// How long `stop_held` waits: the script's own 30 s and some. While Windows shuts down, less than
-/// the 5 s after which it calls a program hanging; dockerd has its signal by then and goes on.
+/// How long `stop_held` waits: the script's own 30 s and some. While Windows shuts down, a
+/// little more than dockerd gives its containers (--shutdown-timeout 15); Windows shows why it waits
+/// (sessionend.rs) and lets the user shut down anyway.
 const STOP_WAIT: Duration = Duration::from_secs(45);
-const STOP_WAIT_SESSION_END: Duration = Duration::from_secs(4);
+const STOP_WAIT_SESSION_END: Duration = Duration::from_secs(20);
 
 /// Ask the holding session to stop dockerd. false: it is gone, or it didn't finish in time.
 pub fn stop_held(child: &mut std::process::Child) -> bool {
     let Some(mut pipe) = child.stdin.take() else { return false };
+    crate::sessionend::note(&format!("holding session: {}", if matches!(child.try_wait(), Ok(None)) { "alive" } else { "gone" }));
     if pipe.write_all(b"stop\n").is_err() {
         return false;
     }

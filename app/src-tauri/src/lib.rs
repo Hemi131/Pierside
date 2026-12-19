@@ -16,6 +16,7 @@ mod engines;
 mod hostbin;
 mod menu;
 mod own_engine;
+mod sessionend;
 mod settings;
 mod tray;
 mod update;
@@ -118,7 +119,9 @@ impl Shell {
         if let Some((d, mut old)) = k.take() {
             if d == own_engine::DISTRO && distro != Some(own_engine::DISTRO) {
                 // Over the session it holds; a new wsl.exe only when that one is gone.
-                if !own_engine::stop_held(&mut old) && !docker::session_ending() {
+                let stopped = own_engine::stop_held(&mut old);
+                sessionend::note(if stopped { "the engine stopped" } else { "the holding session didn't confirm the stop" });
+                if !stopped && !docker::session_ending() {
                     let _ = own_engine::stop();
                 }
             }
@@ -1341,6 +1344,7 @@ pub fn run() {
             } else {
                 let _ = w.show();
             }
+            sessionend::first_in_line();
             docker::set_choice(stored.choice());
             cli_context::set_enabled(stored.cli_context);
             // %LOCALAPPDATA%\<identifier>\engine: Pierside's own engine (its disk, download, record).
@@ -1365,8 +1369,10 @@ pub fn run() {
         if let RunEvent::Exit = event {
             // On Windows every end of our own goes through `quit` or the updater's stop_all first, so
             // this is Windows ending the session (WM_ENDSESSION; tao exits the process afterwards).
-            if cfg!(windows) && !app.state::<Shell>().quitting.load(Ordering::SeqCst) {
+            let unasked = cfg!(windows) && !app.state::<Shell>().quitting.load(Ordering::SeqCst);
+            if unasked || docker::session_ending() {
                 docker::session_ends();
+                sessionend::begin(app);
             }
             // Already done after `quit`; nothing is left to stop then.
             stop_all(app);
