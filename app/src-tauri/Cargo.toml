@@ -39,6 +39,9 @@ auto-launch = "0.6"
 
 # The right-click menu's items (menu.rs), through WebView2's own API; the versions Tauri (wry) uses.
 [target.'cfg(windows)'.dependencies]
+# Tauri's tray-icon feature (tray.rs), through a crate of its own: the Tauri CLI would take it for Linux's
+# too if it stood here, and bring the AppImage another library (windows-tray/src/lib.rs).
+pierside-windows-tray = { path = "windows-tray" }
 webview2-com = "0.39"
 windows-core = "0.62"
 # The named pipe that lets the user's docker CLI reach Pierside's own engine (cli_pipe.rs): tokio's pipe

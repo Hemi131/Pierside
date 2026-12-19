@@ -43,6 +43,8 @@ fn main() {
                 "update_install",
                 "autostart_get",
                 "autostart_set",
+                "close_behavior_get",
+                "close_behavior_set",
                 "window_theme",
                 "saved_theme",
             ]),

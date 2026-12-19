@@ -40,6 +40,9 @@ export interface AutostartState {
   minimized: boolean;
 }
 
+/** What closing the app's window does: end Pierside, or keep it running behind its tray icon. */
+export type OnClose = "quit" | "tray";
+
 /** Pierside's own engine (the app on Windows: a WSL2 distro of its own, app/src-tauri/src/own_engine.rs). */
 export interface OwnEngineStatus {
   installed: boolean;
@@ -168,6 +171,13 @@ export interface Host {
   autostart?: {
     get(): Promise<AutostartState>;
     set(s: AutostartState): Promise<void>;
+  };
+
+  /** What closing the app's window does. `get` resolves null where closing always quits (Linux); a null
+   *  `choice` = not chosen yet, the app asks at the first close. */
+  closeBehavior?: {
+    get(): Promise<{ choice: OnClose | null } | null>;
+    set(choice: OnClose): Promise<void>;
   };
 
   /** Colours of the host's own window frame (title bar): fixed light / dark, or null = the system's. */

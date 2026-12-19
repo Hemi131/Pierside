@@ -152,6 +152,10 @@ export function tauriHost(): Host {
       get: () => invoke<{ enabled: boolean; minimized: boolean }>("autostart_get"),
       set: (s) => invoke<void>("autostart_set", { enabled: s.enabled, minimized: s.minimized }),
     },
+    closeBehavior: {
+      get: () => invoke<{ choice: "quit" | "tray" | null } | null>("close_behavior_get"),
+      set: (choice) => invoke<void>("close_behavior_set", { choice }),
+    },
     // The title bar (and, on Windows, the webview's prefers-color-scheme) of the one window "main".
     // The app also keeps the choice, so its start screen opens in it next time; an app without that
     // command (older than this UI) still gets the frame's colours.

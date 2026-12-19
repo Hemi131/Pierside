@@ -27,7 +27,13 @@ pub fn updatable(version: &str, appimage: bool, linux: bool) -> bool {
 }
 
 fn updater<R: Runtime>(app: &AppHandle<R>) -> Result<Updater, String> {
-    let mut b = app.updater_builder();
+    // On Windows the installer's start ends this process without RunEvent::Exit, so what that does
+    // (stopping Pierside's own engine cleanly) happens here; then what the plugin's own hook does.
+    let exiting = app.clone();
+    let mut b = app.updater_builder().on_before_exit(move || {
+        crate::stop_all(&exiting);
+        exiting.cleanup_before_exit();
+    });
     // Development only: test an update against a latest.json of one's own.
     if let Ok(url) = std::env::var("PIERSIDE_UPDATE_URL") {
         let url: Url = url.parse().map_err(|e| format!("PIERSIDE_UPDATE_URL: {e}"))?;

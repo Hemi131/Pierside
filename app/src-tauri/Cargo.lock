@@ -2944,6 +2944,7 @@ dependencies = [
  "auto-launch",
  "getrandom 0.3.4",
  "notify-rust",
+ "pierside-windows-tray",
  "reqwest",
  "rustls",
  "serde",
@@ -2963,6 +2964,13 @@ dependencies = [
  "windows-core",
  "windows-sys 0.61.2",
  "winreg",
+]
+
+[[package]]
+name = "pierside-windows-tray"
+version = "0.0.0"
+dependencies = [
+ "tauri",
 ]
 
 [[package]]

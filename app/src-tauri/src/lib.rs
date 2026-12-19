@@ -17,6 +17,7 @@ mod hostbin;
 mod menu;
 mod own_engine;
 mod settings;
+mod tray;
 mod update;
 mod wslconfig;
 mod wsl;
@@ -67,6 +68,12 @@ struct Shell {
     history: Mutex<Vec<Status>>,
     splash: Mutex<Option<Url>>,
     runs: Arc<bridge::Runs>,
+    /// The app is ending (`quit`, an update): nothing starts any more, and no distro is held.
+    quitting: AtomicBool,
+    /// Pierside was started again while it was ending: it comes back afterwards.
+    reopen: AtomicBool,
+    /// The question what closing does is open.
+    asking: AtomicBool,
 }
 
 impl Shell {
@@ -90,7 +97,7 @@ impl Shell {
     fn keep_distro(&self, distro: Option<&str>) {
         self.hold_distro(distro);
         // The named pipe to the own engine (cli_pipe.rs) is there while the app holds it.
-        if distro == Some(own_engine::DISTRO) && cli_context::enabled() {
+        if distro == Some(own_engine::DISTRO) && cli_context::enabled() && !self.quitting.load(Ordering::SeqCst) {
             cli_pipe::serve();
         } else {
             cli_pipe::stop();
@@ -99,6 +106,10 @@ impl Shell {
 
     fn hold_distro(&self, distro: Option<&str>) {
         let mut k = self.keepalive.lock().unwrap();
+        // Checked under the lock: a start under way can't take the distro back after stop_all let go.
+        if distro.is_some() && self.quitting.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some((d, child)) = k.as_mut() {
             if Some(d.as_str()) == distro && matches!(child.try_wait(), Ok(None)) {
                 return; // still holding it
@@ -190,7 +201,7 @@ fn notify_unseen(app: &AppHandle, title: &str, body: &str) -> bool {
 /// Find or start the backend, then show its UI. Runs once at a time, off the main thread.
 fn launch(app: AppHandle) {
     let shell = app.state::<Shell>();
-    if shell.starting.swap(true, Ordering::SeqCst) {
+    if shell.quitting.load(Ordering::SeqCst) || shell.starting.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
@@ -208,7 +219,7 @@ fn launch(app: AppHandle) {
                 },
             )
         };
-        let cancelled = || shell.cancel.load(Ordering::SeqCst);
+        let cancelled = || shell.cancel.load(Ordering::SeqCst) || shell.quitting.load(Ordering::SeqCst);
         // Until a start has reached the backend once, the first screen is the list of engines; the
         // start follows the choice made there (and Try again retries it).
         let config = app.path().app_config_dir().ok();
@@ -909,6 +920,146 @@ async fn autostart_set(app: AppHandle, enabled: bool, minimized: bool) -> Result
     tauri::async_runtime::spawn_blocking(move || autostart::set(&app, &autostart::State { enabled, minimized })).await.map_err(|e| e.to_string())?
 }
 
+/// About → "When I close the window".
+#[derive(Serialize)]
+struct CloseBehavior {
+    /// None: not asked yet.
+    choice: Option<tray::OnClose>,
+}
+
+/// None where closing always quits (no tray there, tray.rs).
+#[tauri::command]
+fn close_behavior_get(app: AppHandle) -> Result<Option<CloseBehavior>, String> {
+    if !tray::SUPPORTED {
+        return Ok(None);
+    }
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    Ok(Some(CloseBehavior { choice: settings::load(&dir).on_close }))
+}
+
+#[tauri::command]
+async fn close_behavior_set(app: AppHandle, choice: tray::OnClose) -> Result<(), String> {
+    save_on_close(&app, choice)
+}
+
+/// The icon first: without one, closing must not hide the window.
+fn save_on_close(app: &AppHandle, choice: tray::OnClose) -> Result<(), String> {
+    if !tray::SUPPORTED {
+        return Err("Pierside has no tray icon on this system".into());
+    }
+    tray::apply(app, choice == tray::OnClose::Tray)?;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let mut s = settings::load(&dir);
+    s.on_close = Some(choice);
+    settings::save(&dir, &s)
+}
+
+/// The window's close button, Alt+F4, the taskbar's Close window (Windows; the close itself was stopped).
+fn close_requested(app: &AppHandle) {
+    let s = app.path().app_config_dir().map(|d| settings::load(&d)).unwrap_or_default();
+    let on_splash = app.get_webview_window("main").and_then(|w| w.url().ok()).is_none_or(|u| is_splash(&u));
+    match tray::on_close(s.on_close, s.started_once == Some(true), on_splash) {
+        tray::Close::Hide => tray::hide(app),
+        tray::Close::Quit => quit(app),
+        tray::Close::Ask => ask_on_close(app),
+    }
+}
+
+/// The first close: keep running in the tray, or quit. Cancel keeps the window and asks again next time.
+fn ask_on_close(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
+    const KEEP: &str = "Keep running";
+    const QUIT: &str = "Quit";
+    if app.state::<Shell>().asking.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let effect = match docker::choice() {
+        c if own_engine::is_own(&c) => "Quitting stops Pierside's engine and every container on it.".to_string(),
+        docker::Choice::Wsl(d) => {
+            format!("After quitting, WSL stops the distro \"{d}\" and its containers, unless something else is using it.")
+        }
+        docker::Choice::Context(_) => "Your containers keep running either way.".to_string(),
+    };
+    let mut dialog = app
+        .dialog()
+        .message(format!(
+            "{effect}\n\nPierside can keep running in the tray, next to the clock, and go on sending the desktop notifications you switched on.\n\nYou can change this later in About."
+        ))
+        .title("Keep Pierside running?")
+        .buttons(MessageDialogButtons::YesNoCancelCustom(KEEP.into(), QUIT.into(), "Cancel".into()));
+    if let Some(w) = app.get_webview_window("main") {
+        dialog = dialog.parent(&w);
+    }
+    let app = app.clone();
+    dialog.show_with_result(move |r| {
+        app.state::<Shell>().asking.store(false, Ordering::SeqCst);
+        let choice = match r {
+            MessageDialogResult::Custom(b) if b == KEEP => tray::OnClose::Tray,
+            MessageDialogResult::Yes => tray::OnClose::Tray,
+            MessageDialogResult::Custom(b) if b == QUIT => tray::OnClose::Quit,
+            MessageDialogResult::No => tray::OnClose::Quit,
+            _ => return,
+        };
+        if let Err(e) = save_on_close(&app, choice) {
+            eprintln!("closing the window: {e}");
+        }
+        match choice {
+            tray::OnClose::Tray => tray::hide(&app), // into the taskbar if there is no icon
+            tray::OnClose::Quit => quit(&app),
+        }
+    });
+}
+
+/// The window in front; while the app is ending, it comes back once that is done.
+pub(crate) fn bring_up(app: &AppHandle) {
+    let shell = app.state::<Shell>();
+    if shell.quitting.load(Ordering::SeqCst) {
+        shell.reopen.store(true, Ordering::SeqCst);
+    } else {
+        tray::show(app);
+    }
+}
+
+/// Ends the app. The window goes at once; Pierside's own engine may take a while to stop its
+/// containers, so that happens off the main thread, with the tray icon (if any) saying so.
+pub(crate) fn quit(app: &AppHandle) {
+    let shell = app.state::<Shell>();
+    if shell.quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    tray::stopping(app);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let shell = app.state::<Shell>();
+        // A start under way sees `quitting` and ends; its engine is then stopped below.
+        for _ in 0..100 {
+            if !shell.starting.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        stop_all(&app);
+        if shell.reopen.load(Ordering::SeqCst) {
+            std::env::set_var(autostart::REOPENED, "1");
+            app.request_restart();
+        } else {
+            app.exit(0);
+        }
+    });
+}
+
+/// What ends with the app: docker commands started from the UI, and the WSL distro it holds
+/// (Pierside's own engine is stopped cleanly). The backend container elsewhere keeps running.
+pub(crate) fn stop_all<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let shell = app.state::<Shell>();
+    shell.quitting.store(true, Ordering::SeqCst);
+    shell.runs.kill_all();
+    shell.keep_distro(None);
+}
+
 /// PIERSIDE_PROBE=1 (development): once the UI has loaded, call what the page is granted and post the
 /// answers to the backend's /diag (read it with the token, dev/README.md). Checks the IPC on a new
 /// platform or webview without clicking through the UI.
@@ -1043,15 +1194,14 @@ pub fn run() {
         history: Mutex::new(Vec::new()),
         splash: Mutex::new(None),
         runs: Arc::new(bridge::Runs::default()),
+        quitting: AtomicBool::new(false),
+        reopen: AtomicBool::new(false),
+        asking: AtomicBool::new(false),
     };
     let app = tauri::Builder::default()
         // First, so a second start ends before it does anything else.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            bring_up(app);
         }))
         .plugin(tauri_plugin_window_state::Builder::new().with_state_flags(window_flags()).skip_initial_state("main").build())
         .plugin(tauri_plugin_notification::init())
@@ -1095,6 +1245,8 @@ pub fn run() {
             update_install,
             autostart_get,
             autostart_set,
+            close_behavior_get,
+            close_behavior_set,
             window_theme,
             saved_theme
         ])
@@ -1149,11 +1301,36 @@ pub fn run() {
             menu::only_editing_items(&w);
             // Hidden until the saved size and place are applied, so it doesn't open at the default and jump.
             let _ = w.restore_state(window_flags());
-            // A start at sign-in stays in the taskbar (About → Start minimized).
-            if autostart::at_sign_in() && stored.start_minimized {
-                let _ = w.minimize();
+            let in_tray = tray::SUPPORTED && stored.on_close == Some(tray::OnClose::Tray);
+            if in_tray {
+                if let Err(e) = tray::apply(app.handle(), true) {
+                    eprintln!("{e}");
+                }
             }
-            let _ = w.show();
+            if tray::SUPPORTED {
+                let closing = app.handle().clone();
+                w.on_window_event(move |e| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                        api.prevent_close();
+                        close_requested(&closing);
+                    }
+                });
+                // A click on a notification (Windows reports it while it is on screen).
+                use tauri_plugin_notification::NotificationExt;
+                let clicked = app.handle().clone();
+                let _ = app.notification().on_action(move |_| bring_up(&clicked));
+            }
+            // A start at sign-in stays in the tray or the taskbar (About → Start minimized).
+            if autostart::at_sign_in() && stored.start_minimized {
+                if in_tray {
+                    tray::hide(app.handle());
+                } else {
+                    let _ = w.minimize();
+                    let _ = w.show();
+                }
+            } else {
+                let _ = w.show();
+            }
             docker::set_choice(stored.choice());
             cli_context::set_enabled(stored.cli_context);
             // %LOCALAPPDATA%\<identifier>\engine: Pierside's own engine (its disk, download, record).
@@ -1176,10 +1353,8 @@ pub fn run() {
         .expect("error while building Pierside");
     app.run(|app, event| {
         if let RunEvent::Exit = event {
-            // The backend container keeps running (except on Pierside's own engine, which stops with
-            // the app: keep_distro); docker commands started from the UI don't.
-            app.state::<Shell>().runs.kill_all();
-            app.state::<Shell>().keep_distro(None);
+            // Already done after `quit`; nothing is left to stop then.
+            stop_all(app);
         }
     });
 }

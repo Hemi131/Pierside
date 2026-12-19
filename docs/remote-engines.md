@@ -89,7 +89,7 @@ The **Root terminal** switch in the terminal's header opens that server's termin
 **Passwords and key passphrases** are kept as you choose when you add the engine or sign in to it:
 
 - **Remember** ticked: saved in that volume too, in plain text, as Pierside needs it to connect on its own. A saved passphrase therefore doesn't protect the key while it is stored there.
-- **Remember** unticked (the default): kept only in the memory of Pierside's backend, never written to disk, until the backend restarts: when you quit and start Pierside or the app it runs in (Rancher Desktop, Docker Desktop), after an update, or a reboot. After that the engine is [signed out](#signed-out) until you sign in again.
+- **Remember** unticked (the default): kept only in the memory of Pierside's backend, never written to disk, until the backend restarts: after an update or a reboot, or when the engine it runs on restarts (Rancher Desktop, Docker Desktop, or [Pierside's own engine](desktop-app.md#piersides-own-engine-windows), which stops when you quit the app). After that the engine is [signed out](#signed-out) until you sign in again.
 
 The engine's **⋮** on the Engines page has **Sign in again…** (another key or password, or change Remember), **Forget password** / **Forget passphrase** (saved and in memory) and **Remove key…** (Pierside deletes its copy of the key; the server's `authorized_keys` isn't changed). Removing an engine deletes all of them.
 

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::docker::{self, Choice};
+use crate::tray::{self, OnClose};
 use crate::{own_engine, wsl};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +39,9 @@ pub struct Settings {
     /// The one-time prompt to make it the terminal's current context was answered (either way).
     #[serde(default, rename = "cliContextOffered", skip_serializing_if = "std::ops::Not::not")]
     pub cli_context_offered: bool,
+    /// What closing the window does (tray.rs). None: not asked yet.
+    #[serde(default, rename = "onClose", deserialize_with = "tray::lenient", skip_serializing_if = "Option::is_none")]
+    pub on_close: Option<OnClose>,
 }
 
 impl Default for Settings {
@@ -51,6 +55,7 @@ impl Default for Settings {
             theme: None,
             cli_context: true,
             cli_context_offered: false,
+            on_close: None,
         }
     }
 }
@@ -294,6 +299,20 @@ not json"#;
         assert_eq!(c[1].name, "desktop-linux");
         assert!(c[1].current && !c[0].current);
         assert_eq!(c[0].endpoint, "npipe:////./pipe/docker_engine");
+    }
+
+    #[test]
+    fn what_closing_does_is_kept() {
+        let read = |s: &str| serde_json::from_str::<Settings>(s).unwrap();
+        assert_eq!(read(r#"{"ownEngine":true}"#).on_close, None);
+        assert_eq!(read(r#"{"onClose":"tray"}"#).on_close, Some(OnClose::Tray));
+        assert_eq!(read(r#"{"onClose":"quit"}"#).on_close, Some(OnClose::Quit));
+        // Another version's value: asked again, the other settings stay.
+        let s = read(r#"{"ownEngine":true,"onClose":"sleep"}"#);
+        assert!(s.on_close.is_none() && s.own_engine);
+        let s = Settings { on_close: Some(OnClose::Tray), ..Default::default() };
+        assert!(serde_json::to_string(&s).unwrap().contains(r#""onClose":"tray""#));
+        assert!(!serde_json::to_string(&Settings::default()).unwrap().contains("onClose"));
     }
 
     #[test]

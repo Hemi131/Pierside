@@ -4,6 +4,12 @@ Each release of Pierside, newest first. The desktop app, the Rancher Desktop ext
 
 ## Unreleased
 
+## 2.7.0 - 2026-12-19
+
+- **Desktop app on Windows: closing the window can keep Pierside in the tray.** The first time you close the window, Pierside asks whether to quit or to keep running next to the clock. In the tray, Pierside's own engine (or your WSL distro) keeps running with its containers, and port forwards, AI access and desktop notifications go on. Click the icon to open the window again; its menu quits Pierside. **About → When I close the window** changes the choice, and with it **Start minimized** starts Pierside in the tray. See [Closing the window](docs/desktop-app.md#closing-the-window-windows).
+- **Desktop app: an update stops Pierside's own engine cleanly.** Installing an update on Windows ended the app without stopping the engine's containers first.
+- **Desktop app: a busy engine no longer fails the start.** When the engine answered too slowly, Pierside took its backend container for missing and stopped with "Pierside's backend couldn't be created". It now asks again, and the start screen keeps retrying by itself.
+
 ## 2.6.0 - 2026-12-18
 
 - **Pierside fits smaller windows.** It now works down to 900 pixels wide (the desktop app's smallest window), also at 125 % or 150 % display scaling: the sidebar collapses by itself in a narrow window, the bottom bar shows its buttons as icons, the tabs of a container's (image's, volume's …) page scroll instead of being cut off, and the buttons at the top of such a page move under its name. In the file browser (a container's Files, a volume's stored data, Server files) an opened file slides in over the list when there is no room beside it (Esc or a click on the list closes it), the list leaves out Modified and Mode when narrow (permissions are then on each row's lock button), names no longer break letter by letter, and the file's header keeps its name, showing its buttons as icons and the rest in a **⋮** menu.

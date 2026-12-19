@@ -486,7 +486,7 @@ function DiskTab({
           </Typography>
         )}
         <Button variant="contained" disabled={busy} onClick={() => void compact()}>
-          Compact…
+          Compact disk
         </Button>
       </Stack>
       {busy && <LinearProgress />}

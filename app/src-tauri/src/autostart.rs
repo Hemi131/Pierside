@@ -23,9 +23,13 @@ pub struct State {
     pub minimized: bool,
 }
 
+/// Set for the process that replaces one the user opened again while it was quitting (lib.rs `quit`):
+/// it gets the same arguments, but the user wants the window.
+pub const REOPENED: &str = "PIERSIDE_REOPENED";
+
 /// This process was started by the sign-in entry.
 pub fn at_sign_in() -> bool {
-    std::env::args().skip(1).any(|a| a == ARG)
+    std::env::var_os(REOPENED).is_none() && std::env::args().skip(1).any(|a| a == ARG)
 }
 
 /// The program to register: the AppImage file rather than its mounted executable.

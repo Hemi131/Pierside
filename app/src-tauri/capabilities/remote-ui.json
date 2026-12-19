@@ -22,6 +22,8 @@
     "allow-update-install",
     "allow-autostart-get",
     "allow-autostart-set",
+    "allow-close-behavior-get",
+    "allow-close-behavior-set",
     "allow-own-engine-status",
     "allow-own-engine-remove",
     "allow-own-engine-settings",

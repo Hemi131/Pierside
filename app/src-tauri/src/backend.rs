@@ -219,6 +219,13 @@ pub fn transient(out: &Output) -> bool {
     .any(|w| e.contains(w))
 }
 
+/// An inspect's answer is one: what it found, or Docker's word that there is none ("No such container /
+/// image"). Anything else (a timeout on a busy engine, most often) says nothing about it, and must not
+/// be taken for a missing backend: creating a second one fails on its name.
+pub fn settled(out: &Output) -> bool {
+    out.ok() || (out.code.is_some() && out.stderr.to_lowercase().contains("no such"))
+}
+
 fn problem(title: &str, out: &Output, hint: Option<&str>) -> Problem {
     Problem { title: title.into(), detail: out.problem(), hint: hint.map(Into::into), installed: None, retry: false }
 }
@@ -659,6 +666,19 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
         return Err(podman_refused(&components.stdout));
     }
 
+    if !settled(&inspect) || !settled(&image_id) {
+        // The engine answers, but too slowly: once more, then the start screen tries again by itself.
+        (version, image_id, inspect, _) = first_round();
+        if cancelled() {
+            return Err(problem("Cancelled", &version, None));
+        }
+        if let Some(out) = [&inspect, &image_id].into_iter().find(|o| !settled(o)) {
+            let mut p = problem("The engine is answering too slowly", out, Some("It may be busy. Pierside's backend and your containers are as they were."));
+            p.retry = true;
+            return Err(p);
+        }
+    }
+
     let existing = if inspect.ok() { parse_inspect(&inspect.stdout) } else { None };
     // "Continue with the installed version": the container's own image, never a download.
     let installed = if installed_only { existing.as_ref().map(|e| e.image.clone()) } else { None };
@@ -1063,6 +1083,17 @@ docker.io/library/redis:7-alpine";
         assert!(!transient(&o("context \"x\": context not found")));
         assert!(!transient(&o("Error response from daemon: client version 1.52 is too new")));
         assert!(!transient(&o("")));
+    }
+
+    #[test]
+    fn a_timeout_is_not_a_missing_container() {
+        let o = |code: Option<i32>, err: &str| Output { code, stdout: "[]\n".into(), stderr: err.into() };
+        assert!(settled(&o(Some(0), "")));
+        // Recorded (CLI 29.9, engine 29.9).
+        assert!(settled(&o(Some(1), "Error response from daemon: No such container: pierside-app")));
+        assert!(settled(&o(Some(1), "Error response from daemon: No such image: ghcr.io/hemi131/pierside:2.6.0")));
+        assert!(!settled(&o(None, "")), "timed out");
+        assert!(!settled(&o(Some(1), "error during connect: EOF")));
     }
 
     /// A real pull through run_lines (needs an engine and the internet): `cargo test -- --ignored live_pull --nocapture`.

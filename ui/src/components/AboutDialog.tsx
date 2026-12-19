@@ -6,7 +6,7 @@ import { api, openExternal } from "../api/ddclient";
 import { getImageUpdateSettings, setImageUpdateChecks } from "../api/imageUpdates";
 import { canReadLogins, getRegistrySettings, setUseLogins } from "../api/registries";
 import { host } from "../host";
-import type { AutostartState, OwnEngineStatus } from "../host/types";
+import type { AutostartState, OnClose, OwnEngineStatus } from "../host/types";
 import { copyText, formatBytes } from "../utils/format";
 import { MONO, setThemeChoice, ThemeChoice, useThemeChoice } from "../theme";
 import { useFeedback } from "./Feedback";
@@ -165,7 +165,59 @@ function OwnEngine({ open }: { open: boolean }) {
   );
 }
 
-function SignInStart() {
+/** What closing the window does (the app on Windows), and the start at sign-in, which follows it. */
+function AppWindow() {
+  const { toast } = useFeedback();
+  const [close, setClose] = useState<{ choice: OnClose | null } | null>(null);
+  const read = () =>
+    host.closeBehavior?.get().then(setClose, (e) => {
+      setClose(null);
+      toast("error", `Couldn't read what closing the window does: ${String((e as Error)?.message ?? e)}`);
+    });
+  useEffect(() => {
+    void read();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const change = (choice: OnClose) => {
+    setClose({ choice });
+    host.closeBehavior!.set(choice).catch((e) => {
+      toast("error", `Couldn't change what closing the window does: ${String((e as Error)?.message ?? e)}`);
+      void read();
+    });
+  };
+  return (
+    <>
+      {close && (
+        <Stack direction="row" alignItems="center" spacing={2} sx={{ mt: 2 }}>
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography>When I close the window</Typography>
+            <Typography variant="body2" color="text.secondary">
+              {close.choice === "tray"
+                ? "Pierside keeps running next to the clock, with its engine, port forwards and desktop notifications (if switched on in Alert settings)."
+                : close.choice === "quit"
+                  ? "Pierside ends. Its own engine stops with it, and a WSL distro soon after."
+                  : "Pierside asks the first time."}
+            </Typography>
+          </Box>
+          <ToggleButtonGroup
+            size="small"
+            exclusive
+            value={close.choice}
+            onChange={(_, v: OnClose | null) => v && change(v)}
+            aria-label="When I close the window"
+            sx={{ flexShrink: 0 }}
+          >
+            <ToggleButton value="quit" sx={{ px: 1.5, py: 0.25, textTransform: "none" }}>Quit</ToggleButton>
+            <ToggleButton value="tray" sx={{ px: 1.5, py: 0.25, textTransform: "none" }}>Keep in tray</ToggleButton>
+          </ToggleButtonGroup>
+        </Stack>
+      )}
+      {host.autostart && <SignInStart tray={close?.choice === "tray"} />}
+    </>
+  );
+}
+
+function SignInStart({ tray }: { tray: boolean }) {
   const autostart = host.autostart!;
   const { toast } = useFeedback();
   const [state, setState] = useState<AutostartState | null>(null);
@@ -204,7 +256,7 @@ function SignInStart() {
         sx={{ ml: 4.5, display: "flex" }}
         disabled={!state.enabled}
         control={<Checkbox size="small" checked={state.minimized} onChange={(e) => change({ ...state, minimized: e.target.checked })} />}
-        label={<Typography variant="body2">Start minimized</Typography>}
+        label={<Typography variant="body2">{tray ? "Start minimized (in the tray)" : "Start minimized"}</Typography>}
       />
     </Box>
   );
@@ -446,7 +498,7 @@ export function VersionFooter() {
               <ToggleButton value="dark" sx={{ px: 1.5, py: 0.25, textTransform: "none" }}>Dark</ToggleButton>
             </ToggleButtonGroup>
           </Stack>
-          {host.autostart && <SignInStart />}
+          <AppWindow />
           <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
             Desktop notifications, muted and paused alerts:{" "}
             <Link
