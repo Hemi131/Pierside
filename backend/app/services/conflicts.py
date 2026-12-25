@@ -6,8 +6,10 @@ then "succeeds" without that network, so the ports aren't published and the cont
 name on that network, silently. So:
   * conflicts with ports other containers publish are detected up front (409 + `portConflict`), and
     the container is never started into the failure;
-  * before every start, a primary network that went missing is reconnected (with the compose service
-    alias), which also repairs containers damaged earlier (e.g. by `docker compose up`).
+  * before a start, a primary network that went missing is reconnected (with the compose service
+    alias), which also repairs containers damaged earlier (e.g. by `docker compose up`). Only when the
+    container's last start failed on a port (`State.Error`, which a start that works clears): a network
+    the user took off stays off.
 Conflicts with non-container processes can only be seen in the start error; that is still reported.
 """
 
@@ -49,6 +51,10 @@ def describe_conflict(conflict: dict) -> str:
 
 def _conflict_error(conflict: dict) -> HTTPException:
     return HTTPException(409, {"message": describe_conflict(conflict), "portConflict": conflict})
+
+
+def port_failure(message: str) -> bool:
+    return bool(_ALLOCATED_RE.search(message) or _IN_USE_RE.search(message))
 
 
 async def find_port_conflict(message: str, exclude_id: str | None = None) -> dict | None:
@@ -104,7 +110,7 @@ async def _repair_primary_network(info: dict) -> None:
         return
     net = "bridge" if mode == "default" else mode
     attached = ((info.get("NetworkSettings") or {}).get("Networks") or {}).keys()
-    if net in attached:
+    if net in attached or not port_failure((info.get("State") or {}).get("Error") or ""):
         return
     labels = (info.get("Config") or {}).get("Labels") or {}
     endpoint = {"Aliases": [labels[SERVICE_LABEL]]} if labels.get(SERVICE_LABEL) and net != "bridge" else {}

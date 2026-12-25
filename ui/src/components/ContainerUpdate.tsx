@@ -9,6 +9,7 @@ import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, Typog
 import { wsUrl } from "../api/ws";
 import type { Container } from "../api/types";
 import type { ComposeProject } from "../api/compose";
+import { loadSharers, sharersText } from "../api/containerEdit";
 import { ImageUpdateStatus, reloadImageUpdates } from "../api/imageUpdates";
 import { openCompose } from "./compose/ComposeDialog";
 import { composeUnavailable, EngineType } from "../views/containers/ComposeRows";
@@ -149,11 +150,18 @@ export function useUpdateContainer() {
       return;
     }
     const viaCompose = !!(c.project && compose && c.service);
+    // Containers in its network follow it (Compose handles its own).
+    const also = viaCompose
+      ? ""
+      : await loadSharers(c.id).then(
+          (s) => (s.length ? ` ${sharersText(s)}` : ""),
+          (e) => ` Pierside couldn't check which containers share its network (${(e as Error).message}); any that do are recreated too.`,
+        );
     const ok = await confirm({
       title: `Pull & recreate ${c.name}?`,
       message: viaCompose
         ? `Pulls the newest ${status?.ref ?? c.image} and recreates the service "${c.service}" with Compose (docker compose up -d --pull always --no-deps ${c.service}). It is down for a moment.`
-        : `Pulls the newest ${status?.ref ?? c.image} and replaces the container with a new one that has the same settings. It is down for a moment; its volumes are kept, files changed inside the container itself are not.`,
+        : `Pulls the newest ${status?.ref ?? c.image} and replaces the container with a new one that has the same settings. It is down for a moment; its volumes are kept, files changed inside the container itself are not.${also}`,
       confirmLabel: "Pull & recreate",
     });
     if (!ok) return;

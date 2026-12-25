@@ -14,19 +14,25 @@ image's own); recreate.without_image_defaults leaves them out of the create, so 
 image the new image's apply. An image's env var or label can be given another value, not removed
 (Docker merges the image's back).
 
-`generation(info)` fingerprints what the dialog was filled from: an edit is refused (409) when the
+The container keeps running the image it was made from, but a recreate takes the one its tag names now.
+When those differ (`facts.imageTag` "moved" or "gone"), a recreate counts the image as changed, and the
+dialog offers the name that keeps the image it has (`facts.keepImage`).
+
+A volume row says what else its mount has (`options`: z, propagation, a subpath, a tmpfs size); an edited
+row starts from its original entry, so those stay.
+
+`generation(info)` (recreate.py) fingerprints what the dialog was filled from: an edit is refused (409) when the
 container was changed meanwhile (another edit, docker update, a rename).
 """
 
 import copy
-import hashlib
 import json
 import re
 
 import aiodocker
 
 from app.services import hostenv
-from app.services.recreate import SPECIAL_NETWORK_MODES, SWARM_TASK_LABEL, Replaced, anonymous_volumes, replace, sourceless
+from app.services.recreate import KEEP_SUFFIX, SPECIAL_NETWORK_MODES, SWARM_TASK_LABEL, Replaced, anonymous_volumes, generation, replace, sharers, sourceless  # noqa: F401
 
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]+$")
 NAME_RULE = "A name starts with a letter or digit and has at least 2 characters: letters, digits, _ . -"
@@ -34,7 +40,6 @@ COMPOSE_PROJECT = "com.docker.compose.project"
 COMPOSE_SERVICE = "com.docker.compose.service"
 COMPOSE_FILES = "com.docker.compose.project.config_files"
 COMPOSE_DIR = "com.docker.compose.project.working_dir"
-KEEP_SUFFIX = "-before-edit"
 CHANGES_SHOWN = 50
 # Runtime state (pid files, sockets) a start writes again: not worth keeping a container for.
 CHANGES_IGNORED = ("/run", "/var/run")
@@ -61,6 +66,9 @@ class EditError(Exception):
         self.status = status
 
 
+PROPAGATION = {"private", "rprivate", "shared", "rshared", "slave", "rslave"}
+
+
 # ---- the form ---------------------------------------------------------------------------------------
 def _port_key(p: str) -> str:
     p = str(p).strip()
@@ -84,6 +92,18 @@ def _sort_port(p: str) -> tuple:
     return (int(n) if n.isdigit() else 0, proto)
 
 
+def _mount_options(m: dict) -> str:
+    """What a --mount entry has besides the columns, in words for the row."""
+    b, v, t = m.get("BindOptions") or {}, m.get("VolumeOptions") or {}, m.get("TmpfsOptions") or {}
+    out = [b.get("Propagation")]
+    out += [text for key, text in (("NonRecursive", "not recursive"), ("ReadOnlyNonRecursive", "read-only not recursive"), ("ReadOnlyForceRecursive", "read-only recursive")) if b.get(key)]
+    out += ["nocopy" if v.get("NoCopy") else None, f"subpath {v['Subpath']}" if v.get("Subpath") else None]
+    out += [f"driver {v['DriverConfig'].get('Name') or 'local'}" if v.get("DriverConfig") else None]
+    out += [f"size {t['SizeBytes'] / 1024 / 1024:g} MB" if t.get("SizeBytes") else None, f"mode {t['Mode']:o}" if t.get("Mode") else None]
+    out += [m["Consistency"] if m.get("Consistency") not in (None, "", "default") else None]
+    return ", ".join(o for o in out if o)
+
+
 def _volumes(info: dict) -> list[dict]:
     host = info.get("HostConfig") or {}
     out = []
@@ -92,14 +112,14 @@ def _volumes(info: dict) -> list[dict]:
         if len(parts) < 2:
             continue
         src, dst, opts = parts[0], parts[1], parts[2].split(",") if len(parts) > 2 else []
-        out.append({"ref": f"b{i}", "kind": "bind" if src.startswith("/") else "volume", "source": src, "target": dst, "readOnly": "ro" in opts})
+        out.append({"ref": f"b{i}", "kind": "bind" if src.startswith("/") else "volume", "source": src, "target": dst, "readOnly": "ro" in opts, "options": ", ".join(o for o in opts if o not in ("ro", "rw", ""))})
     for i, m in enumerate(host.get("Mounts") or []):
         if sourceless(m):
             continue  # an anonymous volume: listed below with its name
         kind = m.get("Type") or "volume"
-        out.append({"ref": f"m{i}", "kind": kind, "source": m.get("Source") or "", "target": m.get("Target") or "", "readOnly": bool(m.get("ReadOnly"))})
+        out.append({"ref": f"m{i}", "kind": kind, "source": m.get("Source") or "", "target": m.get("Target") or "", "readOnly": bool(m.get("ReadOnly")), "options": _mount_options(m)})
     for i, m in enumerate(anonymous_volumes(info)):
-        out.append({"ref": f"a{i}", "kind": "anonymous", "source": m["Source"], "target": m["Target"], "readOnly": m["ReadOnly"]})
+        out.append({"ref": f"a{i}", "kind": "anonymous", "source": m["Source"], "target": m["Target"], "readOnly": m["ReadOnly"], "options": ""})
     return out
 
 
@@ -122,8 +142,9 @@ def _image_value(value, image_value):
     return None if value == image_value else value
 
 
-def settings_of(info: dict, image: dict | None) -> dict:
-    """The Edit form, filled from the container's inspect and its image's (None when the image is gone)."""
+def settings_of(info: dict, image: dict | None, tag: dict | None = None) -> dict:
+    """The Edit form, filled from the container's inspect and its image's (None when the image is gone).
+    `tag` = tag_facts()."""
     config, host = info.get("Config") or {}, info.get("HostConfig") or {}
     img = (image or {}).get("Config") or {}
     image_env = set(img.get("Env") or [])
@@ -133,7 +154,9 @@ def settings_of(info: dict, image: dict | None) -> dict:
         k, _, v = e.partition("=")
         env.append({"key": k, "value": v, "fromImage": e in image_env})
     labels = [{"key": k, "value": v, "fromImage": image_labels.get(k) == v} for k, v in sorted((config.get("Labels") or {}).items())]
-    entrypoint = _image_value(config.get("Entrypoint"), img.get("Entrypoint")) if image else config.get("Entrypoint")
+    entrypoint = config.get("Entrypoint") or None
+    if image:  # [] = none, though the image has one (--entrypoint "")
+        entrypoint = _image_value(entrypoint or [], img.get("Entrypoint") or [])
     if entrypoint is None:
         cmd = _image_value(config.get("Cmd"), img.get("Cmd")) if image else config.get("Cmd")
     else:
@@ -161,6 +184,7 @@ def settings_of(info: dict, image: dict | None) -> dict:
         "facts": {
             "id": info.get("Id"),
             "imageId": info.get("Image"),
+            **(tag or {"imageTag": "same", "keepImage": None}),
             "imageCmd": img.get("Cmd"),
             "imageEntrypoint": img.get("Entrypoint"),
             "exposed": sorted((img.get("ExposedPorts") or {}).keys(), key=_sort_port),
@@ -192,13 +216,6 @@ def refusal(info: dict) -> str | None:
     return None
 
 
-def generation(info: dict) -> str:
-    """A fingerprint of what the form was filled from; the container's state (a restart) doesn't count."""
-    nets = {n: sorted(s.get("Aliases") or []) for n, s in ((info.get("NetworkSettings") or {}).get("Networks") or {}).items()}
-    data = [info.get("Name"), info.get("Image"), info.get("Config"), info.get("HostConfig"), nets]
-    return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:24]
-
-
 # ---- what changed ------------------------------------------------------------------------------------
 def _norm(field: str, value):
     """A field's value in a form that compares equal when the result is the same."""
@@ -227,8 +244,9 @@ def changed(current: dict, wanted: dict) -> list[str]:
     return [f for f in LABELS if f in wanted and _norm(f, current.get(f)) != _norm(f, wanted.get(f))]
 
 
-def plan(current: dict, wanted: dict) -> dict:
-    """{changed, live, recreate, mode: none | live | recreate}: what an edit changes and how."""
+def plan(current: dict, wanted: dict, newer_image: bool = False) -> dict:
+    """{changed, live, recreate, mode: none | live | recreate}: what an edit changes and how. `newer_image`:
+    the image was asked for by the name it has; when that means another one by now, it is a change."""
     facts = current.get("facts") or {}
     fields = changed(current, wanted)
     live, again = [], []
@@ -246,6 +264,9 @@ def plan(current: dict, wanted: dict) -> dict:
             (live if kept_same and facts.get("networksEditable", True) else again).append(f)
         else:
             again.append(f)
+    if (again or newer_image) and "image" not in fields and facts.get("imageTag", "same") != "same":
+        fields.insert(1 if "name" in fields else 0, "image")  # a recreate takes what the tag names now
+        again.insert(0, "image")
     return {"changed": fields, "live": live, "recreate": again, "mode": "recreate" if again else "live" if live else "none"}
 
 
@@ -275,6 +296,8 @@ def check_wanted(wanted: dict) -> None:
     for e in wanted.get("env") or []:
         if "=" in (e.get("key") or ""):
             raise EditError(400, f"Variable name {e['key']!r} can't contain '='.")
+    if wanted.get("entrypoint") == [] and not wanted.get("cmd"):
+        raise EditError(400, "Without an entrypoint the container needs a command.")
     if int(wanted.get("memory") or 0) < 0 or float(wanted.get("cpus") or 0) < 0:
         raise EditError(400, "Limits can't be negative.")
     if 0 < int(wanted.get("memory") or 0) < 6 * 1024 * 1024:
@@ -301,6 +324,29 @@ def _binds_entry(v: dict, host_path) -> str:
     src = (v.get("source") or "").strip()
     src = host_path(src) if src.startswith(("/", "~", ".")) or re.match(r"^[A-Za-z]:[\\/]", src) or src.startswith("\\\\") else src
     return f"{src}:{v['target'].strip()}{':ro' if v.get('readOnly') else ''}"
+
+
+def _edited_mount(v: dict, bind: str | None, mount: dict | None, host_path) -> tuple[str | None, dict | None]:
+    """An edited row as its Binds entry or its Mounts entry: what the row had, with the changed source,
+    path and read-only. Options that only fit the other kind (a volume, a host folder) go."""
+    plain = _binds_entry(v, host_path)
+    src, target, read_only = plain.split(":")[0], v["target"].strip(), bool(v.get("readOnly"))
+    is_bind = src.startswith("/")
+    if bind is not None:
+        opts = [o for o in (bind.split(":", 2) + [""])[2].split(",") if o not in ("ro", "rw", "")]
+        opts = [o for o in opts if (o != "nocopy" if is_bind else o not in PROPAGATION)]
+        opts = (["ro"] if read_only else []) + opts
+        return f"{src}:{target}{':' + ','.join(opts) if opts else ''}", None
+    assert mount is not None
+    kind = mount.get("Type") or "volume"
+    if kind in ("bind", "volume") and (kind == "bind") != is_bind:
+        return plain, None
+    out = {**copy.deepcopy(mount), "Target": target, "ReadOnly": read_only}
+    if kind != "tmpfs":
+        out["Source"] = src if kind in ("bind", "volume") else (v.get("source") or "").strip()
+    if not read_only and out.get("BindOptions"):
+        out["BindOptions"] = {k: x for k, x in out["BindOptions"].items() if not k.startswith("ReadOnly")}
+    return None, out
 
 
 def build(info: dict, image: dict | None, current: dict, wanted: dict, host_path=lambda p: p) -> dict:
@@ -355,7 +401,12 @@ def build(info: dict, image: dict | None, current: dict, wanted: dict, host_path
                 elif ref.startswith("m"):
                     mounts.append(old_mounts[int(ref[1:])])
                 continue  # an anonymous one: recreate.replace carries it over
-            if v.get("kind") == "tmpfs":
+            if o is not None and ref[0] in "bm":
+                i = int(ref[1:])
+                b, m = _edited_mount(v, old_binds[i] if ref[0] == "b" else None, old_mounts[i] if ref[0] == "m" else None, host_path)
+                binds += [b] if b else []
+                mounts += [m] if m else []
+            elif v.get("kind") == "tmpfs":
                 mounts.append({"Type": "tmpfs", "Target": v["target"].strip(), "ReadOnly": bool(v.get("readOnly"))})
             else:
                 binds.append(_binds_entry(v, host_path))
@@ -442,6 +493,17 @@ async def image_of(docker: aiodocker.Docker, ref: str | None) -> dict | None:
         raise
 
 
+async def tag_facts(docker: aiodocker.Docker, info: dict, image: dict | None) -> dict:
+    """{imageTag: same | moved | gone, keepImage}: whether the name the container was made from still means
+    the image it runs, and a name for that image (None when the engine doesn't have it any more)."""
+    ref = (info.get("Config") or {}).get("Image") or ""
+    now = await image_of(docker, ref)
+    if now and now.get("Id") == info.get("Image"):
+        return {"imageTag": "same", "keepImage": None}
+    names = [r for r in (*((image or {}).get("RepoTags") or []), *((image or {}).get("RepoDigests") or [])) if not r.startswith("<none>")]
+    return {"imageTag": "moved" if now else "gone", "keepImage": (names[0] if names else image.get("Id")) if image else None}
+
+
 async def load(docker: aiodocker.Docker, cid: str) -> tuple[dict, dict | None, dict]:
     """(inspect, image inspect, form) of a container; EditError 404 when it's gone."""
     try:
@@ -451,7 +513,7 @@ async def load(docker: aiodocker.Docker, cid: str) -> tuple[dict, dict | None, d
             raise EditError(404, "No such container") from e
         raise
     image = await image_of(docker, info.get("Image"))
-    return info, image, settings_of(info, image)
+    return info, image, settings_of(info, image, await tag_facts(docker, info, image))
 
 
 async def rename(docker: aiodocker.Docker, cid: str, name: str) -> str:
@@ -514,10 +576,10 @@ def _done_note(done: list[str]) -> str:
     return f" (already changed: {', '.join(done)})" if done else ""
 
 
-async def apply_recreate(docker: aiodocker.Docker, info: dict, image: dict | None, current: dict, wanted: dict, keep_old: bool, host_path=lambda p: p, on_phase=None, on_created=None) -> Replaced:
+async def apply_recreate(docker: aiodocker.Docker, info: dict, image: dict | None, current: dict, wanted: dict, keep_old: bool, host_path=lambda p: p, on_phase=None, on_created=None, engine: str | None = None) -> Replaced:
     """Replace the container with one built from the edited form (services/recreate.replace)."""
     if (info.get("State") or {}).get("Paused"):
         raise EditError(409, "The container is paused. Resume it first: this change recreates it.")
     args = build(info, image, current, wanted, host_path)
     keep = f"{info['Name'].lstrip('/')}{KEEP_SUFFIX}" if keep_old else None
-    return await replace(docker, info, keep_old=keep, on_phase=on_phase, on_created=on_created, **args)
+    return await replace(docker, info, keep_old=keep, on_phase=on_phase, on_created=on_created, engine=engine, **args)

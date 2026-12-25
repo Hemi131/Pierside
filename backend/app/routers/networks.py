@@ -2,10 +2,12 @@
 
 import asyncio
 
+import aiodocker
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app.services import containers as containers_svc
+from app.services import hostenv
 from app.services.containers import PROJECT_LABEL
 from app.services.docker_client import query_json
 
@@ -57,6 +59,8 @@ def _normalise(n: dict, members: list[dict]) -> dict:
         "labels": labels,
         "project": labels.get(PROJECT_LABEL),
         "builtin": n["Name"] in BUILTIN,
+        # Pierside's own, an extension's or Kubernetes': kept by prune.
+        "protected": hostenv.is_protected(labels, n["Name"]),
         "containers": members,
     }
 
@@ -119,8 +123,21 @@ async def create_network(body: CreateNetwork):
 
 @router.post("/prune")
 async def prune_networks():
-    res = await query_json("networks/prune", method="POST")
-    return {"deleted": res.get("NetworksDeleted") or []}
+    """Networks no container is in, running or not. One by one: the engine's own prune looks at running
+    containers only, so it takes the networks of stopped ones (which then can't start: "network not found",
+    verified on 29.10.2), and it knows nothing of extensions."""
+    nets, members = await asyncio.gather(query_json("networks"), _members())
+    deleted, kept = [], []
+    for n in nets:
+        net = _normalise(n, members.get(n["Id"], []))
+        if net["builtin"] or net["ingress"] or net["protected"] or net["containers"] or n.get("ConfigOnly"):
+            continue
+        try:
+            await query_json(f"networks/{n['Id']}", method="DELETE")
+            deleted.append(n["Name"])
+        except aiodocker.DockerError:  # taken into use meanwhile, or by a Swarm service
+            kept.append(n["Name"])
+    return {"deleted": deleted, "kept": kept}
 
 
 @router.delete("/{nid}")

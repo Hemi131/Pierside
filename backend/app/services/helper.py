@@ -4,13 +4,13 @@ Browsing uses one helper per volume with the volume mounted READ-ONLY at /v (alp
 Changes (upload, edit, new file/folder, delete) go through a separate helper that mounts the volume
 writable, created only when the user changes something. Both are reused while in use, removed after
 HELPER_IDLE_S of inactivity, on backend shutdown, and on startup (stale ones). Safety net if the
-backend dies: helpers run `sleep 3600` with AutoRemove, so they delete themselves.
+backend dies: helpers end by themselves when nobody renews them (KEEP_CMD, AutoRemove).
 
 Every helper that clean-up may remove (label `com.pierside.helper=true`, here and in hostfs, hostperf,
 the debug and root shells) carries its install's id (`helper_labels`), and clean-up removes only this
 install's helpers and unlabelled ones from before owner labels. Another install on the same engine (a
 local build next to the published image, or another computer using the same SSH server) keeps its own,
-even while they are in use; it removes them itself, and their `sleep` is the backstop.
+even while they are in use; it removes them itself, and KEEP_CMD is the backstop.
 """
 
 import asyncio
@@ -20,6 +20,7 @@ import os
 import secrets
 import time
 from contextlib import asynccontextmanager
+from urllib.parse import quote
 
 import aiodocker
 
@@ -69,7 +70,7 @@ def _new_install_id() -> str:
         write_json(INSTALL_FILE, {"id": value})
     except OSError as e:
         # Kept for this run only: after a restart this run's helpers look like another install's and
-        # end by their own `sleep`.
+        # end by themselves.
         log.warning("can't keep this install's id in %s: %s", INSTALL_FILE, e)
     return value
 
@@ -125,6 +126,29 @@ async def leased_stream(cid: str, chunks):
             yield chunk
 
 
+# A helper lives while it is renewed: it ends by itself KEEP_S after the last time (the backend died, or
+# lost the engine), and one at work is renewed by its reaper, however long the work takes.
+KEEP_S = 30 * 60
+RENEW_S = 10 * 60
+KEEP_CMD = ["sh", "-c", f"touch /keep; while [ -e /keep ]; do rm /keep; sleep {KEEP_S} & wait $!; done"]
+_renewed: dict[str, float] = {}  # helper -> when, monotonic (its first renewal: at the reaper's first look)
+
+
+async def renew(docker: aiodocker.Docker, cid: str) -> None:
+    """Let a helper that is in use live on (called by the reapers, every few seconds)."""
+    now = time.monotonic()
+    if now - _renewed.get(cid, float("-inf")) < RENEW_S:
+        return
+    try:
+        async with asyncio.timeout(10):
+            exe = await docker.containers.container(cid).exec(["touch", "/keep"], user="0")
+            async with exe.start(detach=False) as stream:
+                await stream.read_out()
+        _renewed[cid] = now
+    except Exception as e:
+        log.debug("can't renew helper %s: %s", cid[:12], e)  # tried again at the next look
+
+
 async def _ensure_image() -> None:
     try:
         await query_json(f"images/{HELPER_IMAGE}/json")
@@ -136,11 +160,13 @@ async def _ensure_image() -> None:
 
 
 async def _create(volume: str, writable: bool) -> str:
+    # Docker would make a volume that isn't there: opening the files of one just deleted brought it back.
+    await query_json(f"volumes/{quote(volume, safe='')}")
     await _ensure_image()
     name = f"pierside-helper-{secrets.token_hex(4)}"
     config = {
         "Image": HELPER_IMAGE,
-        "Cmd": ["sleep", "3600"],
+        "Cmd": KEEP_CMD,
         "Labels": helper_labels(**{f"{HELPER_LABEL}.volume": volume, f"{HELPER_LABEL}.mode": "rw" if writable else "ro"}),
         "NetworkDisabled": True,
         "HostConfig": {
@@ -156,8 +182,8 @@ async def _create(volume: str, writable: bool) -> str:
 
 async def helper_for(volume: str, writable: bool = False) -> str:
     """Return a running helper container id for the volume (creating one if needed).
-    Read-only unless `writable` (only for changing the volume's contents)."""
-    _start_reaper()
+    Read-only unless `writable` (only for changing the volume's contents). Work that may take longer than
+    HELPER_IDLE_S holds it: `using`, or `lease`."""
     key = (volume, writable)
     lock = _locks.setdefault(f"{volume}\0{writable}", asyncio.Lock())
     async with lock:
@@ -172,10 +198,20 @@ async def helper_for(volume: str, writable: bool = False) -> str:
                 pass
         cid = await _create(volume, writable)
         _helpers[key] = (cid, time.monotonic())
+        _start_reaper()  # only now: it ends when there is no helper
         return cid
 
 
+@asynccontextmanager
+async def using(volume: str, writable: bool = False):
+    """`helper_for`, held until the work with it is done: the idle clean-up leaves it alone, however long
+    that takes."""
+    async with lease(await helper_for(volume, writable)) as cid:
+        yield cid
+
+
 async def _remove(cid: str) -> None:
+    _renewed.pop(cid, None)
     try:
         await query_json(f"containers/{cid}", method="DELETE", params={"force": "true"})
     except aiodocker.DockerError as e:
@@ -196,6 +232,7 @@ async def _reap_loop() -> None:
         for key, (cid, last) in list(_helpers.items()):
             if busy(cid):
                 _helpers[key] = (cid, now)  # in use: its idle time starts when the request ends
+                await renew(get_docker(), cid)
             elif now - last > HELPER_IDLE_S:
                 _helpers.pop(key, None)
                 await _remove(cid)

@@ -3,14 +3,14 @@
  * so the question appears wherever the user is in Pierside; the backend holds the assistant's call
  * meanwhile (backend/app/services/mcp_access.py, Approvals).
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Menu, MenuItem, Stack, Tooltip, Typography } from "@mui/material";
 import ArrowDropDownIcon from "@mui/icons-material/ArrowDropDown";
 import { api, ApiError } from "../../api/ddclient";
 import { useFeedback } from "../../components/Feedback";
 import { useEngine } from "../../hooks/useEngine";
 import { MONO } from "../../theme";
-import type { AccessRequest, Trust } from "./AccessView";
+import type { AccessRequest, ShownContent, Trust } from "./AccessView";
 
 // The backend announces new questions over the live channel; this slow check only covers a window
 // whose live channel is down.
@@ -38,6 +38,66 @@ const questionKey = (r: AccessRequest) => `${r.id}@${r.createdAt}`;
 
 /** "delete_container" -> "delete container". */
 const toolText = (tool: string) => tool.replace(/_/g, " ");
+
+const boxSx = { p: 1.5, borderRadius: 1, bgcolor: "action.hover", fontFamily: MONO, fontSize: 12.5, whiteSpace: "pre-wrap", wordBreak: "break-all", overflow: "auto", m: 0 } as const;
+
+const count = (n: number) => n.toLocaleString("en-US");
+
+/** A longer text: how long it is and whether something is missing come first, since the box scrolls. */
+function TextBox({ label, text, maxHeight = 200 }: { label?: string; text: ShownContent; maxHeight?: number }) {
+  const size = text.chars ?? text.value.length;
+  const lines = text.value.split("\n").length;
+  return (
+    <>
+      <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
+        {[label, `${count(size)} characters${text.omitted ? "" : `, ${count(lines)} line${lines === 1 ? "" : "s"}`}`].filter(Boolean).join(": ")}
+      </Typography>
+      {!!text.omitted && (
+        <Alert severity="warning" sx={{ mb: 0.5, py: 0 }}>
+          Only the start is shown: {count(text.omitted)} more characters aren&apos;t.
+        </Alert>
+      )}
+      <Box component="pre" tabIndex={0} sx={{ ...boxSx, maxHeight }}>
+        {text.value}
+      </Box>
+    </>
+  );
+}
+
+/** Code with line numbers and wrapped lines, so nothing of a long line lies outside the box. */
+function CodeBox({ code, maxHeight }: { code: string; maxHeight: number }) {
+  const lines = code.replace(/\n$/, "").split("\n");
+  return (
+    <Box tabIndex={0} sx={{ ...boxSx, mt: 1, maxHeight, tabSize: 4, display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", columnGap: 1.5 }}>
+      {lines.map((line, i) => (
+        <Fragment key={i}>
+          <Box component="span" sx={{ color: "text.disabled", textAlign: "right", userSelect: "none" }}>
+            {i + 1}
+          </Box>
+          <span>{line}</span>
+        </Fragment>
+      ))}
+    </Box>
+  );
+}
+
+/** One change of a plan; the content of a file it writes opens under it. */
+function PlanItem({ line, content, strong }: { line: string; content?: ShownContent | null; strong?: boolean }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Typography component="li" color={strong ? undefined : "text.secondary"} sx={{ fontFamily: MONO, fontSize: 12.5, fontWeight: strong ? 600 : undefined, wordBreak: "break-word" }}>
+      {line}
+      {content && (
+        <Box sx={{ fontWeight: 400 }}>
+          <Button size="small" onClick={() => setOpen((v) => !v)}>
+            {open ? "Hide the content" : `Show the content (${count(content.chars ?? content.value.length)} characters)`}
+          </Button>
+          {open && <TextBox text={content} maxHeight={180} />}
+        </Box>
+      )}
+    </Typography>
+  );
+}
 
 export function AccessPrompt() {
   const { toast } = useFeedback();
@@ -84,6 +144,7 @@ export function AccessPrompt() {
     return () => window.clearTimeout(timer);
   }, [key]);
   const held = armed !== key;
+  useEffect(() => setLonger(null), [key]); // its menu belongs to the question it was opened for
 
   if (!req) return null;
 
@@ -116,13 +177,17 @@ export function AccessPrompt() {
   const access = req.kind === "access";
   const script = req.kind === "script";
   const plan = req.kind === "plan";
-  const codeBox = (code: string, maxHeight: number) => (
-    <Box component="pre" sx={{ mt: 1, mb: 0, p: 1.5, borderRadius: 1, bgcolor: "action.hover", fontFamily: MONO, fontSize: 12.5, whiteSpace: "pre", overflow: "auto", maxHeight }}>
-      {code}
-    </Box>
+  const fields = req.fields ?? [];
+  const codeLines = (req.script ?? "").replace(/\n$/, "").split("\n").length;
+  const changes = (req.items ?? []).length + (req.also ?? []).length;
+  const isLong = (f: ShownContent) => f.chars !== undefined || f.value.length > 120 || f.value.includes("\n");
+  const unseen = req.hidden && (
+    <Alert severity="warning" sx={{ mt: 1.5 }}>
+      This has characters you couldn&apos;t see. They are written out here, for example as \u202e or [600 spaces]. Look closely before you allow it.
+    </Alert>
   );
   return (
-    <Dialog open maxWidth={script || plan ? "md" : access ? "sm" : "xs"} fullWidth>
+    <Dialog open maxWidth={script || plan || fields.some(isLong) ? "md" : access || call ? "sm" : "xs"} fullWidth>
       <DialogTitle>
         {access ? "Give the assistant more access?" : script ? "Run this script?" : plan ? "Allow the script's changes?" : call ? "Allow this action?" : "Allow an AI assistant?"}
       </DialogTitle>
@@ -130,9 +195,10 @@ export function AccessPrompt() {
         {script ? (
           <>
             <Typography>
-              An assistant using <b>{req.profile}</b> (code <b style={{ fontFamily: MONO }}>{req.code}</b>) wants to run this script:
+              An assistant using <b>{req.profile}</b> (code <b style={{ fontFamily: MONO }}>{req.code}</b>) wants to run this script ({count(codeLines)} line{codeLines === 1 ? "" : "s"}):
             </Typography>
-            {codeBox(req.script ?? "", 380)}
+            {unseen}
+            <CodeBox code={req.script ?? ""} maxHeight={380} />
             <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>
               It runs in a sandbox on this computer and can only call the tools this connection allows; each call is checked like a direct one, and changes are asked
               about as the connection says.
@@ -141,14 +207,13 @@ export function AccessPrompt() {
         ) : plan ? (
           <>
             <Typography>
-              A script of an assistant using <b>{req.profile}</b> ran once without changing anything. These are the changes it would make; if you allow them, it runs
-              again and may make only the changes listed here:
+              A script of an assistant using <b>{req.profile}</b> ran once without changing anything. If you allow it, it runs again and may make only{" "}
+              <b>{changes === 1 ? "this change" : `these ${count(changes)} changes`}</b>:
             </Typography>
+            {unseen}
             <Box component="ul" sx={{ mt: 1, mb: 0, pl: 2.5, maxHeight: 260, overflow: "auto" }}>
               {(req.items ?? []).map((item, i) => (
-                <Typography component="li" key={`${i}-${item}`} sx={{ fontFamily: MONO, fontSize: 12.5, fontWeight: 600, wordBreak: "break-word" }}>
-                  {item}
-                </Typography>
+                <PlanItem key={`${key}-${i}`} line={item} content={req.itemContents?.[i]} strong />
               ))}
             </Box>
             {(req.also ?? []).length > 0 && (
@@ -158,9 +223,7 @@ export function AccessPrompt() {
                 </Typography>
                 <Box component="ul" sx={{ mt: 0.5, mb: 0, pl: 2.5, maxHeight: 160, overflow: "auto" }}>
                   {(req.also ?? []).map((item, i) => (
-                    <Typography component="li" key={`${i}-${item}`} color="text.secondary" sx={{ fontFamily: MONO, fontSize: 12.5, wordBreak: "break-word" }}>
-                      {item}
-                    </Typography>
+                    <PlanItem key={`${key}-also-${i}`} line={item} content={req.alsoContents?.[i]} />
                   ))}
                 </Box>
               </>
@@ -168,14 +231,14 @@ export function AccessPrompt() {
             <Button size="small" sx={{ mt: 1 }} onClick={() => setShowScript((v) => !v)}>
               {showScript ? "Hide the script" : "Show the script"}
             </Button>
-            {showScript && codeBox(req.script ?? "", 300)}
+            {showScript && <CodeBox code={req.script ?? ""} maxHeight={300} />}
           </>
         ) : access ? (
           <>
             <Typography>
               An assistant using <b>{req.profile}</b> asks for more than that connection allows:
             </Typography>
-            <Box component="ul" sx={{ mt: 1, mb: 0, pl: 2.5 }}>
+            <Box component="ul" sx={{ mt: 1, mb: 0, pl: 2.5, maxHeight: 300, overflow: "auto" }}>
               {(req.items ?? []).map((item) => (
                 <Typography component="li" key={item} sx={{ fontWeight: 600, wordBreak: "break-word" }}>
                   {item}
@@ -190,6 +253,7 @@ export function AccessPrompt() {
             <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>
               Its reason, in its own words:
             </Typography>
+            {unseen}
             <Box sx={{ mt: 0.5, p: 1.5, borderRadius: 1, bgcolor: "action.hover", fontSize: 13.5, whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 140, overflow: "auto" }}>{req.detail}</Box>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>
               Decide by the list, not by the reason. If you didn't ask the assistant for something that needs this, deny.
@@ -206,13 +270,37 @@ export function AccessPrompt() {
                   <b>{req.target}</b>
                 </>
               ) : null}
-              {req.detail ? ":" : "."}
+              {fields.length > 0 ? ":" : "."}
             </Typography>
-            {req.detail && (
-              <Box component="pre" sx={{ mt: 1.5, mb: 0, p: 1.5, borderRadius: 1, bgcolor: "action.hover", fontFamily: MONO, fontSize: 12.5, whiteSpace: "pre-wrap", wordBreak: "break-all", maxHeight: 200, overflow: "auto" }}>
-                {req.detail}
-              </Box>
+            {req.about && (
+              <Typography variant="body2" color="text.secondary" sx={{ wordBreak: "break-word" }}>
+                {req.about}
+              </Typography>
             )}
+            {req.warning && (
+              <Alert severity="warning" sx={{ mt: 1.5 }}>
+                This container {req.warning}. An assistant renamed it.
+              </Alert>
+            )}
+            {unseen}
+            <Stack spacing={1} sx={{ mt: 1.5 }}>
+              {fields.map((f, i) =>
+                isLong(f) ? (
+                  <Box key={`${key}-${i}`}>
+                    <TextBox label={toolText(f.name)} text={f} maxHeight={fields.filter(isLong).length > 1 ? 180 : 320} />
+                  </Box>
+                ) : (
+                  <Typography key={`${key}-${i}`} variant="body2" sx={{ wordBreak: "break-word" }}>
+                    <Box component="span" sx={{ color: "text.secondary" }}>
+                      {toolText(f.name)}:{" "}
+                    </Box>
+                    <Box component="span" sx={{ fontFamily: MONO, fontSize: 12.5, whiteSpace: "pre-wrap" }}>
+                      {f.value}
+                    </Box>
+                  </Typography>
+                ),
+              )}
+            </Stack>
           </>
         ) : (
           <>
@@ -258,7 +346,7 @@ export function AccessPrompt() {
         ) : call || script || plan ? (
           <>
             {call && req.kindOption && (
-              <Tooltip title="This call and the script's later calls of the same kind, until the script ends">
+              <Tooltip title="This call and the script's later calls of this tool on the same engine, until the script ends. One with more reach (a host folder, replacing the container) asks again.">
                 <Button variant="outlined" disabled={busy || held} onClick={() => void answer("allow_kind")}>
                   Allow all &quot;{toolText(req.tool)}&quot; of this script
                 </Button>
@@ -274,10 +362,10 @@ export function AccessPrompt() {
               Allow longer
             </Button>
             <Menu anchorEl={longer} open={!!longer} onClose={() => setLonger(null)}>
-              <MenuItem onClick={() => void answer("day")}>For 24 hours</MenuItem>
-              <MenuItem onClick={() => void answer("week")}>For 7 days</MenuItem>
-              <MenuItem onClick={() => void answer("month")}>For 30 days</MenuItem>
-              <MenuItem onClick={() => void answer("always")}>Always (never ask again)</MenuItem>
+              <MenuItem disabled={busy || held} onClick={() => void answer("day")}>For 24 hours</MenuItem>
+              <MenuItem disabled={busy || held} onClick={() => void answer("week")}>For 7 days</MenuItem>
+              <MenuItem disabled={busy || held} onClick={() => void answer("month")}>For 30 days</MenuItem>
+              <MenuItem disabled={busy || held} onClick={() => void answer("always")}>Always (never ask again)</MenuItem>
             </Menu>
             <Button variant="contained" disabled={busy || held} onClick={() => void answer("once")}>
               Allow this session

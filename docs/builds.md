@@ -10,7 +10,8 @@
 - **Dockerfile**: relative to the folder. Leave it empty for the `Dockerfile` in the folder.
 - **Target stage**: for a multi-stage Dockerfile. Pierside lists the stages it finds; leave it empty to build the last one.
 - **Image names**: the tags to give the image, such as `myapp:1.2`.
-- **Build arguments**, **Platforms** (another CPU than the engine's needs emulation, QEMU, in the engine), **Don't use the build cache** and **Pull newer base images**.
+- **Build arguments**: values such as a version. Pierside remembers them for the next build and for **Build again**, and Docker keeps them in the image's history, where anyone who gets the image can read them. So they aren't for passwords or tokens: use a build secret for those (`--secret id=npm,src=.npmrc` under **Extra arguments**, and `RUN --mount=type=secret,id=npm` in the Dockerfile).
+- **Platforms** (another CPU than the engine's needs emulation, QEMU, in the engine), **Don't use the build cache** and **Pull newer base images**.
 - **Extra arguments** for anything else `docker buildx build` accepts.
 
 The dialog shows the full command, with **Copy command**, before you start. **Build** opens the build's page with its log, which follows the output live. You can leave the page: the build goes on, and the notification center says when it has finished or failed.

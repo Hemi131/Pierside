@@ -26,6 +26,7 @@ import {
 } from "@mui/material";
 import UploadFileIcon from "@mui/icons-material/UploadFile";
 import { api } from "../api/ddclient";
+import { dropEdits, mayLeave } from "../api/unsaved";
 import { MONO } from "../theme";
 import { useFeedback } from "./Feedback";
 import { EngineEntry, EngineList, onSignInRequest } from "../views/engines/engineApi";
@@ -73,7 +74,10 @@ export function SignInDialog({ engine, onClose }: { engine: EngineEntry | null; 
       await api.put(`/engines/${encodeURIComponent(engine.id)}/credentials`, body);
       toast("success", `Signed in to ${engine.name}`);
       onClose(true);
-      if (engine.active) window.location.reload(); // its views start over, connected
+      if (engine.active && (await mayLeave())) {
+        dropEdits();
+        window.location.reload(); // its views start over, connected
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {

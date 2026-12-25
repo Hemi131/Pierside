@@ -56,3 +56,9 @@ export async function copyText(text: string): Promise<void> {
 export function urlHost(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
+
+/** Whether the user's computer runs Windows (also in the separate window, whose host can't say). */
+export const onWindows = typeof navigator !== "undefined" && (navigator.platform || "").startsWith("Win");
+
+/** The shell a command is copied for: the user's own computer's, or an SSH engine's server's. */
+export const shellFor = (engineType?: "local" | "ssh"): "sh" | "powershell" => (onWindows && engineType !== "ssh" ? "powershell" : "sh");

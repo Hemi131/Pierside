@@ -119,18 +119,20 @@ def main() -> None:
     threading.Thread(target=flusher, daemon=True).start()
     names = set(first.get("tools") or [])
     counter = [0]
+    calling = threading.Lock()  # one call at a time, from its id to its answer, whichever threads make them
 
     def call(tool: str, args: dict | None = None, **kwargs):
         """Call a tool by name: call("container_logs", container="web", tail=50). Returns its data."""
         if not isinstance(tool, str):
             raise TypeError("call() takes the tool's name first")
-        message = {"t": "call", "id": counter[0] + 1, "tool": tool, "args": {**(args or {}), **kwargs}}
-        line = json.dumps(message)  # arguments that aren't JSON fail here, in the script
-        counter[0] += 1
-        with lock:  # what was printed before the call arrives before it
-            printed.send()
-            write_line(line)
-        answer = stdin.readline()
+        with calling:
+            message = {"t": "call", "id": counter[0] + 1, "tool": tool, "args": {**(args or {}), **kwargs}}
+            line = json.dumps(message)  # arguments that aren't JSON fail here, in the script
+            counter[0] += 1
+            with lock:  # what was printed before the call arrives before it
+                printed.send()
+                write_line(line)
+            answer = stdin.readline()
         if not answer:
             raise _Stopped("Pierside stopped the script")
         answer = json.loads(answer)

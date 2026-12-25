@@ -30,6 +30,8 @@ import DriveFileMoveOutlinedIcon from "@mui/icons-material/DriveFileMoveOutlined
 import { api, ApiError } from "../../api/ddclient";
 import { downloadFromBackend, streamDownload, uploadToBackend } from "../../api/download";
 import { markJobSeen } from "../../api/notifications";
+import { OtherCopies } from "../../components/OtherCopies";
+import { useCopyJobs } from "../../hooks/useCopyJobs";
 import { useFeedback } from "../../components/Feedback";
 import { navigate } from "../../hooks/useRoute";
 import { formatBytes } from "../../utils/format";
@@ -38,7 +40,8 @@ import type { EngineList } from "../engines/engineApi";
 
 interface TransferInfo {
   protected: boolean;
-  running: { id: string; name: string }[];
+  /** `autoRemove`: started with --rm, so stopping it would delete it. */
+  running: { id: string; name: string; autoRemove?: boolean }[];
   /** Only when asked for (`empty=1`). */
   empty?: boolean;
 }
@@ -65,10 +68,15 @@ function useTransferInfo(volume: string | null, open: boolean, empty = false) {
   return { info, error };
 }
 
+const autoRemoved = (info: TransferInfo | null) => info?.running.filter((r) => r.autoRemove).map((r) => r.name) ?? [];
+/** Whether "stop them meanwhile" is ticked at first: when containers use the volume and all of them survive it. */
+const stopByDefault = (info: TransferInfo | null) => !!info?.running.length && !autoRemoved(info).length;
+
 /** The running containers using the volume: a copy taken while they write may be inconsistent. */
 function RunningUsers({ info, stop, setStop, what, disabled }: { info: TransferInfo | null; stop: boolean; setStop: (v: boolean) => void; what: string; disabled?: boolean }) {
   if (!info || info.running.length === 0) return null;
   const names = info.running.map((r) => r.name);
+  const rm = autoRemoved(info);
   return (
     <Alert severity="warning">
       {names.length === 1 ? <b>{names[0]}</b> : <>{names.length} running containers</>} use{names.length === 1 ? "s" : ""} this volume. Data they write during the {what} may not
@@ -76,9 +84,15 @@ function RunningUsers({ info, stop, setStop, what, disabled }: { info: TransferI
       {names.length > 1 && <Box sx={{ fontFamily: MONO, fontSize: 12, mt: 0.5 }}>{names.join(", ")}</Box>}
       <FormControlLabel
         sx={{ display: "flex", mt: 0.5 }}
-        control={<Checkbox size="small" checked={stop} onChange={(e) => setStop(e.target.checked)} disabled={disabled} />}
+        control={<Checkbox size="small" checked={stop} onChange={(e) => setStop(e.target.checked)} disabled={disabled || rm.length > 0} />}
         label={`Stop ${names.length === 1 ? "it" : "them"} during the ${what} and start ${names.length === 1 ? "it" : "them"} again afterwards`}
       />
+      {rm.length > 0 && (
+        <>
+          Not possible here: {rm.join(", ")} {rm.length === 1 ? "was" : "were"} started with <code>--rm</code>, so Docker would delete {rm.length === 1 ? "it" : "them"} and{" "}
+          {rm.length === 1 ? "its" : "their"} unnamed volumes.
+        </>
+      )}
     </Alert>
   );
 }
@@ -99,7 +113,7 @@ export function BackupDialog({ volume, size, onClose }: { volume: string | null;
     setError(null);
     setBusy(false);
   }, [volume]);
-  useEffect(() => setStop(!!info?.running.length), [info]);
+  useEffect(() => setStop(stopByDefault(info)), [info]);
 
   const filename = () => `${volume}-${new Date().toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-")}.tar${gzip ? ".gz" : ""}`;
 
@@ -217,7 +231,7 @@ export function RestoreDialog({ open, into, onClose, onDone }: { open: boolean; 
     setSent(null);
     setError(null);
   }, [open, into]);
-  useEffect(() => setStop(!!info?.running.length), [info]);
+  useEffect(() => setStop(stopByDefault(info)), [info]);
 
   const target = into ?? name.trim();
   const validName = into !== null || NAME_RE.test(name.trim());
@@ -256,7 +270,7 @@ export function RestoreDialog({ open, into, onClose, onDone }: { open: boolean; 
   const askReplace = () =>
     confirm({
       title: `Replace the contents of ${target}?`,
-      message: `${target} has data in it. Everything in it is deleted first, then the backup is restored.`,
+      message: `${target} has data in it. It is deleted once the whole backup has been unpacked beside it; if that fails, nothing changes. The volume needs room for both meanwhile.`,
       confirmLabel: "Replace",
       destructive: true,
     });
@@ -355,20 +369,21 @@ interface VolumeCopyJob {
   targetName: string;
   name: string;
   state: "running" | "done" | "error" | "cancelled";
-  phase: "connecting" | "preparing" | "stopping" | "emptying" | "transferring" | "starting";
+  phase: "connecting" | "preparing" | "stopping" | "transferring" | "replacing" | "starting";
   bytes: number;
   total: number | null;
   error: string | null;
+  /** With an error: the running containers that use the target volume; the copy needs them stopped. */
+  inUse?: { id: string; name: string; autoRemove: boolean }[];
   elapsed?: number;
 }
 
-const POLL_MS = 600;
 const PHASE: Record<VolumeCopyJob["phase"], string> = {
   connecting: "Connecting…",
   preparing: "Preparing…",
   stopping: "Stopping the containers using it…",
-  emptying: "Emptying the target volume…",
   transferring: "Copying…",
+  replacing: "Replacing the target's old contents…",
   starting: "Starting the containers again…",
 };
 
@@ -394,14 +409,23 @@ export function CopyVolumeDialog({
   const [name, setName] = useState("");
   const [stop, setStop] = useState(false);
   const [replace, setReplace] = useState(false);
-  const [job, setJob] = useState<VolumeCopyJob | null>(null);
+  const [jobId, setJobId] = useState<string | null>(null); // the copy this opening of the dialog shows
   const [error, setError] = useState<string | null>(null);
+  const shownRef = useRef<string | null>(null);
+  shownRef.current = open ? jobId : null;
+
+  // Each copy is followed to its end; one the dialog doesn't show then is reported as a toast.
+  const { jobs, put, cancel, lost } = useCopyJobs<VolumeCopyJob>("/volumes/copy", (j) => {
+    if (j.state === "done") onDone();
+    // The backend kept the result in the notification center: read when the dialog showed it.
+    if (shownRef.current === j.id) markJobSeen(`volumecopy:${j.id}`);
+    else if (j.state === "done") toast("success", `${j.volume} copied to ${j.name} on ${j.targetName}`, { keep: false });
+    else if (j.state === "error") toast("error", `Copying ${j.volume} to ${j.targetName} failed: ${j.error}`, { keep: false });
+  });
+  const job = jobs.find((j) => j.id === jobId) ?? null;
+  const elsewhere = jobs.filter((j) => j.state === "running" && j.id !== jobId);
   const running = job?.state === "running";
   const { info } = useTransferInfo(running ? null : volume, open);
-  const openRef = useRef(open);
-  openRef.current = open;
-  const onDoneRef = useRef(onDone);
-  onDoneRef.current = onDone;
 
   const defaultName = (engineId: string, list: EngineList | null) => {
     const active = list?.engines.find((e) => e.active)?.id;
@@ -409,10 +433,11 @@ export function CopyVolumeDialog({
   };
 
   useEffect(() => {
-    if (!open || running) return;
+    if (!open) return;
+    // The form is always the opened volume's: never the target, name or "replace" chosen for another one.
     setError(null);
-    setJob(null);
     setReplace(false);
+    setJobId(jobs.find((j) => j.state === "running" && j.volume === volume)?.id ?? null);
     api
       .get<EngineList>("/engines")
       .then((l) => {
@@ -426,62 +451,23 @@ export function CopyVolumeDialog({
       .catch((e) => setError((e as Error).message));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, volume, clone]);
-  useEffect(() => setStop(!!info?.running.length), [info]);
+  useEffect(() => setStop(stopByDefault(info)), [info]);
 
-  // Poll the running job; keeps going after the dialog closes and reports the result as a toast then.
-  const jobId = running ? job.id : null;
-  useEffect(() => {
-    if (!jobId) return;
-    let gone = false;
-    const tick = async () => {
-      try {
-        const j = await api.get<VolumeCopyJob>(`/volumes/copy/${jobId}`);
-        if (gone) return;
-        setJob(j);
-        if (j.state !== "running") {
-          if (j.state === "done") onDoneRef.current();
-          // The backend kept the result in the notification center: read when the dialog showed it.
-          if (openRef.current) markJobSeen(`volumecopy:${j.id}`);
-          else if (j.state === "done") toast("success", `${j.volume} copied to ${j.name} on ${j.targetName}`, { keep: false });
-          else if (j.state === "error") toast("error", `Copying ${j.volume} to ${j.targetName} failed: ${j.error}`, { keep: false });
-          return;
-        }
-      } catch (e) {
-        if (!gone) setError((e as Error).message);
-        return;
-      }
-      if (!gone) window.setTimeout(() => void tick(), POLL_MS);
-    };
-    const first = window.setTimeout(() => void tick(), POLL_MS);
-    return () => {
-      gone = true;
-      window.clearTimeout(first);
-    };
-  }, [jobId, toast]);
-
-  const start = async () => {
+  const start = async (stopTarget = false) => {
     if (!volume || !target) return;
     setError(null);
     try {
-      setJob(await api.post<VolumeCopyJob>("/volumes/copy", { volume, target, name: name.trim(), stop, replace, size: size !== undefined && size > 0 ? size : null }));
+      const j = await api.post<VolumeCopyJob>("/volumes/copy", { volume, target, name: name.trim(), stop, replace, stopTarget, size: size !== undefined && size > 0 ? size : null });
+      put(j);
+      setJobId(j.id);
     } catch (e) {
       setError((e as Error).message);
-    }
-  };
-
-  const cancel = async () => {
-    if (!job) return;
-    try {
-      await api.del(`/volumes/copy/${job.id}`);
-    } catch {
-      /* finished meanwhile */
     }
   };
 
   const activeId = engines?.engines.find((e) => e.active)?.id;
   const isClone = target === activeId;
   const validName = NAME_RE.test(name.trim()) && !(isClone && name.trim() === volume);
-  const shownVolume = running ? job.volume : volume;
   const percent = job?.total ? Math.min(99, (job.bytes / job.total) * 100) : null;
 
   return (
@@ -494,7 +480,7 @@ export function CopyVolumeDialog({
               Volume
             </Typography>
             <Typography sx={{ fontFamily: MONO, wordBreak: "break-all" }}>
-              {shownVolume}
+              {volume}
               {!running && size !== undefined && size >= 0 && (
                 <Typography component="span" color="text.secondary">
                   {" "}
@@ -506,7 +492,7 @@ export function CopyVolumeDialog({
           <TextField
             select
             label="Copy to"
-            value={engines ? target : ""}
+            value={engines ? (running ? job.target : target) : ""}
             onChange={(e) => {
               const t = e.target.value;
               if (name === defaultName(target, engines)) setName(defaultName(t, engines));
@@ -547,7 +533,7 @@ export function CopyVolumeDialog({
           )}
           <TextField
             label="Volume name there"
-            value={name}
+            value={running ? job.name : name}
             onChange={(e) => setName(e.target.value)}
             disabled={running}
             error={name !== "" && !validName}
@@ -578,17 +564,32 @@ export function CopyVolumeDialog({
                   {job.source === job.target ? "Cloned" : `Copied to ${job.targetName}`} as <b>{job.name}</b>: {formatBytes(job.bytes)} in {job.elapsed}s.
                 </Alert>
               )}
-              {job.state === "error" && <Alert severity="error">{job.error}</Alert>}
+              {job.state === "error" && (
+                <Alert
+                  severity={job.inUse?.length ? "warning" : "error"}
+                  action={
+                    job.inUse?.length && !job.inUse.some((u) => u.autoRemove) ? (
+                      <Button color="inherit" size="small" sx={{ whiteSpace: "nowrap" }} onClick={() => void start(true)} disabled={!validName || !info}>
+                        Stop {job.inUse.length === 1 ? "it" : "them"} meanwhile
+                      </Button>
+                    ) : undefined
+                  }
+                >
+                  {job.error}
+                  {job.inUse?.some((u) => u.autoRemove) && " Pierside can't stop them for you: one was started with --rm, so Docker would delete it."}
+                </Alert>
+              )}
               {job.state === "cancelled" && <Alert severity="info">Copy cancelled. A volume it had created was removed.</Alert>}
             </Box>
           )}
+          <OtherCopies jobs={elsewhere.map((j) => ({ id: j.id, text: `${j.volume} to ${j.name} on ${j.targetName}`, bytes: j.bytes }))} onCancel={cancel} lost={lost} />
           {error && <Alert severity="error">{error}</Alert>}
         </Stack>
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2 }}>
         {running ? (
           <>
-            <Button variant="outlined" color="error" onClick={() => void cancel()}>
+            <Button variant="outlined" color="error" onClick={() => job && cancel(job.id)}>
               Cancel copy
             </Button>
             <Button variant="outlined" onClick={onClose}>

@@ -13,7 +13,7 @@ The **Ports** page lists three things:
 - **Local engine:** useful for a container that was started without `-p`.
 - **SSH engine:** brings a remote container's port to your computer through Pierside's SSH connection, even when the port isn't published on the server. Nothing is opened on the server.
 
-Each forward is a small helper container on your local engine. Forwards survive switching engines and restarting Pierside, disappear when their target container is removed, and are removed when Pierside is uninstalled.
+Each forward is a small helper container on your local engine, made again if something removes it. It listens on your computer only (`127.0.0.1`), and other containers can't use Pierside's connection to the server through it. While the desktop app has forwards to an SSH engine, there is a network `pierside-forward-…` for them on the local engine. Forwards survive switching engines and restarting Pierside, disappear when their target container is removed, and are removed when Pierside is uninstalled.
 
 ## Port conflicts
 

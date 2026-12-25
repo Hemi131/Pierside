@@ -78,12 +78,15 @@ export async function lintYaml(text: string, path: string): Promise<Diagnostic[]
   }
   if (data === null || data === undefined) return out; // an empty file
   const c = await loadCompose();
-  for (const p of schemaProblems(c.validator.validate(data).errors, c)) {
+  for (const p of schemaProblems(c.validator.validate(data).errors, c).slice(0, MAX_PROBLEMS)) {
     const [from, to] = locate(doc, text, p.path, p.key);
     add(from, to, "warning", p.message, "Compose schema");
   }
   return out;
 }
+
+/** More marks than anybody reads, and each has to be found in the text. */
+const MAX_PROBLEMS = 200;
 
 interface Problem {
   path: string[];
@@ -120,8 +123,15 @@ const WRAPPERS = new Set(["properties", "patternProperties", "$ref", "allOf", "a
 function schemaProblems(errors: OutputUnit[], c: Compose): Problem[] {
   // Where something real failed: leaf errors, and objects with a property the schema rejects.
   const failedAt = errors.filter((e) => !WRAPPERS.has(e.keyword)).map((e) => e.instanceLocation);
-  const below = (loc: string) => failedAt.some((l) => l === loc || l.startsWith(loc + "/"));
-  const deeper = (loc: string) => failedAt.some((l) => l.startsWith(loc + "/"));
+  // Every place above one of those (looked up, not compared: a file can have thousands of errors).
+  const above = new Set<string>();
+  for (const l of failedAt) for (let i = l.lastIndexOf("/"); i > 0; i = l.lastIndexOf("/", i - 1)) {
+    if (above.has(l.slice(0, i))) break;
+    above.add(l.slice(0, i));
+  }
+  const at = new Set(failedAt);
+  const deeper = (loc: string) => above.has(loc);
+  const below = (loc: string) => at.has(loc) || above.has(loc);
   const problems = new Map<string, Problem>();
   const types = new Map<string, Set<string>>();
 

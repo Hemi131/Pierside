@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from typing import Literal
 
 import aiodocker
@@ -9,11 +10,12 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app.services import hostenv
-from app.services.docker_client import query_json
+from app.services.docker_client import get_docker, query_json
 from app.services.engines import engines
 from app.services.swarm import STACK_LABEL, node_names, normalise_service, normalise_task, pick_advertise_addr, swarm_state
 
 router = APIRouter(prefix="/swarm", tags=["swarm"])
+log = logging.getLogger("pierside.swarm")
 
 
 def _msg(e: aiodocker.DockerError) -> str:
@@ -198,20 +200,25 @@ async def delete_stack(name: str):
         results = await asyncio.gather(*(query_json(f"{kind}/{i['ID']}", method="DELETE") for i in items), return_exceptions=True)
         failed += [f"{kind[:-1]} {i.get('Spec', {}).get('Name', i['ID'][:12])}: {r}" for i, r in zip(items, results) if isinstance(r, Exception)]
     # Networks can only be removed once their tasks are gone; retry briefly in the background.
-    _background.add(t := asyncio.create_task(_remove_stack_networks(label)))
+    _background.add(t := asyncio.create_task(_remove_stack_networks(get_docker(), label)))
     t.add_done_callback(_background.discard)
     if failed:
         raise HTTPException(502, "The stack was only partly deleted: " + "; ".join(failed[:5]))
     return {"ok": True, "services": len(services)}
 
 
-async def _remove_stack_networks(label: str) -> None:
-    for _ in range(20):
-        nets = await query_json("networks", params={"filters": label})
-        if not nets:
-            return
-        await asyncio.gather(*(query_json(f"networks/{n['Id']}", method="DELETE") for n in nets), return_exceptions=True)
-        await asyncio.sleep(1.5)
+async def _remove_stack_networks(docker: aiodocker.Docker, label: str) -> None:
+    """`docker`: the client of the engine the stack was on. A switch closes it, which ends this: the next
+    engine can have a stack of the same name."""
+    try:
+        for _ in range(20):
+            nets = await docker._query_json("networks", params={"filters": label})
+            if not nets:
+                return
+            await asyncio.gather(*(docker._query_json(f"networks/{n['Id']}", method="DELETE") for n in nets), return_exceptions=True)
+            await asyncio.sleep(1.5)
+    except Exception as e:
+        log.info("a removed stack's networks may be left: %s", str(e) or type(e).__name__)
 
 
 # ---- nodes -----------------------------------------------------------------------------------

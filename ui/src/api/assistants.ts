@@ -44,11 +44,11 @@ export function installedAssistants(): Promise<Partial<Record<Assistant, string>
 
 /**
  * Register (or replace) the server `name` running `command` (`docker …`, or `wsl.exe -d <distro>
- * --exec docker …`): for all the user's projects, or with `folder` only for that project folder.
+ * --exec docker …`), with `env` for the assistant to start it with (a token connection's): for all the user's projects, or with `folder` only for that project folder.
  * Resolves with the CLI's own message.
  */
-export async function addToAssistant(assistant: Assistant, name: string, command: string[], folder?: string): Promise<string> {
-  const r = await setup(["add", assistant, name, ...(folder ? ["--dir", folder] : []), "--", ...command]);
+export async function addToAssistant(assistant: Assistant, name: string, command: string[], env: Record<string, string> | null, folder?: string): Promise<string> {
+  const r = await setup(["add", assistant, name, ...(folder ? ["--dir", folder] : []), ...Object.entries(env ?? {}).flatMap(([k, v]) => ["--env", `${k}=${v}`]), "--", ...command]);
   if (!r.ok) throw new Error(r.message || `${ASSISTANT_LABEL[assistant]} couldn't add the server`);
   if (folder) {
     // A folder-only entry can only be removed from that folder again: remember where it went.

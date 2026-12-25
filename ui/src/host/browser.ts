@@ -1,6 +1,6 @@
 /**
  * A plain browser:
- *   - the standalone window (served by the backend at http://localhost:<port>/app/): same-origin
+ *   - the standalone window (served by the backend at http://127.0.0.1:<port>/app/): same-origin
  *     requests to the backend, carrying the session token redeemed from a one-time ticket;
  *   - the Vite dev server (`npm run dev`): requests to the backend's TCP port, with the session token.
  *     Docker picks that port; `make.ps1 dev` passes it in as VITE_PIERSIDE_BACKEND, and the token
@@ -8,9 +8,10 @@
  * Neither can run anything on the user's computer.
  */
 import { ApiError, fromDetail } from "./errors";
+import { backendProves } from "./proof";
 import type { Host } from "./types";
 
-export const DEV_BACKEND: string = import.meta.env.VITE_PIERSIDE_BACKEND || "http://localhost:47811";
+export const DEV_BACKEND: string = import.meta.env.VITE_PIERSIDE_BACKEND || "http://127.0.0.1:47811";
 // Dev server only: a production build never carries a token, even if the variable is set while building.
 const DEV_TOKEN: string = (import.meta.env.DEV && import.meta.env.VITE_PIERSIDE_TOKEN) || "";
 
@@ -67,11 +68,28 @@ const sessionRefused = (status: number, data: unknown) =>
 
 let onSessionLost: (() => void) | null = null;
 
+// The connection broke: nothing is sent with the token until the backend at this address has shown that
+// it is still ours (proof.ts). In the app a failed check finds the backend again (a new session).
+let doubted = false;
+let checking: Promise<boolean> | null = null;
+async function trusted(): Promise<void> {
+  if (!standalone || !doubted) return;
+  checking ??= backendProves(currentToken()).finally(() => (checking = null));
+  // A plain browser that can't check (no crypto.subtle) goes on as it is; the app looks for itself.
+  if ((await checking) || (!onSessionLost && !globalThis.crypto?.subtle)) {
+    doubted = false;
+    return;
+  }
+  onSessionLost?.();
+  throw new ApiError(onSessionLost ? "Pierside's backend isn't answering. Reconnecting…" : "Pierside's backend isn't answering.");
+}
+
 async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const token = currentToken();
   if (token) headers["X-Pierside-Token"] = token;
+  await trusted();
   let res: Response;
   try {
     res = await fetch(base() + url, {
@@ -80,6 +98,7 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
+    doubted = true;
     // Nothing answers at this address. In Pierside's app that means the backend restarted (Docker
     // gives it a new host port) or stopped: the app finds it again.
     if (standalone && onSessionLost) {
@@ -116,7 +135,11 @@ export function browserHost(sessionLost?: () => void): Host {
     kind: "browser",
     platform: null,
     request,
-    token: async () => currentToken(),
+    async token() {
+      await trusted();
+      return currentToken();
+    },
+    connectionLost: () => void (doubted = true),
     diag(body) {
       fetch(base() + "/diag", {
         method: "POST",
@@ -126,6 +149,7 @@ export function browserHost(sessionLost?: () => void): Host {
     },
     openExternal: (url) => void window.open(url, "_blank", "noopener"),
     canOpenSeparateWindow: false,
+    asksBeforeClosing: true,
     pasteViaClipboardApi: false,
   };
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/ddclient";
+import { movedTo } from "../api/pageEngine";
 import { useEngine } from "./useEngine";
 
 /**
@@ -14,7 +15,7 @@ export function useResource<T>(url: string | null, eventTypes: string[] = [], de
   const seq = useRef(0);
 
   const reload = useCallback(async () => {
-    if (!url) return;
+    if (!url || movedTo()) return; // another engine's list isn't this page's
     const my = ++seq.current;
     setLoading(true);
     try {

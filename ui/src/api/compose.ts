@@ -9,39 +9,27 @@ import { api } from "./ddclient";
 import { CANCELLED, pollJob, runDockerCli, type OutputLine, type Run } from "./cli";
 import { host } from "../host";
 import { hostInfo } from "../hooks/useHostInfo";
-import { quoteArg, resolveIn, splitArgs } from "./cliArgs";
+import { commandFor, resolveIn, type Shell, splitArgs } from "./cliArgs";
+import { type ComposeLocation, type DownOptions, downArgs, envFilesOf, projectArgs, type UpOptions, upArgs } from "./composeArgs";
 
-export interface UpOptions {
-  build?: boolean;
-  pull?: boolean;
-  forceRecreate?: boolean;
-  removeOrphans?: boolean;
-  noDeps?: boolean;
-  services?: string[];
-  profiles?: string[];
-  envFile?: string;
-  extra?: string;
-}
-export interface DownOptions {
-  volumes?: boolean;
-  rmi?: boolean;
-  removeOrphans?: boolean;
-  extra?: string;
-}
 export interface ComposeOptions {
   up?: UpOptions;
   down?: DownOptions;
 }
 
-export interface ComposeProject {
+export interface ComposeProject extends ComposeLocation {
   name: string;
-  configFiles: string[];
-  workingDir: string;
   options: ComposeOptions;
   lastSeen: number | null;
   containers: number;
   running: number;
   services: string[];
+  /** Pierside has its location neither from Compose nor from the user (or it is on another computer): it is
+   * shown, and nothing reads it, until the user confirms it (ComposeDialog). */
+  needsConfirm?: boolean;
+  /** Some of its files are on another computer (a web or git address, a network share). */
+  remote?: boolean;
+  confirm?: { items: { label: string; value: string }[]; hidden: boolean } | null;
 }
 export interface ComposeProjects {
   engine: { id: string; type: "local" | "ssh" };
@@ -52,41 +40,11 @@ export interface ComposeProjects {
 
 export { CANCELLED, type OutputLine, type Run };
 export { resolveIn, splitArgs };
-
-/** Global args selecting the project: its files, name, profiles and env file. */
-export function projectArgs(p: ComposeProject, o: { profiles?: string[]; envFile?: string } = {}): string[] {
-  const args = ["--ansi", "never"];
-  for (const f of p.configFiles) args.push("-f", f);
-  args.push("-p", p.name);
-  for (const prof of o.profiles ?? []) args.push("--profile", prof);
-  if (o.envFile?.trim()) args.push("--env-file", resolveIn(p.workingDir, o.envFile.trim()));
-  return args;
-}
-
-export function upArgs(p: ComposeProject, o: UpOptions): string[] {
-  const args = [...projectArgs(p, o), "up", "-d"];
-  if (o.build) args.push("--build");
-  if (o.pull) args.push("--pull", "always");
-  if (o.forceRecreate) args.push("--force-recreate");
-  if (o.removeOrphans) args.push("--remove-orphans");
-  if (o.noDeps && o.services?.length) args.push("--no-deps");
-  args.push(...splitArgs(o.extra ?? ""));
-  args.push(...(o.services ?? []));
-  return args;
-}
-
-export function downArgs(p: ComposeProject, o: DownOptions, up: UpOptions = {}): string[] {
-  const args = [...projectArgs(p, up), "down"];
-  if (o.volumes) args.push("--volumes");
-  if (o.rmi) args.push("--rmi", "local");
-  if (o.removeOrphans) args.push("--remove-orphans");
-  args.push(...splitArgs(o.extra ?? ""));
-  return args;
-}
+export { downArgs, envFilesOf, projectArgs, upArgs, type DownOptions, type UpOptions };
 
 /** For display and copying: `docker compose …` with arguments quoted where needed. */
-export function commandLine(args: string[]): string {
-  return ["docker", "compose", ...args].map(quoteArg).join(" ");
+export function commandLine(args: string[], shell: Shell = "sh"): string {
+  return commandFor(shell, ["compose", ...args]);
 }
 
 /** Local engine: only where the host runs the user's docker CLI (not in the separate window). */
@@ -116,6 +74,12 @@ export function saveOptions(name: string, options: ComposeOptions) {
   return api.put(`/compose/projects/${encodeURIComponent(name)}`, { options });
 }
 
+/** The user says the location they were shown is theirs. Fails (409) when it is another one by now. */
+export async function confirmProject(p: ComposeProject): Promise<ComposeProject> {
+  const { configFiles, workingDir, envFiles } = p;
+  return { ...p, ...(await api.post<Partial<ComposeProject>>(`/compose/projects/${encodeURIComponent(p.name)}/confirm`, { configFiles, workingDir, envFiles })) };
+}
+
 export function setKeepRemoved(keepRemoved: boolean) {
   return api.put("/compose/settings", { keepRemoved });
 }
@@ -142,6 +106,10 @@ export function explainComposeError(output: string[], p: ComposeProject | null, 
   }
   if (/can't cd to|cd: .*(No such file|can't)|chdir .*no such file|The directory name is invalid/i.test(text) && p) {
     return `The project folder ${p.workingDir} doesn't exist on ${where} any more.`;
+  }
+  const env = /couldn't find env file: (.+)/i.exec(text);
+  if (env) {
+    return `The project was started with the env file ${env[1].trim()}, which isn't there any more. Nothing was changed. Put it back, or change Env files under the options.`;
   }
   if (/no such file or directory|cannot find the (file|path)|The system cannot find|no configuration file provided/i.test(text) && p) {
     return `The compose file isn't where it was (${p.configFiles.join(", ")}). If the project moved, use Open compose file to point Pierside at it, or Forget the project.`;

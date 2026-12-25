@@ -14,7 +14,7 @@ The differences come from one rule: only the desktop app, Rancher Desktop or Doc
 | Compose Up, Down, Pull, View configuration on the **local engine** (also **Pull & recreate** of a Compose container) | Yes | Yes | Yes | No | Pierside runs the real `docker compose` on your computer. |
 | The same Compose commands on an **SSH engine** | Yes | Yes | Yes | Yes | They run on the server, over Pierside's SSH connection. |
 | **Open compose file** on the local engine | Yes | Yes | Yes | No | It uses a file dialog on your computer and then runs Compose there. |
-| Terminal: Docker console (local engine) | Yes | Yes | Yes | No | It runs `docker` commands on your computer. |
+| Terminal: Docker console (local engine) | Yes | Yes | Yes | No | It runs `docker` commands on your computer. Commands with a password or a variable's value are kept in its history only while the panel is open. |
 | Image **Push…** on the local engine | Yes | Yes | Yes | No | Pierside runs `docker push` on your computer, so your registry logins (`docker login`) apply. **Add tag…** works everywhere. |
 | **Builds** on the local engine (New build, Bake, the list of builds) | Yes | Yes | Yes | No | Pierside runs `docker buildx` on your computer, where your files and logins are. |
 | Your `docker login` for **private images** on the local engine (pulls, update checks, tag lists, the scanner) | Yes | Yes | Yes | No | Pierside reads it from your computer's docker configuration and credential helpers. |

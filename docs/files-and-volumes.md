@@ -10,7 +10,9 @@ A running container's **Files** tab is a file browser for its filesystem:
 - edit text files up to 1 MB;
 - change permissions by clicking a value in the **Mode** column (a read/write/execute grid or an octal number; for folders optionally everything inside); in a narrow window, where the column is left out, through the lock button on each row.
 
-Edits keep the file's owner and permissions. New files belong to the container's user.
+Edits, and uploads that replace a file, keep the file's owner and permissions. New files belong to the container's user. When the disk fills up while a file is being changed, its old contents are put back. An upload onto a link is refused, with the path it leads to, so you can upload there.
+
+A file whose name isn't UTF-8 (from an old server or zip) is listed with the odd characters written out and marked **Name not readable**: rename it in a terminal to open or change it.
 
 These actions use tools inside the container (`ls`, `rm`, `chmod`). A minimal image without a shell (distroless, `scratch`) works too: Pierside then reaches its files with its own tools, from a short-lived helper container that shares the container's processes, and the Files tab says **No shell: through Pierside's helper**. You see the files as the container does, a tmpfs included. The helper works as root, so it can open and change files the container's own user can't. New files still get the container's user. This needs a running container that has its own process namespace (not `--pid host`).
 
@@ -42,13 +44,17 @@ A volume's **Stored data** tab is the same browser for the volume. Pierside read
 A volume's ⋮ menu (in the Volumes list and on its page) has four more actions. Each takes the volume's whole contents with owners, permissions, links and empty folders.
 
 - **Back up to file** saves the volume as a `.tar.gz` (or a `.tar`) where your downloads go. The file is written while it streams, so large volumes don't need memory. If nothing arrives, the dialog offers to download it in one piece instead, which holds it in memory until complete.
-- **Restore from backup…** puts such a file into a volume. **Restore** at the top of the Volumes list restores into a new volume; from a volume's menu it restores into that volume. A volume with data in it is emptied first, after you confirm.
+- **Restore from backup…** puts such a file into a volume. **Restore** at the top of the Volumes list restores into a new volume; from a volume's menu it restores into that volume. A volume with data in it asks you to confirm first. Its old data is deleted only once the whole backup has been unpacked beside it, so a wrong or cut-off file changes nothing; the volume needs room for both meanwhile.
 - **Clone** copies the volume into a new volume on the same engine.
 - **Copy to another engine…** copies it into a volume on another engine, for example from your laptop to an SSH server, or from Docker Desktop to Pierside's own engine. It streams from one engine straight into the other. The copy runs in the background: you can close the dialog, and the result appears in **Notifications**. It keeps going when you switch engines.
 
-A copy or clone goes into a new volume, or into an empty one with the name you give. To copy into a volume that has data, tick **replace its contents**. Compose labels aren't copied, so the copy doesn't belong to a Compose project on its engine.
+A copy or clone goes into a new volume, or into an empty one with the name you give. To copy into a volume that has data, tick **replace its contents**; its old data is deleted once the whole copy is there. Compose labels aren't copied, so the copy doesn't belong to a Compose project on its engine.
 
-**Running containers:** a container that writes to the volume during a backup or copy can leave it inconsistent, for example a database in the middle of a write. When containers using the volume are running, the dialog offers to stop them for the time it takes and start them again afterwards. This also happens when the backup or copy fails or is cancelled.
+**A target volume in use:** when running containers use the volume you copy into, nothing is copied until you let Pierside stop them; it starts them again afterwards.
+
+**Running containers:** a container that writes to the volume during a backup or copy can leave it inconsistent, for example a database in the middle of a write. When containers using the volume are running, the dialog offers to stop them for the time it takes and start them again afterwards. This also happens when the backup or copy fails or is cancelled. A container started with `--rm` is never stopped, because Docker would delete it and its unnamed volumes.
+
+If a file gets shorter while the backup reads it, for example a log that is emptied, Docker can't read the rest of the volume. The download then fails and the notification center says at which file: stop the containers and try again.
 
 Volumes of Pierside itself, of other extensions and of Kubernetes can't be backed up, restored into or copied.
 
@@ -99,6 +105,7 @@ Files open in a code editor, first as a read-only preview:
 - syntax highlighting chosen from the file name (YAML, JSON, Dockerfile, nginx, shell, INI, TOML, Python, JavaScript/TypeScript, SQL, HTML/CSS/XML, Markdown, Go, Rust and more). The language button next to the file name picks another.
 - line numbers, folding, search and replace (**Ctrl+F**), multiple cursors, undo.
 - **Edit** unlocks the view; **Ctrl+S** saves.
+- Unsaved changes stay when the container restarts, stops or is removed meanwhile. Pierside asks before you leave them for another page, another engine or a reload.
 - **Review changes** (the button next to Save) shows your edit as a diff against the file as it was loaded: removed lines in red above the new ones in green, long unchanged stretches folded. Save from there, or click the button again to go back to editing. A change of line endings is mentioned above the diff.
 - **LF/CRLF** sets the line endings written to disk. Files that mix both are flagged.
 - **Error checking** for JSON and YAML: syntax errors are underlined in red with a marker in the gutter; hover for the message. Compose files (`compose.yaml`, `docker-compose.yml`, `compose.override.yaml`, `docker-compose.prod.yml` and so on) are also checked against the official Compose schema, which is built into Pierside (nothing is downloaded); schema problems are underlined in yellow on the key or value concerned. YAML files over 200 KB aren't checked, and Compose files over 100 KB get the syntax check only. Picking JSON or YAML with the language button checks the file as that language.

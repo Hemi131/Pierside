@@ -17,7 +17,7 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::{Problem, Step};
@@ -269,21 +269,9 @@ pub fn install_wsl() -> Result<bool, String> {
     if !cfg!(windows) {
         return Err("WSL is part of Windows".into());
     }
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let ps = PathBuf::from(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut c = Command::new(ps);
-    c.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        r#"$p = Start-Process -FilePath "$env:SystemRoot\System32\wsl.exe" -ArgumentList '--install','--no-distribution' -Verb RunAs -Wait -PassThru; exit $p.ExitCode"#,
-    ]);
-    let out = docker::run_program(c, Duration::from_secs(3600));
-    // 3010: ERROR_SUCCESS_REBOOT_REQUIRED.
-    let reboot = out.code == Some(3010);
-    if !out.ok() && !reboot {
-        return Err(out.problem());
-    }
+    let mut c = Command::new(powershell());
+    c.args(["-NoProfile", "-NonInteractive", "-Command", &asking(INSTALL_WSL)]);
+    let reboot = wsl_installed(&docker::run_program(c, Duration::from_secs(3600)))?;
     *BLOCKED.lock().unwrap() = None;
     if reboot {
         return Ok(true);
@@ -291,6 +279,18 @@ pub fn install_wsl() -> Result<bool, String> {
     // Enabling Windows features takes a restart; a WSL that answers now doesn't need one.
     let status = run_wsl(&["--status"], Duration::from_secs(30));
     Ok(!(status.ok() && listed().is_ok()))
+}
+
+const INSTALL_WSL: &str = r#"@{ FileName = "$env:SystemRoot\System32\wsl.exe"; Arguments = '--install --no-distribution'; Verb = 'runas' }"#;
+
+/// What came of `wsl --install`: true when it asks for a restart of Windows itself.
+fn wsl_installed(out: &Output) -> Result<bool, String> {
+    match out.code {
+        Some(0) => Ok(false),
+        Some(3010) => Ok(true), // ERROR_SUCCESS_REBOOT_REQUIRED
+        Some(1223) => Err("Windows' permission was refused.".into()),
+        _ => Err(out.problem()),
+    }
 }
 
 /// The engine's folder, set once the app knows its data folder (`set_dir`).
@@ -322,11 +322,9 @@ fn wsl_fail(title: &str, detail: String, hint: &str) -> Problem {
 /// called once it exists. Steps go to the start screen.
 pub fn ensure(report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool, keep: &dyn Fn()) -> Result<(), Problem> {
     let dir = dir_hint();
-    let step = |text: &str| report(Step::new(text));
     let slow = "Setting up and starting Pierside's engine usually takes under a minute. A busy disk, or antivirus software scanning the engine's files, can slow it down.";
     let there = listed().map_err(|e| wsl_fail("WSL doesn't answer", e, "Check that WSL works (wsl --status in a terminal), then try again."))?;
     let rf = rootfs();
-    let current = read_installed(&dir);
     match (&there, &rf) {
         (None, None) => {
             return Err(fail(
@@ -346,24 +344,115 @@ pub fn ensure(report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool, keep: &dyn Fn
             write_installed(&dir, &Installed { version: rf.version.clone(), sha256: rf.sha256.clone() })
                 .map_err(|e| fail("Pierside's engine couldn't be recorded", e, None))?;
         }
-        // Another engine version than this build's (or its record is gone): unpack this one over it.
-        (Some(_), Some(rf)) if needs_update(current.as_ref(), rf) => {
-            let (tar, downloaded) = fetch(rf, &dir, "Downloading the new version of Pierside's engine", report, cancelled)?;
-            keep();
-            step("Updating Pierside's engine");
-            let done = stop().and_then(|_| apply_update(&tar));
-            if downloaded {
-                let _ = std::fs::remove_file(&tar);
+        (Some(_), rf) => {
+            *UPDATE_WAITS.lock().unwrap() = None;
+            let mut u = RealUpdate { dir: &dir, rf: rf.as_ref(), report, cancelled, keep };
+            if let Some(why) = update(&mut u, read_installed(&dir), rf.as_ref())? {
+                *UPDATE_WAITS.lock().unwrap() = Some(why);
             }
-            done.map_err(|e| fail("Pierside's engine couldn't be updated", e, Some("Its containers, images and volumes are as they were. Try again; if it keeps failing, see Troubleshooting.")))?;
-            write_installed(&dir, &Installed { version: rf.version.clone(), sha256: rf.sha256.clone() })
-                .map_err(|e| fail("Pierside's engine couldn't be recorded", e, None))?;
         }
-        (Some(_), _) => {}
     }
     keep();
     report(Step::new("Starting Pierside's engine").slow(30, slow, false));
     start()
+}
+
+/// Why a step of an update failed: `whole` while the engine that was there is untouched.
+struct Failed {
+    problem: Problem,
+    whole: bool,
+}
+
+/// What `update` does, apart from deciding (a stand-in in the tests).
+trait UpdateSteps {
+    /// This app began to replace the engine's files and hasn't recorded that it finished.
+    fn begun(&self) -> bool;
+    /// A whole new engine lies unpacked beside the installed one.
+    fn staged(&self) -> bool;
+    /// Download and unpack this build's engine beside the installed one.
+    fn stage(&mut self) -> Result<(), Failed>;
+    /// Put the unpacked one in place, and what it is on record.
+    fn finish(&mut self) -> Result<Installed, Problem>;
+    fn cancelled(&self) -> bool;
+}
+
+/// Bring the installed engine to this build's. One that was cut off is finished first: until then the
+/// engine is half old, half new, and may not even have a working shell. When the new one can't be had
+/// (offline, a proxy, a full disk), the whole engine that is there is used: Some(why).
+fn update(u: &mut dyn UpdateSteps, mut current: Option<Installed>, rf: Option<&Rootfs>) -> Result<Option<String>, Problem> {
+    let begun = u.begun();
+    if !begun && !rf.is_some_and(|rf| needs_update(current.as_ref(), rf)) {
+        return Ok(None);
+    }
+    let mut whole = !begun;
+    if u.staged() {
+        current = Some(u.finish()?);
+        whole = true;
+    } else if begun {
+        current = None; // finished but not recorded, or its staging is gone: install it again
+    }
+    if !rf.is_some_and(|rf| needs_update(current.as_ref(), rf)) {
+        return Ok(None);
+    }
+    match u.stage() {
+        Ok(()) => u.finish().map(|_| None),
+        Err(f) if whole && f.whole && !u.cancelled() => Ok(Some(f.problem.detail)),
+        Err(f) => Err(f.problem),
+    }
+}
+
+struct RealUpdate<'a> {
+    dir: &'a Path,
+    rf: Option<&'a Rootfs>,
+    report: &'a dyn Fn(Step),
+    cancelled: &'a dyn Fn() -> bool,
+    keep: &'a dyn Fn(),
+}
+
+fn not_updated(e: String) -> Problem {
+    fail("Pierside's engine couldn't be updated", e, Some("Its containers, images and volumes are as they were. Try again; if it keeps failing, see Troubleshooting."))
+}
+
+impl UpdateSteps for RealUpdate<'_> {
+    fn begun(&self) -> bool {
+        begun_file(self.dir).exists()
+    }
+
+    fn staged(&self) -> bool {
+        staged_run(&["test", "-f", "/var/lib/pierside-update/complete"], Duration::from_secs(60)).ok()
+    }
+
+    fn stage(&mut self) -> Result<(), Failed> {
+        let Some(rf) = self.rf else { return Ok(()) };
+        let (tar, downloaded) = fetch(rf, self.dir, "Downloading the new version of Pierside's engine", self.report, self.cancelled)
+            .map_err(|problem| Failed { problem, whole: true })?;
+        (self.keep)();
+        (self.report)(Step::new("Updating Pierside's engine"));
+        let done = stop().map_err(|e| Failed { problem: not_updated(e), whole: false }).and_then(|_| stage_update(&tar, &rf.sha256));
+        if downloaded {
+            let _ = std::fs::remove_file(&tar);
+        }
+        done
+    }
+
+    fn finish(&mut self) -> Result<Installed, Problem> {
+        (self.report)(Step::new("Updating Pierside's engine"));
+        let _ = stop(); // its shell may be broken; the updater itself refuses while dockerd runs
+        std::fs::write(begun_file(self.dir), "").map_err(|e| not_updated(e.to_string()))?;
+        let done = finish_update().map_err(not_updated)?;
+        write_installed(self.dir, &done).map_err(|e| fail("Pierside's engine couldn't be recorded", e, None))?;
+        let _ = std::fs::remove_file(begun_file(self.dir));
+        Ok(done)
+    }
+
+    fn cancelled(&self) -> bool {
+        (self.cancelled)()
+    }
+}
+
+/// There from before an update replaces the engine's first file until its new version is recorded.
+fn begun_file(dir: &Path) -> PathBuf {
+    dir.join("engine-updating")
 }
 
 /// The engine's version is the content of app/engine/ (its git tree, make.ps1 engine-rootfs / CI), so
@@ -500,19 +589,57 @@ fn import(dir: &Path, tar: &Path) -> Result<(), Problem> {
     Err(wsl_fail("WSL couldn't set up Pierside's engine", out.problem(), "Check that WSL 2 works (wsl --status in a terminal), then try again."))
 }
 
-fn apply_update(tar: &Path) -> Result<(), String> {
-    let file = std::fs::File::open(tar).map_err(|e| format!("{}: {e}", tar.display()))?;
-    let o = script_with_stdin(&["apply-update"], Stdio::from(file), None)?;
-    if o.ok() {
-        Ok(())
-    } else {
-        Err(o.problem())
+/// Why this session runs an older engine than the app brings (its download failed). About shows it.
+static UPDATE_WAITS: Mutex<Option<String>> = Mutex::new(None);
+
+/// The first step of an update, for the shell of the engine that is there (app/engine/stage-update.sh).
+const STAGE: &str = include_str!("../../engine/stage-update.sh");
+/// What that step leaves in the engine, enough to finish the update when nothing else there works.
+const STAGED_BUSYBOX: &str = "/var/lib/pierside-update/busybox";
+const STAGED_UPDATER: &str = "/var/lib/pierside-update/updater";
+
+fn staged_run(args: &[&str], timeout: Duration) -> Output {
+    let mut v = vec!["-d", DISTRO, "-u", "root", "--exec", STAGED_BUSYBOX];
+    v.extend_from_slice(args);
+    run_wsl(&v, timeout)
+}
+
+fn stage_update(tar: &Path, sha256: &str) -> Result<(), Failed> {
+    let run = || {
+        let file = std::fs::File::open(tar).map_err(|e| format!("{}: {e}", tar.display()))?;
+        distro_with_stdin(&["sh", "-c", STAGE, "sh", sha256], Stdio::from(file), None)
+    };
+    match run() {
+        Ok(o) if o.ok() => Ok(()),
+        // 5: the script says so (stage-update.sh). Anything else: the shell may not work at all.
+        Ok(o) => Err(Failed { whole: o.code == Some(5), problem: not_updated(o.problem()) }),
+        Err(e) => Err(Failed { whole: false, problem: not_updated(e) }),
+    }
+}
+
+/// The second step, by the new engine's own script and tools. What it installed.
+fn finish_update() -> Result<Installed, String> {
+    let o = staged_run(&["sh", STAGED_UPDATER, "finish-update"], LONG);
+    if !o.ok() {
+        return Err(o.problem());
+    }
+    let kv = parse_status(&o.stdout);
+    let get = |k: &str| kv.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    match get("updated") {
+        v if v.is_empty() => Err("The updater didn't say what it installed.".into()),
+        version => Ok(Installed { version, sha256: get("sha256") }),
     }
 }
 
 /// The script with something on its standard input: a file, or bytes written to a pipe.
 fn script_with_stdin(args: &[&str], stdin: Stdio, bytes: Option<&[u8]>) -> Result<Output, String> {
-    let mut v = vec!["-d", DISTRO, "-u", "root", "--exec", SCRIPT];
+    let mut v = vec![SCRIPT];
+    v.extend_from_slice(args);
+    distro_with_stdin(&v, stdin, bytes)
+}
+
+fn distro_with_stdin(args: &[&str], stdin: Stdio, bytes: Option<&[u8]>) -> Result<Output, String> {
+    let mut v = vec!["-d", DISTRO, "-u", "root", "--exec"];
     v.extend_from_slice(args);
     let mut c = wsl_command(&v)?;
     c.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -539,7 +666,7 @@ pub fn start() -> Result<(), Problem> {
     // A stop of the session before (the app crashed and was started again) ends first. The lock isn't
     // kept: dockerd would inherit it.
     let run = format!(r#"flock {STOP_LOCK} true; exec {SCRIPT} "$@""#);
-    let out = run_wsl(&["-d", DISTRO, "-u", "root", "--exec", "sh", "-c", &run, "sh", "start", "--pool", pool], Duration::from_secs(160));
+    let out = run_wsl(&["-d", DISTRO, "-u", "root", "--exec", "sh", "-c", &run, "sh", "start", "--pool", pool], Duration::from_secs(280)); // the script gives up after 4 minutes
     if out.ok() {
         return Ok(());
     }
@@ -623,6 +750,8 @@ pub struct Status {
     pub rules_ok: Option<bool>,
     /// The user's daemon.json has settings in it (None: not running, unknown).
     pub config_custom: Option<bool>,
+    /// The app brings a newer engine, whose download failed: why. The next start tries again.
+    pub update_waits: Option<String>,
 }
 
 pub fn status() -> Status {
@@ -632,6 +761,7 @@ pub fn status() -> Status {
         installed: true,
         version: read_installed(&dir).map(|i| i.version),
         disk_bytes: std::fs::metadata(distro_dir(&dir).join("ext4.vhdx")).ok().map(|m| m.len()),
+        update_waits: UPDATE_WAITS.lock().unwrap().clone(),
         ..Status::default()
     };
     if d.running {
@@ -666,6 +796,7 @@ pub fn remove() -> Result<(), String> {
         }
     }
     let _ = std::fs::remove_file(installed_file(&dir));
+    let _ = std::fs::remove_file(begun_file(&dir));
     let _ = std::fs::remove_file(result_file());
     let _ = std::fs::remove_file(dir.join("rootfs.tar.gz"));
     let _ = std::fs::remove_file(dir.join("rootfs.tar.gz.part"));
@@ -723,11 +854,95 @@ pub fn check_settings(v: &serde_json::Value) -> Result<(), String> {
         Some(_) => return Err("\"log-driver\" must be a text, e.g. \"local\".".into()),
     }
     if let Some(o) = obj.get("log-opts") {
-        if !o.as_object().is_some_and(|m| m.values().all(|x| x.is_string())) {
+        let Some(opts) = o.as_object().filter(|m| m.values().all(|x| x.is_string())) else {
             return Err("\"log-opts\" must hold texts only, e.g. {\"max-size\": \"10m\", \"max-file\": \"3\"}.".into());
-        }
+        };
+        let opts: Vec<(&str, &str)> = opts.iter().map(|(k, x)| (k.as_str(), x.as_str().unwrap_or_default())).collect();
+        check_log_opts(obj.get("log-driver").and_then(|d| d.as_str()).unwrap_or("json-file"), &opts)?;
     }
     Ok(())
+}
+
+/// The options of the two drivers that write files.
+const FILE_LOG_OPTS: [&str; 10] = ["max-size", "max-file", "compress", "labels", "labels-regex", "env", "env-regex", "tag", "mode", "max-buffer-size"];
+
+/// `dockerd --validate` doesn't look at log options: with one the driver doesn't know dockerd doesn't
+/// start, with a bad value it starts and no new container does. The rules are dockerd 29's (each tried
+/// with the engine); the options of drivers that send logs elsewhere, and a plugin's, are its own matter.
+fn check_log_opts(driver: &str, opts: &[(&str, &str)]) -> Result<(), String> {
+    if !LOG_DRIVERS.contains(&driver) {
+        return Ok(()); // a plugin
+    }
+    let get = |k: &str| opts.iter().find(|(o, _)| *o == k).map(|(_, v)| *v);
+    let files = matches!(driver, "json-file" | "local");
+    for (k, _) in opts {
+        let known = if files {
+            FILE_LOG_OPTS.contains(k)
+        } else {
+            driver != "none" && !matches!(*k, "max-size" | "max-file" | "compress")
+        };
+        if !known {
+            return Err(format!("The log driver \"{driver}\" has no option \"{k}\": take it out of \"log-opts\"."));
+        }
+    }
+    let size = |k: &str| match get(k) {
+        Some(v) if log_size(v).is_none() => Err(format!("\"{v}\" isn't a size for the log option \"{k}\": a number with k, m or g, e.g. 10m.")),
+        _ => Ok(()),
+    };
+    match get("mode") {
+        None | Some("" | "blocking" | "non-blocking") => {}
+        Some(m) => return Err(format!("\"{m}\" isn't a value for the log option \"mode\": blocking or non-blocking.")),
+    }
+    if get("max-buffer-size").is_some() && get("mode") != Some("non-blocking") {
+        return Err("The log option \"max-buffer-size\" needs \"mode\": \"non-blocking\".".into());
+    }
+    size("max-buffer-size")?;
+    if !files {
+        return Ok(());
+    }
+    size("max-size")?;
+    if driver == "json-file" && get("max-size").and_then(log_size).is_some_and(|n| n < 1.0) {
+        return Err("The size of a log file (\"max-size\") must be more than 0.".into());
+    }
+    let count = match get("max-file") {
+        None => None,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n >= 1 => Some(n),
+            _ => return Err(format!("\"{v}\" isn't a number of log files (\"max-file\"): 1 or more.")),
+        },
+    };
+    let compress = match get("compress") {
+        None => None,
+        Some("1" | "t" | "T" | "TRUE" | "true" | "True") => Some(true),
+        Some("0" | "f" | "F" | "FALSE" | "false" | "False") => Some(false),
+        Some(v) => return Err(format!("\"{v}\" isn't a value for the log option \"compress\": true or false.")),
+    };
+    // "local" compresses unless told not to, which needs a second file.
+    if driver == "local" && count == Some(1) && compress != Some(false) {
+        return Err("The log driver \"local\" keeps 2 files or more (\"max-file\"), or 1 with \"compress\": \"false\".".into());
+    }
+    if driver == "json-file" && compress == Some(true) && (count.unwrap_or(1) < 2 || get("max-size").is_none()) {
+        return Err("The log option \"compress\" needs \"max-size\" and a \"max-file\" of 2 or more.".into());
+    }
+    Ok(())
+}
+
+/// A size as dockerd reads it (docker/go-units RAMInBytes): "10m", "1.5 GB", "10MiB", "100".
+fn log_size(v: &str) -> Option<f64> {
+    let end = v.rfind(|c: char| c.is_ascii_digit() || c == '.')? + 1;
+    let (number, unit) = v.split_at(end);
+    if !number.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    let unit = unit.strip_prefix(' ').unwrap_or(unit).to_ascii_lowercase();
+    let mut u = unit.chars();
+    let factor = match u.next() {
+        None => 1.0,
+        Some('b') if u.as_str().is_empty() => 1.0,
+        Some(c) if matches!(u.as_str(), "" | "b" | "ib") => 1024f64.powi("kmgtp".find(c)? as i32 + 1),
+        Some(_) => return None,
+    };
+    Some(number.parse::<f64>().ok()? * factor)
 }
 
 /// host[:port] or an IPv4 network (what dockerd takes; it adds no scheme).
@@ -999,28 +1214,64 @@ fn ps_quote(s: &str) -> String {
     q
 }
 
+/// Where and with what the compaction runs, as PowerShell expressions (stand-ins in the tests).
+pub struct CompactWith<'a> {
+    /// The folder that gets the work folder: users can't list it, nor change what others put there.
+    pub base: &'a str,
+    pub diskpart: &'a str,
+    /// The work folder's owner (SDDL), who with the system alone may write there.
+    pub owner: &'a str,
+}
+
+/// From Windows itself, not from the environment, which the user's programs can set.
+const COMPACT_WITH: CompactWith =
+    CompactWith { base: r#""$(Split-Path $sys)\Temp""#, diskpart: r#""$sys\diskpart.exe""#, owner: "BA" };
+
 /// What the elevated PowerShell runs: diskpart's `compact vdisk` on the disk, read-only attached,
 /// detached again also when the compaction fails. diskpart reads its script in the console's code
-/// page, so a path with other letters goes as its short (8.3) name. Its output goes to `log`.
-pub fn compact_script(vhdx: &Path, log: &Path) -> String {
+/// page, so a path with other letters goes as its short (8.3) name.
+///
+/// diskpart's script, run with administrator rights, is in a new folder `work` that only administrators can
+/// write to: another program of the user's could change it anywhere of theirs. A folder already there is refused
+/// (exit 90), and the new one's owner and rights are read back. Its output stays there after a failure
+/// (`log.txt`, which users can read) until the next compaction.
+pub fn compact_script(vhdx: &Path, work: &str, with: &CompactWith) -> String {
     format!(
-        r#"$v = {v}
+        r#"$sys = [Environment]::SystemDirectory
+$env:PSModulePath = "$sys\WindowsPowerShell\v1.0\Modules"
+$v = {v}
 if ($v -match '[^ -~]') {{ $v = (New-Object -ComObject Scripting.FileSystemObject).GetFile($v).ShortPath }}
-$dp = "$env:SystemRoot\System32\diskpart.exe"
-$s = [IO.Path]::GetTempFileName()
-Set-Content -LiteralPath $s -Encoding ASCII -Value @("select vdisk file=""$v""", 'attach vdisk readonly', 'compact vdisk', 'detach vdisk')
+$dp = {diskpart}
+$base = {base}
+$d = "$base\{work}"
+$parts = [Security.AccessControl.AccessControlSections]'Owner,Access'
+function Rights($a) {{ ($a.GetSecurityDescriptorSddlForm($parts) -replace 'D:[A-Z]*', 'D:') + $a.AreAccessRulesProtected }}
+try {{
+  $acl = New-Object Security.AccessControl.DirectorySecurity
+  $acl.SetSecurityDescriptorSddlForm('O:{owner}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{owner})(A;OICI;0x1200a9;;;BU)', $parts)
+  foreach ($old in [IO.Directory]::GetDirectories($base, 'pierside-compact-*')) {{
+    try {{ if ((Rights ([IO.Directory]::GetAccessControl($old, $parts))) -eq (Rights $acl)) {{ [IO.Directory]::Delete($old, $true) }} }} catch {{ }}
+  }}
+  if ([IO.Directory]::Exists($d) -or [IO.File]::Exists($d)) {{ exit 90 }}
+  [void][IO.Directory]::CreateDirectory($d, $acl)
+  if ((Rights ([IO.Directory]::GetAccessControl($d, $parts))) -ne (Rights $acl)) {{ exit 90 }}
+  if ([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) {{ exit 90 }}
+  if ([IO.Directory]::GetFileSystemEntries($d).Count) {{ exit 90 }}
+  $s = "$d\diskpart.txt"
+  [IO.File]::WriteAllLines($s, [string[]]@("select vdisk file=""$v""", 'attach vdisk readonly', 'compact vdisk', 'detach vdisk'), [Text.Encoding]::ASCII)
+}} catch {{ exit 90 }}
 $out = & $dp /s $s 2>&1 | Out-String
 $code = $LASTEXITCODE
-if ($code -ne 0) {{
-  Set-Content -LiteralPath $s -Encoding ASCII -Value @("select vdisk file=""$v""", 'detach vdisk')
-  & $dp /s $s 2>&1 | Out-Null
-}}
-Remove-Item -LiteralPath $s -ErrorAction SilentlyContinue
-Set-Content -LiteralPath {log} -Value $out -Encoding UTF8
+if ($code -eq 0) {{ [IO.Directory]::Delete($d, $true); exit 0 }}
+[IO.File]::WriteAllText("$d\log.txt", $out)
+[IO.File]::WriteAllLines($s, [string[]]@("select vdisk file=""$v""", 'detach vdisk'), [Text.Encoding]::ASCII)
+& $dp /s $s 2>&1 | Out-Null
 exit $code
 "#,
         v = ps_quote(&vhdx.to_string_lossy()),
-        log = ps_quote(&log.to_string_lossy()),
+        diskpart = with.diskpart,
+        base = with.base,
+        owner = with.owner,
     )
 }
 
@@ -1047,16 +1298,34 @@ fn powershell() -> PathBuf {
     PathBuf::from(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
-/// A PowerShell command that runs `script` in an elevated PowerShell (Windows asks) and exits with
-/// its exit code; 1223 (ERROR_CANCELLED) when the user said no (in the exception or one inside it).
-pub fn elevated(script: &str) -> String {
+/// Runs the program `start` describes (ProcessStartInfo's properties; `Verb = 'runas'`: Windows asks for
+/// administrator rights) and exits with its exit code; 1223 (ERROR_CANCELLED) when the user said no.
+/// Not Start-Process: its exception has only the message, in Windows' language, without the code.
+fn asking(start: &str) -> String {
     format!(
-        r#"$a = '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{}'
-try {{ $p = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $a -Verb RunAs -WindowStyle Hidden -Wait -PassThru }}
-catch {{ $e = $_.Exception; while ($e) {{ if ($e.NativeErrorCode -eq 1223) {{ exit 1223 }}; $e = $e.InnerException }}; [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}
-exit $p.ExitCode"#,
-        encoded_command(script)
+        r#"[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+try {{
+  $i = New-Object Diagnostics.ProcessStartInfo -Property {start}
+  $i.UseShellExecute = $true
+  $p = [Diagnostics.Process]::Start($i)
+  $p.WaitForExit()
+}} catch {{
+  $e = $_.Exception
+  while ($e.InnerException) {{ $e = $e.InnerException }}
+  if ($e.NativeErrorCode -eq 1223) {{ exit 1223 }}
+  [Console]::Error.WriteLine($e.Message)
+  exit 1
+}}
+exit $p.ExitCode"#
     )
+}
+
+/// A PowerShell command that runs `script` in an elevated PowerShell (Windows asks).
+pub fn elevated(script: &str) -> String {
+    asking(&format!(
+        r#"@{{ FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}'; Verb = 'runas'; WindowStyle = 'Hidden' }}"#,
+        encoded_command(script)
+    ))
 }
 
 /// diskpart's `compact vdisk`, elevated: Windows asks the user (UAC), which is the consent; the
@@ -1065,19 +1334,24 @@ pub fn compact_disk(vhdx: &Path) -> Result<(), CompactError> {
     if !cfg!(windows) {
         return Err(CompactError::Failed("Only on Windows".into()));
     }
-    let dir = dir_hint();
-    let log = dir.join("compact.log");
-    let _ = std::fs::remove_file(&log);
+    // A name nobody can prepare a folder for.
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| CompactError::Failed(e.to_string()))?;
+    let work = format!("pierside-compact-{}", b.iter().map(|b| format!("{b:02x}")).collect::<String>());
     let mut c = Command::new(powershell());
-    c.args(["-NoProfile", "-NonInteractive", "-Command", &elevated(&compact_script(vhdx, &log))]);
+    c.args(["-NoProfile", "-NonInteractive", "-Command", &elevated(&compact_script(vhdx, &work, &COMPACT_WITH))]);
     let out = docker::run_program(c, Duration::from_secs(3600));
-    let said = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').trim().to_string()).unwrap_or_default();
-    let _ = std::fs::remove_file(&log);
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    compacted(&out, &PathBuf::from(root).join("Temp").join(work))
+}
+
+fn compacted(out: &Output, work: &Path) -> Result<(), CompactError> {
+    let said = || std::fs::read(work.join("log.txt")).map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default();
     match out.code {
         Some(0) => Ok(()),
         Some(1223) => Err(CompactError::Refused),
-        _ if !said.is_empty() => Err(CompactError::Failed(said)),
-        _ => Err(CompactError::Failed(out.problem())),
+        Some(90) => Err(CompactError::Failed("A protected folder for diskpart couldn't be made in Windows' Temp folder.".into())),
+        _ => Err(CompactError::Failed(Some(said()).filter(|s| !s.is_empty()).unwrap_or_else(|| out.problem()))),
     }
 }
 
@@ -1259,6 +1533,42 @@ Trvalé trasy:
         assert!(ok(r#"{"log-driver": "nope"}"#).unwrap_err().contains("isn't a log driver"));
         assert!(ok(r#"{"log-driver": "grafana/loki-docker-driver:latest"}"#).is_ok(), "a plugin");
         assert!(ok(r#"{"log-opts": {"max-file": 3}}"#).unwrap_err().contains("texts only"));
+        // A driver picked after the sizes were set, and a value dockerd only refuses at each container's start.
+        assert!(ok(r#"{"log-driver": "journald", "log-opts": {"max-size": "10m"}}"#).unwrap_err().contains("has no option \"max-size\""));
+        assert!(ok(r#"{"log-opts": {"max-size": "10 MB x"}}"#).unwrap_err().contains("isn't a size"));
+    }
+
+    /// Each line was tried with dockerd 29.10.2 (`docker run --log-driver … --log-opt …`): `yes` ran.
+    #[test]
+    fn checks_log_options_as_dockerd_does() {
+        let check = |line: &str| {
+            let mut it = line.split(' ');
+            let driver = it.next().unwrap();
+            let rest = it.collect::<Vec<_>>().join(" ");
+            let opts: Vec<(&str, &str)> = rest.split(',').filter(|o| !o.is_empty()).map(|o| o.split_once('=').unwrap()).collect();
+            check_log_opts(driver, &opts)
+        };
+        for yes in [
+            "json-file labels=a", "json-file labels-regex=a", "json-file env=a", "json-file env-regex=a", "json-file tag=x", "local tag=x", "local compress=true",
+            "json-file max-size=1.5m", "json-file max-size=10 MB", "local max-size=10MiB", "json-file max-size=100", "local max-size=0", "local max-size=0k",
+            "json-file max-size=1t", "json-file max-size=1.5 gib", "json-file max-size=1p", "json-file max-size=.5m", "local max-size=0.1", "json-file max-size=10mb",
+            "json-file max-file=1,max-size=1m", "json-file max-file=2", "local max-file=2", "json-file max-file=+2,max-size=1m", "local max-file=1,compress=false",
+            "json-file compress=true,max-size=1m,max-file=2", "json-file compress=T,max-size=1m,max-file=2", "local compress=false",
+            "json-file mode=non-blocking", "json-file mode=", "json-file mode=non-blocking,max-buffer-size=1m", "json-file mode=non-blocking,max-buffer-size=0",
+            "syslog mode=blocking", "awslogs awslogs-group=x", "grafana/loki-docker-driver:latest max-size=whatever", "none ",
+        ] {
+            assert_eq!(check(yes), Ok(()), "{yes}");
+        }
+        for no in [
+            "json-file foo=1", "local foo=1", "none foo=1", "none max-size=1m", "none mode=blocking", "journald max-size=1m", "syslog max-size=1m", "fluentd max-size=1m",
+            "awslogs max-size=1m", "splunk max-size=1m", "gcplogs max-size=1m", "json-file max-size=0", "json-file max-size=0k", "json-file max-size=-1", "local max-size=-1",
+            "json-file max-size=10 MB x", "local max-size=abc", "json-file max-size=1ib", "json-file max-size=1e", "json-file max-size= 1m", "json-file max-file=0,max-size=1m",
+            "local max-file=0", "local max-file=1", "json-file max-file=x", "json-file max-file=1.5", "json-file compress=true", "json-file compress=true,max-size=1m",
+            "json-file compress=maybe", "local compress=maybe", "json-file mode=x", "json-file mode=Blocking", "json-file max-buffer-size=1m",
+            "json-file mode=blocking,max-buffer-size=1m", "json-file mode=non-blocking,max-buffer-size=zz", "json-file mode=non-blocking,max-buffer-size=-1",
+        ] {
+            assert!(check(no).is_err(), "{no}");
+        }
     }
 
     #[test]
@@ -1304,11 +1614,11 @@ Trvalé trasy:
         assert_eq!(base64(b""), "");
         // "a" in UTF-16LE.
         assert_eq!(encoded_command("a"), "YQA=");
-        let s = compact_script(Path::new(r"C:\Users\Jiří O'Brien\AppData\Local\dev.pierside.desktop\engine\distro\ext4.vhdx"), Path::new(r"C:\x\compact.log"));
-        assert!(s.starts_with(r"$v = 'C:\Users\Jiří O''Brien\AppData"), "{s}");
+        let s = compact_script(Path::new(r"C:\Users\Jiří O'Brien\AppData\Local\dev.pierside.desktop\engine\distro\ext4.vhdx"), "pierside-compact-x", &COMPACT_WITH);
+        assert!(s.contains(r"$v = 'C:\Users\Jiří O''Brien\AppData"), "{s}");
         assert_eq!(ps_quote("a’b‘c'd"), "'a’’b‘‘c''d'");
         assert!(s.contains("'compact vdisk'") && s.contains("'attach vdisk readonly'"));
-        assert!(s.contains(r"Set-Content -LiteralPath 'C:\x\compact.log'"));
+        assert!(!s.contains("$env:SystemRoot") && !s.contains("$env:TEMP") && !s.contains("GetTempFileName"), "{s}");
         // PowerShell's own parser takes both scripts (Windows; the script comes in the environment).
         if cfg!(windows) {
             let check = r#"$e = $null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:PS_CHECK, [ref]$null, [ref]$e); $e | ForEach-Object { $_.Message }; exit $e.Count"#;
@@ -1324,6 +1634,80 @@ Trvalé trasy:
             c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded_command(&format!("exit {}.Length", ps_quote("Jiří O’Brien's")))]);
             assert_eq!(docker::run_program(c, Duration::from_secs(60)).code, Some(14));
         }
+    }
+
+    /// The compaction as it runs, without administrator rights: a program that shows its script instead of
+    /// diskpart, the user in the administrators' place, a folder of the test's as Windows' Temp folder.
+    #[cfg(windows)]
+    #[test]
+    fn compaction_runs_from_a_protected_folder() {
+        let ps = |cmd: &str| {
+            let mut c = Command::new(powershell());
+            c.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);
+            docker::run_program(c, Duration::from_secs(60))
+        };
+        let base = std::env::temp_dir().join(format!("pierside-compact-test-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let seen = base.join("seen.txt");
+        let tool = |code: u8| {
+            let f = base.join(format!("tool{code}.cmd"));
+            std::fs::write(&f, format!("@type %2 >>\"{}\"\r\n@icacls \"%~dp2.\" >\"{}\"\r\n@echo it said this\r\n@exit /b {code}\r\n", seen.display(), base.join("rights.txt").display())).unwrap();
+            ps_quote(&f.to_string_lossy())
+        };
+        let sid = ps("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value").stdout.trim().to_string();
+        let quoted = ps_quote(&base.to_string_lossy());
+        // As the app runs it, but without the verb: nothing asks.
+        let run = |work: &str, code: u8| {
+            let tool = tool(code);
+            let s = compact_script(Path::new(r"C:\d\it's.vhdx"), work, &CompactWith { base: &quoted, diskpart: &tool, owner: &sid });
+            compacted(&ps(&elevated(&s).replace("Verb = 'runas'; ", "")), &base.join(work))
+        };
+        let read = |f: &Path| std::fs::read_to_string(f).unwrap_or_default();
+
+        assert_eq!(run("pierside-compact-1", 0), Ok(()));
+        assert_eq!(read(&seen), "select vdisk file=\"C:\\d\\it's.vhdx\"\r\nattach vdisk readonly\r\ncompact vdisk\r\ndetach vdisk\r\n");
+        assert_eq!(read(&base.join("rights.txt")).matches("(OI)(CI)").count(), 3, "three entries: the system, the owner, users");
+        assert!(!read(&base.join("rights.txt")).contains("(I)"), "nothing inherited");
+        assert!(!base.join("pierside-compact-1").exists(), "nothing stays");
+
+        // It fails: detached again, what it said is reported, and the next one clears the folder.
+        let _ = std::fs::remove_file(&seen);
+        assert_eq!(run("pierside-compact-2", 5), Err(CompactError::Failed("it said this".into())));
+        assert!(read(&seen).ends_with("detach vdisk\r\nselect vdisk file=\"C:\\d\\it's.vhdx\"\r\ndetach vdisk\r\n"), "{}", read(&seen));
+        assert!(base.join("pierside-compact-2").join("log.txt").exists());
+
+        // A folder that is there already is never used, nor removed when it isn't Pierside's own.
+        let _ = std::fs::remove_file(&seen);
+        let planted = base.join("pierside-compact-3");
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("diskpart.txt"), "clean").unwrap();
+        assert!(matches!(run("pierside-compact-3", 0), Err(CompactError::Failed(e)) if e.contains("protected folder")));
+        assert!(!seen.exists(), "diskpart didn't run");
+        assert_eq!(read(&planted.join("diskpart.txt")), "clean");
+        assert!(!base.join("pierside-compact-2").exists(), "the failed one's folder is cleared");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installing_wsl_tells_a_refusal_from_a_failure() {
+        let ps = |script: &str| {
+            let mut c = Command::new(powershell());
+            c.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+            wsl_installed(&docker::run_program(c, Duration::from_secs(60)))
+        };
+        assert!(INSTALL_WSL.contains(r"System32\wsl.exe") && INSTALL_WSL.contains("; Verb = 'runas'"));
+        // A program that isn't there fails before Windows asks anything: a real failed start, with Windows'
+        // own error code (2) and its text in Windows' language.
+        let gone = asking(&INSTALL_WSL.replace("wsl.exe", "pierside-not-there.exe").replace("; Verb = 'runas'", ""));
+        let r = ps(&gone);
+        assert!(matches!(&r, Err(e) if !e.is_empty() && !e.contains("refused") && !e.contains('\u{fffd}')), "{r:?}");
+        // The refusal takes the same way with the code 1223: the code is found in a real exception.
+        assert_eq!(ps(&gone.replace("-eq 1223", "-eq 2")), Err("Windows' permission was refused.".into()));
+        let exits = |n: u32| ps(&asking(&format!(r#"@{{ FileName = "$env:SystemRoot\System32\cmd.exe"; Arguments = '/c exit {n}'; WindowStyle = 'Hidden' }}"#)));
+        assert_eq!(exits(0), Ok(false));
+        assert_eq!(exits(3010), Ok(true));
+        assert_eq!(exits(5), Err("exit code 5".into()));
     }
 
     /// Live, Windows with WSL2: the engine's settings on a throwaway install. Takes two rootfs files
@@ -1357,7 +1741,8 @@ Trvalé trasy:
 
             // The update: the old file goes (the old manifest lists it, the new rootfs hasn't it).
             stop().unwrap();
-            apply_update(&new).unwrap();
+            assert!(stage_update(&new, "s").is_ok());
+            finish_update().unwrap();
             start().unwrap_or_else(|p| panic!("{p:?}"));
             assert!(!sh("test -e /etc/docker/daemon.json").ok(), "removed by the update");
             let labels = docker(&["info", "--format", "{{json .Labels}}"]);
@@ -1520,6 +1905,8 @@ Trvalé trasy:
                 std::thread::sleep(Duration::from_millis(100));
             }
             assert_eq!(cli_pipe::state(), cli_pipe::PipeState::Serving);
+            let points_at = || docker::run_cli_default(&exe, &["context", "inspect", "pierside", "--format", "{{.Endpoints.docker.Host}}"], LONG).stdout.trim().to_string();
+            assert_eq!(points_at(), cli_pipe::ENDPOINT);
             let v = dk(&["version", "--format", "{{.Server.Version}}"]);
             assert!(v.ok() && !v.stdout.trim().is_empty(), "{}", v.problem());
             println!("server {}", v.stdout.trim());
@@ -1604,6 +1991,7 @@ Trvalé trasy:
 
             // Another program holding the name: not served, said why.
             cli_pipe::stop();
+            assert!(points_at().contains("pierside_engine_off_"), "nowhere while it isn't served: {}", points_at());
             std::thread::sleep(Duration::from_millis(500));
             let squatter = tauri::async_runtime::block_on(async {
                 tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).create(cli_pipe::PIPE)
@@ -1613,6 +2001,8 @@ Trvalé trasy:
             std::thread::sleep(Duration::from_secs(1));
             let st = cli_pipe::state();
             assert!(matches!(&st, cli_pipe::PipeState::Failed { reason } if reason.contains("another program")), "{st:?}");
+            cli_context::ensure(&exe).unwrap();
+            assert!(points_at().contains("pierside_engine_off_"), "never at the other program: {}", points_at());
             drop(squatter);
 
             cli_context::remove(&exe).unwrap();
@@ -1696,6 +2086,72 @@ Trvalé trasy:
         assert!(needs_update(Some(&had), &rf("c3d4", "s2", true)), "the engine changed");
         assert!(needs_update(Some(&had), &rf("a1b2", "s2", false)), "a local build changed");
         assert!(!needs_update(Some(&had), &rf("a1b2", "s1", false)));
+    }
+
+    /// An engine whose update can fail at each step; `did` is what `update` made of it.
+    #[derive(Default)]
+    struct Fake {
+        begun: bool,
+        staged: Option<&'static str>,
+        stage_fails: Option<bool>, // Some(the old engine is still whole)
+        finish_fails: bool,
+        cancelled: bool,
+        did: Vec<&'static str>,
+    }
+
+    impl UpdateSteps for Fake {
+        fn begun(&self) -> bool {
+            self.begun
+        }
+        fn staged(&self) -> bool {
+            self.staged.is_some()
+        }
+        fn stage(&mut self) -> Result<(), Failed> {
+            self.did.push("stage");
+            if let Some(whole) = self.stage_fails {
+                return Err(Failed { problem: fail("no", "offline".into(), None), whole });
+            }
+            self.staged = Some("new");
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Installed, Problem> {
+            self.did.push("finish");
+            if self.finish_fails {
+                return Err(fail("no", "copy".into(), None));
+            }
+            Ok(Installed { version: self.staged.take().unwrap().into(), sha256: "s".into() })
+        }
+        fn cancelled(&self) -> bool {
+            self.cancelled
+        }
+    }
+
+    #[test]
+    fn an_update_is_finished_first_and_a_whole_engine_is_used_without_one() {
+        let rf = Rootfs { version: "new".into(), sha256: "s".into(), bytes: None, source: Source::Url("https://x/e.tar.gz".into()) };
+        let run = |mut f: Fake, had: Option<&str>, rf: Option<&Rootfs>| {
+            let r = update(&mut f, had.map(|v| Installed { version: v.into(), sha256: "s".into() }), rf);
+            (r.map_err(|p| p.detail), f.did)
+        };
+        let waits = || Ok(Some("offline".to_string()));
+        let f = Fake::default;
+        assert_eq!(run(f(), Some("new"), Some(&rf)), (Ok(None), vec![]), "nothing to do");
+        assert_eq!(run(f(), Some("old"), None), (Ok(None), vec![]), "a build without an engine");
+        assert_eq!(run(f(), Some("old"), Some(&rf)), (Ok(None), vec!["stage", "finish"]));
+        // Cut off: finished without a download, also by an app that wants nothing new.
+        assert_eq!(run(Fake { begun: true, staged: Some("new"), ..f() }, Some("old"), Some(&rf)), (Ok(None), vec!["finish"]));
+        assert_eq!(run(Fake { staged: Some("new"), ..f() }, Some("old"), Some(&rf)), (Ok(None), vec!["finish"]), "cut off before it began");
+        assert_eq!(run(Fake { begun: true, staged: Some("new"), ..f() }, Some("old"), None), (Ok(None), vec!["finish"]));
+        assert_eq!(run(Fake { begun: true, staged: Some("mid"), ..f() }, Some("old"), Some(&rf)), (Ok(None), vec!["finish", "stage", "finish"]));
+        // Finished but not recorded, and the record names this very version (a downgrade in between).
+        assert_eq!(run(Fake { begun: true, ..f() }, Some("new"), Some(&rf)), (Ok(None), vec!["stage", "finish"]));
+        // No download: the whole engine is used, a half one never.
+        assert_eq!(run(Fake { stage_fails: Some(true), ..f() }, Some("old"), Some(&rf)), (waits(), vec!["stage"]));
+        assert_eq!(run(Fake { stage_fails: Some(true), begun: true, staged: Some("mid"), ..f() }, Some("old"), Some(&rf)), (waits(), vec!["finish", "stage"]));
+        assert_eq!(run(Fake { stage_fails: Some(true), begun: true, ..f() }, Some("old"), Some(&rf)), (Err("offline".into()), vec!["stage"]));
+        assert_eq!(run(Fake { stage_fails: Some(false), ..f() }, Some("old"), Some(&rf)), (Err("offline".into()), vec!["stage"]));
+        assert_eq!(run(Fake { stage_fails: Some(true), cancelled: true, ..f() }, Some("old"), Some(&rf)), (Err("offline".into()), vec!["stage"]));
+        assert_eq!(run(Fake { finish_fails: true, begun: true, staged: Some("new"), ..f() }, Some("old"), Some(&rf)), (Err("copy".into()), vec!["finish"]));
     }
 
     /// Live, Windows with WSL2 and a rootfs built (make.ps1 engine-rootfs): installs the real

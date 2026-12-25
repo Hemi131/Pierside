@@ -13,7 +13,6 @@ reported as unavailable there.
 """
 
 import asyncio
-import json
 import logging
 import os
 import posixpath
@@ -27,12 +26,12 @@ from typing import TypeVar
 import aiodocker
 from app.lazy import asyncssh
 
-from app.services import fsbrowse, fswrite
+from app.services import fsbrowse, fswrite, sshrun
 from app.services.docker_client import get_docker, query_json
 from app.services.engines import DATA_DIR, engines
 from app.services.fsbrowse import FsError
-from app.services.helper import HELPER_IMAGE, HELPER_LABEL, _ensure_image, _remove, busy, helper_labels, lease
-from app.services.store import write_json
+from app.services.helper import HELPER_IMAGE, HELPER_LABEL, KEEP_CMD, _ensure_image, _remove, busy, helper_labels, lease, renew
+from app.services.store import read_json, write_json
 
 log = logging.getLogger("pierside.hostfs")
 T = TypeVar("T")
@@ -111,11 +110,7 @@ def _norm(path: str) -> str:
 
 
 def _load() -> dict:
-    try:
-        with open(STORE, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return read_json(STORE, dict, {})
 
 
 def consent() -> bool | None:
@@ -195,11 +190,12 @@ async def docker_problem_for_page() -> str | None:
 async def ssh_run(cmd: list[str], data: bytes | None = None) -> tuple[int, bytes, bytes]:
     conn = await tunnel()._connection()
     try:
-        result = await asyncio.wait_for(conn.run(shlex.join(cmd), input=data, encoding=None, check=False), SSH_TIMEOUT_S)
+        code, out, err = await sshrun.run(conn, shlex.join(cmd), data, SSH_TIMEOUT_S)
     except asyncio.TimeoutError:
         raise FsError(f"The server didn't answer within {SSH_TIMEOUT_S} seconds", 504)
-    code = result.exit_status if result.exit_status is not None else -1
-    return code, result.stdout or b"", result.stderr or b""
+    except sshrun.TooMuch as e:
+        raise FsError(f"The server sent {e}, so Pierside stopped reading", 502)
+    return code if code is not None else -1, out, err
 
 
 def _ssh_failed(path: str, code: int, err: bytes, what: str) -> FsError:
@@ -240,7 +236,7 @@ async def _create(folder: str, writable: bool) -> str:
     await bounded(_ensure_image(), PULL_TIMEOUT_S, " (checking or pulling the helper image)")
     config = {
         "Image": HELPER_IMAGE,
-        "Cmd": ["sleep", "3600"],
+        "Cmd": KEEP_CMD,
         "User": "0:0",
         "Labels": helper_labels(**{f"{HELPER_LABEL}.host": folder, f"{HELPER_LABEL}.mode": "rw" if writable else "ro"}),
         "NetworkDisabled": True,
@@ -310,6 +306,7 @@ async def _running_helper(eid: str, folder: str, writable: bool) -> tuple[str, s
 async def _new_helper(key: tuple[str, str, bool], real: str) -> str:
     cid = await _create(real, key[2])
     _helpers[key] = (cid, time.monotonic())
+    _start_reaper()  # only now: it ends when there is no helper
     return cid
 
 
@@ -317,7 +314,6 @@ async def _helper(folder: str, writable: bool) -> tuple[str, str]:
     """A running helper that has `folder` (or a folder above it) mounted: (container id, mounted folder)."""
     _mountable(folder)
     eid = engine_id()
-    _start_reaper()
     found = await _running_helper(eid, folder, writable)
     if found is None:
         # A new mount, of the real path (no symbolic link left in it to swap or follow).
@@ -364,6 +360,7 @@ async def _reap() -> None:
         for key, (cid, last) in list(_helpers.items()):
             if key[0] == engines.active_id and busy(cid):
                 _helpers[key] = (cid, now)  # a download, upload or measurement is using it
+                await renew(get_docker(), cid)
                 continue
             # Helpers on another engine than the active one can't be reached; they remove themselves.
             if now - last > HELPER_IDLE_S or key[0] != engines.active_id:
@@ -455,26 +452,27 @@ async def read_preview(path: str) -> dict:
 # Saving over SSH, as the SSH user: the "$2" bytes of the input go to a private temporary file first
 # (mktemp: the folder itself need not be writable to edit a file in it), so a connection lost while they
 # arrive leaves file "$1" as it was. Then they are copied into it locally: an existing file in place
-# (keeps owner, mode, hard links; through a link to it, as before), a new one created (`set -C`: never
+# (fswrite.OVERWRITE; also through a link to it), a new one created (`set -C`: never
 # one that appeared meanwhile). Prints 1 for created, 0 for changed. Exit 3: not permitted.
 _SSH_SAVE = (
     'F="$1"; T=$(mktemp) || exit 1; trap \'rm -f -- "$T"\' EXIT; trap \'exit 1\' HUP INT TERM; '
     'head -c "$2" > "$T" || exit 1; '
     'if [ "$(wc -c < "$T")" -ne "$2" ]; then echo "The file didn\'t arrive whole" >&2; exit 1; fi; '
     'if [ -e "$F" ]; then [ -f "$F" ] || { echo "not a regular file" >&2; exit 2; }; [ -w "$F" ] || exit 3; '
-    'cat -- "$T" > "$F" || exit 1; echo 0; '
+    'P="$T"; B="$T.old"; ' + fswrite.OVERWRITE + 'echo 0; '
     'else [ -w "$(dirname "$F")" ] || exit 3; ( set -C; cat -- "$T" > "$F" ) || exit 1; echo 1; fi'
 )
 
 
-async def save_text(path: str, content: str) -> dict:
+async def save_text(path: str, content: str, version: str | None = None) -> dict:
     path = _norm(path)
     raw = content.encode("utf-8")
     if len(raw) > fswrite.MAX_EDIT:
         raise FsError("Edited files are limited to 1 MB", 413)
+    await fswrite.check_version(version, lambda: read_preview(path))
     code, out, err = await ssh_run(["sh", "-c", _SSH_SAVE, "sh", path, str(len(raw))], raw)
     if code == 0:
-        return {"path": path, "size": len(raw), "created": out.strip() == b"1", "via": "ssh"}
+        return {"path": path, "size": len(raw), "created": out.strip() == b"1", "version": fsbrowse.version_of(raw), "via": "ssh"}
     failure = _ssh_failed(path, code, err, "Saving")
     if failure.status != 403:
         raise failure
@@ -505,7 +503,7 @@ async def delete(path: str) -> dict:
     path = _norm(path)
     if path == "/":
         raise FsError("The root folder can't be deleted")
-    code, _out, err = await ssh_run(["sh", "-c", '[ -w "$(dirname "$1")" ] || exit 3; rm -rf -- "$1"', "sh", path])
+    code, _out, err = await ssh_run(["sh", "-c", '[ -w "$(dirname "$1")" ] || exit 3; ' + fswrite.DELETE, "sh", path, "", fswrite.NOT_THERE])
     if code == 0:
         return {"path": path, "via": "ssh"}
     failure = _ssh_failed(path, code, err, "Deleting")
@@ -544,18 +542,19 @@ async def chmod(path: str, mode: str, recursive: bool) -> dict:
 # when the owner can't be given (it is someone else's, and the SSH user isn't root), or the target is a
 # link, the part is copied into the existing file in place instead, as a writable file was written
 # before (keeps owner, mode, hard links and the link). That copy runs on the server, so a lost
-# connection can't cut it short. Exit 3: not permitted.
+# connection can't cut it short, and a full disk doesn't (fswrite.OVERWRITE, which needs room for the old
+# contents too). The part is open as fd 9 throughout, see fswrite. Exit 3: not permitted.
 _SSH_RECEIVE = (
-    'cd -- "$1" || exit 1; trap \'rm -f -- "$2"\' EXIT; trap \'exit 1\' HUP INT TERM; '
-    '( set -C; head -c "$3" > "$2" ) || exit 1; '
-    'if [ "$(wc -c < "$2")" -ne "$3" ]; then echo "The upload didn\'t arrive whole" >&2; exit 1; fi; '
-    'if [ -L "$4" ]; then :; '
-    'elif [ -d "$4" ]; then echo "$4 is a folder" >&2; exit 1; '
-    'elif [ ! -e "$4" ]; then mv -f -- "$2" "$4" || exit 1; exit 0; '
-    'elif [ ! -f "$4" ]; then echo "$4 is not a regular file" >&2; exit 1; '
-    'else O=$(stat -c %u:%g -- "$4") && M=$(stat -c %a -- "$4") || exit 1; '
-    'if { [ "$O" = "$(stat -c %u:%g -- "$2")" ] || chown -- "$O" "$2" 2>/dev/null; } && chmod -- "$M" "$2"; then mv -f -- "$2" "$4" || exit 1; exit 0; fi; fi; '
-    '[ -w "$4" ] || exit 3; cat -- "$2" > "$4" || exit 1'
+    'cd -- "$1" || exit 1; F="$4"; P=/proc/self/fd/9; trap \'rm -f -- "$2"\' EXIT; trap \'exit 1\' HUP INT TERM; '
+    # What replaces a file isn't readable for others before it has that file's owner and mode.
+    'if [ -e "$F" ]; then umask 077; fi; set -C; { set +C; head -c "$3" >&9 || exit 1; '
+    'if [ "$(wc -c < "$P")" -ne "$3" ]; then echo "The upload didn\'t arrive whole" >&2; exit 1; fi; '
+    'if [ -d "$F" ]; then echo "$F is a folder" >&2; exit 1; '
+    'elif [ -L "$F" ] && [ ! -e "$F" ]; then echo "$F is a link to something that isn\'t there" >&2; exit 1; '
+    'elif [ ! -e "$F" ]; then mv -f -- "$2" "$F" || exit 1; exit 0; '
+    'elif [ ! -f "$F" ]; then echo "$F is not a regular file" >&2; exit 1; '
+    'elif [ ! -L "$F" ] && ' + fswrite.LIKE_OLD + '; then mv -f -- "$2" "$F" || exit 1; exit 0; fi; '
+    '[ -w "$F" ] || exit 3; B="${2%.part}.old"; ' + fswrite.OVERWRITE + '} 9> "$2" || exit 1'
 )
 
 
@@ -627,12 +626,12 @@ async def download(path: str) -> AsyncIterator[bytes]:
         return
     conn = await tunnel()._connection()
     proc = await conn.create_process(shlex.join(["cat", "--", path]), encoding=None)
-    while True:
-        chunk = await proc.stdout.read(65536)
-        if not chunk:
-            break
-        yield chunk
-    await proc.wait()
+    try:
+        while chunk := await proc.stdout.read(65536):
+            yield chunk
+        await proc.wait()
+    finally:  # broken off: `cat` would wait for a reader, and hold one of the connection's few sessions
+        proc.close()
 
 
 async def readable(path: str) -> int:

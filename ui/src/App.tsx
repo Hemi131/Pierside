@@ -1,5 +1,6 @@
 import { Box } from "@mui/material";
 import { useRoute } from "./hooks/useRoute";
+import { useUnsavedGuard } from "./hooks/useUnsavedGuard";
 import { Layout } from "./components/Layout";
 import { EngineGate } from "./components/EngineGate";
 import { ContainersView } from "./views/containers/ContainersView";
@@ -70,6 +71,7 @@ function Routes({ route }: { route: string[] }) {
 
 export default function App() {
   const route = useRoute();
+  useUnsavedGuard();
   const page = (
     <Box sx={{ p: 3, flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
       <Routes route={route} />

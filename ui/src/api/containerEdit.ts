@@ -22,6 +22,10 @@ export interface VolumeEntry {
   source: string;
   target: string;
   readOnly: boolean;
+  /** Edit: what else the mount has (z, a subpath, ...); an edited row keeps it. */
+  options?: string;
+  /** Run dialog: a VOLUME of the image. Without a source Docker makes an anonymous volume there. */
+  fixed?: boolean;
 }
 export interface KeyValue {
   key: string;
@@ -47,7 +51,9 @@ export interface ContainerSettings {
   restart: RestartPolicy;
   memory: number;
   cpus: number;
+  /** null = the image's own. */
   cmd: string[] | null;
+  /** null = the image's own, [] = none though the image has one. */
   entrypoint: string[] | null;
   networks: NetworkEntry[];
   labels: KeyValue[];
@@ -56,6 +62,10 @@ export interface ContainerSettings {
 export interface SettingsFacts {
   id: string;
   imageId: string;
+  /** Whether the image's name still means the image the container runs: a recreate takes what it means now. */
+  imageTag: "same" | "moved" | "gone";
+  /** A name for the image it runs, when that isn't "same"; null when the engine doesn't have it any more. */
+  keepImage: string | null;
   imageCmd: string[] | null;
   imageEntrypoint: string[] | null;
   exposed: string[];
@@ -77,6 +87,27 @@ export interface EditForm {
 export interface LayerChanges {
   count: number;
   paths: { path: string; kind: "modified" | "added" | "deleted" }[];
+}
+
+/** A container that uses this one's network, PID or IPC namespace; `why` = Pierside can't recreate it. */
+export interface Sharer {
+  name: string;
+  running: boolean;
+  how: string[];
+  why: string | null;
+}
+
+/** What a recreate does to those, in a sentence or two. */
+export function sharersText(sharers: Sharer[]): string {
+  const can = sharers.filter((s) => !s.why);
+  const list = (xs: Sharer[]) => xs.map((s) => s.name).join(", ");
+  const how = [...new Set(can.flatMap((s) => s.how))].join(" and ");
+  return [
+    can.length ? `${list(can)} ${can.length === 1 ? "shares" : "share"} its ${how} and ${can.length === 1 ? "is" : "are"} recreated too (an old container with changed files is kept, stopped).` : "",
+    ...sharers.filter((s) => s.why).map((s) => `${s.name} shares its ${s.how.join(" and ")} but can't be recreated: ${s.why}. It stops working until you make it again.`),
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 export const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
@@ -153,6 +184,10 @@ export function planEdit(current: ContainerSettings, facts: SettingsFacts, wante
       (keptSame && facts.networksEditable ? live : recreate).push(f);
     } else recreate.push(f);
   }
+  if (recreate.length && facts.imageTag !== "same" && !changed.includes("image")) {
+    changed.push("image");
+    recreate.unshift("image");
+  }
   return { changed, live, recreate, mode: recreate.length ? "recreate" : live.length ? "live" : "none" };
 }
 
@@ -186,6 +221,7 @@ export const textArgs = (text: string): string[] | null => (text.trim() ? splitA
 
 export const loadEditForm = (id: string) => api.get<EditForm>(`/containers/${encodeURIComponent(id)}/edit`);
 export const loadLayerChanges = (id: string) => api.get<LayerChanges>(`/containers/${encodeURIComponent(id)}/changes`);
+export const loadSharers = (id: string) => api.get<{ sharers: Sharer[] }>(`/containers/${encodeURIComponent(id)}/sharers`).then((r) => r.sharers);
 export const renameContainer = (id: string, name: string) => api.post<{ name: string }>(`/containers/${encodeURIComponent(id)}/rename`, { name });
 
 /** Why a container can't be edited or renamed here (as the backend's `refusal`), or null. */

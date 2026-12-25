@@ -42,6 +42,10 @@ const WSLCONFIG_DOCS = "https://learn.microsoft.com/windows/wsl/wsl-config#wslco
 const LOCKED = ["iptables", "ip6tables", "bridge", "bip", "fixed-cidr", "default-address-pools", "labels", "shutdown-timeout", "hosts", "pidfile"];
 const LOG_DRIVERS = ["json-file", "local", "none", "syslog", "journald", "gelf", "fluentd", "awslogs", "splunk", "gcplogs", "logentries"];
 
+// The log limits only the drivers that write files know; the others refuse them (own_engine.rs check_log_opts).
+const FILE_LIMITS = ["max-size", "max-file", "compress"];
+const keepsFiles = (driver: string) => driver === "" || driver === "json-file" || driver === "local";
+
 type Daemon = Record<string, unknown>;
 
 function parse(text: string): Daemon | null {
@@ -115,6 +119,12 @@ export function OwnEngineSettingsDialog({ open, onClose }: { open: boolean; onCl
   // The app runs on this engine: changes restart it now, through the start screen.
   const [inUse, setInUse] = useState(false);
 
+  const [dirty, setDirty] = useState(false); // the Docker daemon tab has changes not applied
+  const dismiss = async () => {
+    if (dirty && !(await confirm({ title: "Discard changes?", message: "Your changes to the Docker daemon settings haven't been applied.", confirmLabel: "Discard", destructive: true }))) return;
+    onClose();
+  };
+
   const load = () => {
     setLoadError(null);
     own.settings().then(setS, (e) => setLoadError(String((e as Error)?.message ?? e)));
@@ -129,7 +139,7 @@ export function OwnEngineSettingsDialog({ open, onClose }: { open: boolean; onCl
   }, [open]);
 
   return (
-    <Dialog open={open} onClose={busy ? undefined : onClose} maxWidth="md" fullWidth>
+    <Dialog open={open} onClose={busy ? undefined : () => void dismiss()} maxWidth="md" fullWidth>
       <DialogTitle>Pierside's engine: settings</DialogTitle>
       <Tabs value={tab} onChange={(_, v) => setTab(v)} sx={{ px: 3, borderBottom: 1, borderColor: "divider" }}>
         <Tab label="Docker daemon" />
@@ -140,13 +150,18 @@ export function OwnEngineSettingsDialog({ open, onClose }: { open: boolean; onCl
       <DialogContent sx={{ minHeight: 420 }}>
         {tab < 3 && loadError && <Alert severity="error">Couldn't read the engine's settings: {loadError}</Alert>}
         {tab < 3 && !s && !loadError && <LinearProgress sx={{ mt: 2 }} />}
-        {s && tab === 0 && <DaemonTab s={s} inUse={inUse} busy={busy} setBusy={setBusy} onClose={onClose} toast={toast} confirm={confirm} />}
+        {/* Stays when another tab is shown: it holds what was typed. */}
+        {s && (
+          <Box hidden={tab !== 0}>
+            <DaemonTab s={s} inUse={inUse} busy={busy} setBusy={setBusy} setDirty={setDirty} onClose={onClose} toast={toast} confirm={confirm} />
+          </Box>
+        )}
         {s && tab === 1 && <DiskTab s={s} inUse={inUse} busy={busy} setBusy={setBusy} reload={load} toast={toast} confirm={confirm} />}
         {s && tab === 2 && <ResourcesTab s={s} toast={toast} />}
         {tab === 3 && <TerminalTab inUse={inUse} toast={toast} />}
       </DialogContent>
       <DialogActions>
-        <Button onClick={onClose} disabled={busy}>
+        <Button onClick={() => void dismiss()} disabled={busy}>
           Close
         </Button>
       </DialogActions>
@@ -161,6 +176,7 @@ function DaemonTab({
   inUse,
   busy,
   setBusy,
+  setDirty,
   onClose,
   toast,
   confirm,
@@ -169,6 +185,7 @@ function DaemonTab({
   inUse: boolean;
   busy: boolean;
   setBusy: (b: boolean) => void;
+  setDirty: (d: boolean) => void;
   onClose: () => void;
   toast: Feedback["toast"];
   confirm: Feedback["confirm"];
@@ -217,6 +234,10 @@ function DaemonTab({
 
   const poolChanged = pool.trim() !== (s.pool ?? "") && pool.trim() !== "";
   const changed = !same(text, original) || poolChanged;
+  useEffect(() => {
+    setDirty(changed);
+    return () => setDirty(false);
+  }, [changed, setDirty]);
   const networks = s.networks ?? [];
   const poolLocked = !s.running || networks.length > 0;
 
@@ -310,6 +331,13 @@ function DaemonTab({
                 change((d) => {
                   if (e.target.value) d["log-driver"] = e.target.value;
                   else delete d["log-driver"];
+                  // The limits below go with their fields: dockerd doesn't start with a limit the driver doesn't know.
+                  if (!keepsFiles(e.target.value) && d["log-opts"] && typeof d["log-opts"] === "object") {
+                    const o = { ...(d["log-opts"] as Record<string, unknown>) };
+                    for (const k of FILE_LIMITS) delete o[k];
+                    if (Object.keys(o).length) d["log-opts"] = o;
+                    else delete d["log-opts"];
+                  }
                 })
               }
             >
@@ -320,7 +348,7 @@ function DaemonTab({
                 </MenuItem>
               ))}
             </TextField>
-            {(driver === "" || driver === "json-file" || driver === "local") && (
+            {keepsFiles(driver) && (
               <>
                 <TextField
                   label="Max size of a log file"
@@ -618,7 +646,7 @@ function TerminalTab({ inUse, toast }: { inUse: boolean; toast: Feedback["toast"
     <Stack spacing={2} sx={{ mt: 1 }}>
       <Typography variant="body2" color="text.secondary">
         Your terminal can use this engine with the docker context {code("pierside")}, as Docker Desktop's CLI uses its own: {code(PS)}. It works while Pierside runs on this
-        engine (Pierside serves its connection, the named pipe pierside_engine); otherwise the docker command says it can't connect.
+        engine (Pierside serves its connection, the named pipe pierside_engine); otherwise the context leads nowhere and the docker command says it can't connect.
       </Typography>
       <FormControlLabel
         control={<Switch checked={st.enabled} disabled={busy} onChange={(e) => void run(() => host.cliContext!.set(e.target.checked))} />}
@@ -710,6 +738,12 @@ export function CliContextPrompt() {
   const [st] = useCliContext(!hidden, 15000);
   const [error, setError] = useState<string | null>(null);
   const { toast } = useFeedback();
+  // Said once, also to who never opens the settings: the terminal's docker can't connect until then.
+  const failed = !hidden && st?.enabled && st.context === "ready" && st.pipe.state === "failed" ? st.pipe.reason : null;
+  useEffect(() => {
+    if (failed) toast("warning", `Your terminal can't use Pierside's engine now (docker context pierside): ${failed}. Pierside itself isn't affected.`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [failed]);
   const show = !!st && !hidden && st.enabled && st.context === "ready" && st.pipe.state === "serving" && !st.current && !st.offered && !st.dockerHost;
   const answer = (f: () => Promise<void>, done?: string) => {
     setError(null);

@@ -65,7 +65,7 @@ SNAPSHOT_LABEL = "snapshot"  # the commit's HELPER_LABEL value
 STOPPED = ("exited", "created")
 LARGE_BYTES = 1024**3  # above this the UI asks before a snapshot (the commit copies the container's changes)
 PENDING_S = 600  # a shell snapshot with changes is kept this long after its session ended
-FILES_SLEEP_S = 3600
+FILES_SLEEP_S = 24 * 3600  # the backstop: the reaper removes it when idle, a new start of the backend otherwise
 SHELL_SLEEP_S = 7 * 86400
 _HIDDEN_LABELS = ("com.docker.compose.", "com.docker.swarm.", "com.docker.stack.")
 # Read and change any file in the snapshot as root does (owners, modes); nothing else.
@@ -213,8 +213,9 @@ def _tools_tar(arch: str) -> bytes:
     return buf.getvalue()
 
 
-async def _run(docker: aiodocker.Docker, image: str, *, shell: bool, mounts: list[dict], extra_labels: dict) -> str:
-    """Start a throwaway container from `image` that runs only Pierside's busybox."""
+async def _run(docker: aiodocker.Docker, image: str, *, shell: bool, mounts: list[dict], extra_labels: dict, dropped: list[str] | None = None) -> str:
+    """Start a throwaway container from `image` that runs only Pierside's busybox. `dropped` gets the places
+    of the binds it had to leave out."""
     tar = _tools_tar(await debughelper.engine_arch(docker))
     image_labels = ((await docker._query_json(f"images/{image}/json")).get("Config") or {}).get("Labels") or {}
     labels = {k: "" for k in image_labels if k.startswith(_HIDDEN_LABELS)}
@@ -248,6 +249,8 @@ async def _run(docker: aiodocker.Docker, image: str, *, shell: bool, mounts: lis
             if "bind source path does not exist" not in text or not gone:
                 raise
             host["Mounts"] = [m for m in host["Mounts"] if m not in gone]
+            if dropped is not None:
+                dropped += [m["Target"] for m in gone]
     try:
         async with docker._query(f"containers/{sid}/archive", method="PUT", params={"path": TOOLS}, data=tar, headers={"Content-Type": "application/x-tar"}):
             pass
@@ -394,6 +397,7 @@ class _Files:
     snap: Snap
     sid: str
     last: float
+    dropped: list[str]  # binds whose folder is gone from the host: not in the snapshot
 
 
 _routed: dict[str, str] = {}  # id as the UI sends it -> full id
@@ -418,7 +422,6 @@ async def _files_entry(cid: str, info: dict | None = None) -> _Files:
     docker = get_docker()
     info = info or await inspect(docker, cid)
     full = info["Id"]
-    _start_reaper()
     async with _files_locks.setdefault(full, asyncio.Lock()):
         if why := refusal(info):
             raise SnapshotError(why)
@@ -430,13 +433,15 @@ async def _files_entry(cid: str, info: dict | None = None) -> _Files:
             _files.pop(full, None)
             await discard(entry.snap, entry.sid)
         snap = await take(docker, full)
+        dropped: list[str] = []
         try:
-            sid = await _run(docker, snap.image, shell=False, mounts=_mounts(snap.info, read_only=False), extra_labels={f"{HELPER_LABEL}.snapshot": full})
+            sid = await _run(docker, snap.image, shell=False, mounts=_mounts(snap.info, read_only=False), extra_labels={f"{HELPER_LABEL}.snapshot": full}, dropped=dropped)
         except BaseException:
             await discard(snap)
             raise
-        entry = _files[full] = _Files(snap, sid, time.monotonic())
+        entry = _files[full] = _Files(snap, sid, time.monotonic(), dropped)
         _routed[cid] = _routed[full] = full
+        _start_reaper()  # only now: it ends when there is nothing to look after
         return entry
 
 
@@ -446,13 +451,18 @@ async def files_call(cid: str, call, info: dict | None = None):
     return await call()
 
 
-async def files_write(cid: str, change, path_of, info: dict | None = None):
+async def files_write(cid: str, change, path: str, info: dict | None = None):
     """A Files change on stopped container `cid`: made in the snapshot by `change` (fswrite, routed there),
-    then copied into the container (`path_of(result)`: the entry changed). Under the container's lock,
+    then copied into the container (`path`: the entry changed). Under the container's lock,
     with the generation checked before the change and around the copy. A path on one of its volumes or
-    binds is changed by the snapshot itself (they are mounted as the container has them)."""
+    binds is changed by the snapshot itself (they are mounted as the container has them); one on a bind
+    that couldn't be mounted is refused, or the change would go with the snapshot."""
     entry = await _files_entry(cid, info)
     snap = entry.snap
+    path = posixpath.normpath("/" + path.lstrip("/"))
+    point = mount_point(snap.info, path)
+    if point and point in {p.rstrip("/") or "/" for p in entry.dropped}:
+        raise SnapshotError(f"{point} is a folder of the engine's computer that isn't there any more, so nothing can be written to it. The container can't start without it either.")
     async with _lock(snap.cid):
         info = await current(snap)
         try:
@@ -460,7 +470,6 @@ async def files_write(cid: str, change, path_of, info: dict | None = None):
         except BaseException:
             await _drop_files(snap.cid)  # it may have changed the snapshot halfway
             raise
-        path = path_of(result)
         if mount_point(info, path):
             return result
         try:
@@ -488,7 +497,8 @@ async def run_files(cid: str, cmd: list[str], stdin=None):
     full = _routed[cid]
     entry = _files.get(full) or await _files_entry(full)
     try:
-        return await run_in(entry.snap.docker, entry.sid, cmd, stdin)
+        async with lease(entry.sid):
+            return await run_in(entry.snap.docker, entry.sid, cmd, stdin)
     finally:
         entry.last = time.monotonic()
 

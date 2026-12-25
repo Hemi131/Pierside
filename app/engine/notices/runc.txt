@@ -1,5 +1,5 @@
-runc 1.6.0-r0
-source: https://github.com/opencontainers/runc/archive/v1.6.0/runc-1.6.0.tar.gz
+runc 1.6.1-r0
+source: https://github.com/opencontainers/runc/archive/v1.6.1/runc-1.6.1.tar.gz
 
 --- vendor/github.com/docker/go-units/LICENSE
 
@@ -1490,7 +1490,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
    limitations under the License.
 
 --- LICENSE
---- vendor/github.com/mrunalp/fileutils/LICENSE
 
 
                                  Apache License

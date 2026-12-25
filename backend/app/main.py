@@ -16,7 +16,7 @@ from app.config import WS_TOKEN, public_port
 from app.security import DEV_ORIGINS
 from app.routers import downloads as downloads_router
 from app.routers import builds as builds_router, commands, compose, glance, hostperf, containers, imageupdates as imageupdates_router, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, notifications as notifications_router, projects, registries, scans, settingsxfer as settingsxfer_router, standalone, swarm, system, volumes
-from app.services import hostenv, scanjobs, scanner, scanstore, snapshot, volumecopy, volumexfer
+from app.services import hostenv, pageengine, recreate, scanjobs, scanner, scanstore, snapshot, volumecopy, volumexfer
 from app.services.docker_client import POOL_WAIT_S, close_docker, get_docker
 from app.services.engines import LOCAL_URL, NeedsSignIn, engines
 from app.services.hub import hub
@@ -125,9 +125,11 @@ async def lifespan(_app: FastAPI):
         await forwards.startup()
     async with timing.step("leftovers listed"):
         await _start_clean_up()
+    recreate.startup()  # replacements of containers that were cut off
     watch.start()
     timing.mark("lifespan done")
     yield
+    await recreate.shutdown()  # first: a container may be stopped right now
     await _stop_clean_up()
     await watch.stop()
     await scanjobs.shutdown()
@@ -144,6 +146,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Pierside backend", lifespan=lifespan)
+app.add_middleware(pageengine.PageEngine)  # inside CORS (added after it): its 409 must be readable too
 # CORS for the Vite dev server, and for the extension frame (hostenv.ORIGIN_PREFIXES) when it calls the TCP port
 # directly (downloads, uploads) and must read the response. Every request still needs the token (security.py).
 app.add_middleware(
@@ -160,6 +163,11 @@ async def needs_sign_in_handler(_req: Request, exc: NeedsSignIn):
     # An SSH engine that can't connect until the user signs in: the UI offers its sign-in dialog.
     answer = engines_router.sign_in_needed(exc)
     return JSONResponse(status_code=answer.status_code, content={"detail": answer.detail})
+
+
+@app.exception_handler(pageengine.EngineChanged)
+async def engine_changed_handler(_req: Request, _exc: pageengine.EngineChanged):
+    return JSONResponse(status_code=409, content={"detail": pageengine.DETAIL})
 
 
 @app.exception_handler(aiodocker.DockerError)

@@ -38,9 +38,36 @@ def write_bytes(path: str, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+_kept: dict[str, tuple[int, int]] = {}  # path -> (changed at, size) of the version a copy was made of
+
+
+def read_json(path: str, kind: type, default):
+    """A settings file's data, or `default` when there is none. One that can't be read, or holds something
+    else than a `kind`, counts as empty too, but is kept as a copy first (keep_unreadable)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, kind):
+            raise ValueError(f"not a {kind.__name__}")
+        return data
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError) as e:
+        keep_unreadable(path, e)
+        return default
+
+
 def keep_unreadable(path: str, error: Exception) -> None:
     """A file that can't be read would be overwritten by the next save (with what's in memory: nothing).
-    Keep a copy next to it first, so its contents can still be recovered."""
+    Keep a copy next to it first, so its contents can still be recovered. Once per version of the file."""
+    try:
+        st = os.stat(path)
+        version = (st.st_mtime_ns, st.st_size)
+        if _kept.get(path) == version:
+            return
+        _kept[path] = version
+    except OSError:
+        pass
     copy = f"{path}.unreadable-{time.strftime('%Y%m%d-%H%M%S')}"
     try:
         shutil.copy2(path, copy)

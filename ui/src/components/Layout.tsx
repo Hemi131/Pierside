@@ -23,6 +23,7 @@ import { useEngine } from "../hooks/useEngine";
 import { formatBytes } from "../utils/format";
 import { EngineFrame } from "./EngineColor";
 import { EngineAlerts } from "./EngineAlerts";
+import { EngineMoved } from "./EngineMoved";
 import { RegistryCredentialsSync } from "../api/registries";
 import { ComposeDialogHost } from "./compose/ComposeDialog";
 import { BuildDialogHost } from "../views/builds/BuildDialog";
@@ -34,7 +35,7 @@ import { RenameContainerHost } from "./RenameContainer";
 import { TerminalPanel } from "./terminal/TerminalPanel";
 import { ForwardDialogHost } from "./ForwardDialog";
 import { AccessPrompt } from "../views/access/AccessPrompt";
-import { VersionFooter } from "./AboutDialog";
+import { UpdateRefused, VersionFooter } from "./AboutDialog";
 import { CliContextPrompt, OwnEngineResult } from "./OwnEngineSettingsDialog";
 import SettingsEthernetIcon from "@mui/icons-material/SettingsEthernet";
 import TerminalIcon from "@mui/icons-material/Terminal";
@@ -384,6 +385,7 @@ export function Layout({ route, children }: { route: string[]; children: ReactNo
       <NotificationsSync />
       <RegistryCredentialsSync />
       <OwnEngineResult />
+      <UpdateRefused />
       {host.cliContext && <CliContextPrompt />}
       <AlertSettingsDialog />
       <ComposeDialogHost />
@@ -395,6 +397,7 @@ export function Layout({ route, children }: { route: string[]; children: ReactNo
       <ForwardDialogHost />
       <AccessPrompt />
       <Box sx={{ display: "flex", flexDirection: "column", height: "100%", bgcolor: "background.default" }}>
+        <EngineMoved />
         <Box sx={{ display: "flex", flex: 1, minHeight: 0 }}>
           <Sidebar route={route} />
           <Box component="main" sx={{ flex: 1, minWidth: 0, overflow: "auto", display: "flex", flexDirection: "column" }}>

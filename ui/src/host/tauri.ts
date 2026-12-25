@@ -112,6 +112,7 @@ export function tauriHost(): Host {
   return {
     ...base,
     kind: "app",
+    asksBeforeClosing: false,
     platform: platform(),
     openExternal: (url) => void invoke("plugin:opener|open_url", { url }).catch(() => undefined),
     // Fails when the system has nowhere to show it (Linux without a notification service, e.g. WSLg):
@@ -146,6 +147,8 @@ export function tauriHost(): Host {
           stop();
         }
       },
+      // An app older than this UI has no such command.
+      takeError: () => invoke<string | null>("update_take_error").catch(() => null),
     },
     appLicenses: () => invoke<{ name: string; text: string }[]>("app_licenses"),
     autostart: {

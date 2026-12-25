@@ -8,13 +8,16 @@
 //! Only the user who runs Pierside (and SYSTEM) may open the pipe: Windows' default pipe ACL lets
 //! everyone read. Remote clients are refused. The first instance is created with
 //! FILE_FLAG_FIRST_PIPE_INSTANCE: when another program holds the name already, the pipe isn't served
-//! (and that is reported), so nothing else can sit between the user's CLI and the engine.
+//! (and that is reported). Any user of the computer can take the name while Pierside doesn't serve it,
+//! and the docker CLI doesn't check whose pipe it is: so the context points here only while the pipe is
+//! served, else at a name nobody has (cli_context::follow, called here under the server's lock).
 
 use serde::Serialize;
 
 /// The pipe as Windows names it, and as a docker context's endpoint.
-pub const PIPE: &str = r"\\.\pipe\pierside_engine";
-pub const ENDPOINT: &str = "npipe:////./pipe/pierside_engine";
+/// (A live test uses a name of its own: the installed app serves the real one.)
+pub const PIPE: &str = if cfg!(test) { r"\\.\pipe\pierside_engine_live_test" } else { r"\\.\pipe\pierside_engine" };
+pub const ENDPOINT: &str = if cfg!(test) { "npipe:////./pipe/pierside_engine_live_test" } else { "npipe:////./pipe/pierside_engine" };
 
 /// Whether the pipe is served now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -48,7 +51,7 @@ pub fn state() -> PipeState {
 #[cfg(windows)]
 mod imp {
     use super::{sddl, PipeState, PIPE};
-    use crate::{docker, own_engine, wsl};
+    use crate::{cli_context, docker, own_engine, wsl};
     use std::ffi::c_void;
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -82,9 +85,13 @@ mod imp {
         let (tx, rx) = watch::channel(false);
         *server = Some(Server { stop: tx });
         tauri::async_runtime::spawn(async move {
+            let ours = rx.clone();
             let reason = match accept_loop(rx).await {
                 Ok(()) => None,
-                Err(e) => Some(e),
+                Err(e) => {
+                    point_context(&ours, false);
+                    Some(e)
+                }
             };
             set_state(match reason {
                 Some(reason) => PipeState::Failed { reason },
@@ -93,10 +100,23 @@ mod imp {
         });
     }
 
+    /// The context follows this server, unless it was stopped meanwhile (`stop` had the last word then).
+    fn point_context(server: &watch::Receiver<bool>, served: bool) {
+        let _lock = SERVER.lock().unwrap();
+        if !*server.borrow() {
+            cli_context::follow(served);
+        }
+    }
+
     /// Stop serving: no new connections, the open ones are ended (their relays killed).
     pub fn stop() {
-        if let Some(s) = SERVER.lock().unwrap().take() {
-            let _ = s.stop.send(true);
+        {
+            let mut server = SERVER.lock().unwrap();
+            // First: from the moment the name is free, nothing may point at it.
+            cli_context::follow(false);
+            if let Some(s) = server.take() {
+                let _ = s.stop.send(true);
+            }
         }
         if state() == PipeState::Serving {
             set_state(PipeState::NotServing);
@@ -195,6 +215,7 @@ mod imp {
             _ => format!("can't create {PIPE}: {e}"),
         })?;
         set_state(PipeState::Serving);
+        point_context(&stop, true);
         loop {
             tokio::select! {
                 _ = stop.changed() => return Ok(()),

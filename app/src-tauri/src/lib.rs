@@ -1,6 +1,6 @@
 //! Pierside's desktop app (Windows first). The window opens on a small start screen (../splash)
 //! while backend::ensure finds the engine (the docker CLI's current context) and starts or reuses
-//! the backend container; then it shows the UI that backend serves at http://localhost:<port>/app/,
+//! the backend container; then it shows the UI that backend serves at http://127.0.0.1:<port>/app/,
 //! signed in with a one-time ticket. That page reaches the app through the commands below and the
 //! dialog / notification / opener plugins, as granted by capabilities/remote-ui.json; the
 //! navigation guard keeps every other address out of the window.
@@ -52,6 +52,10 @@ struct Shell {
     image: String,
     /// The backend's host port, for the navigation guard (0 = none yet).
     port: Arc<AtomicU16>,
+    /// The backend the window shows, to check that it still is ours before a page of it loads (a reload).
+    backend: Mutex<Option<backend::Backend>>,
+    /// That check was just made: the start's own navigation.
+    proven: AtomicBool,
     starting: AtomicBool,
     /// Ends a wait for the engine (a new start follows: another context).
     cancel: AtomicBool,
@@ -96,6 +100,10 @@ impl Shell {
     /// Letting go of Pierside's own engine (quit, another engine chosen) stops its dockerd first, so
     /// its containers stop cleanly instead of dying with the distro.
     fn keep_distro(&self, distro: Option<&str>) {
+        if distro != Some(own_engine::DISTRO) {
+            // Before the engine stops: that takes a while, and Windows may end the app first.
+            cli_context::follow(false);
+        }
         self.hold_distro(distro);
         // The named pipe to the own engine (cli_pipe.rs) is there while the app holds it.
         if distro == Some(own_engine::DISTRO) && cli_context::enabled() && !self.quitting.load(Ordering::SeqCst) {
@@ -221,6 +229,7 @@ fn launch(app: AppHandle) {
         let shell = app.state::<Shell>();
         shell.history.lock().unwrap().clear();
         shell.cancel.store(false, Ordering::SeqCst);
+        docker::apply_next(); // after the line above: a choice made from here on cancels this start
         shell.attempt.fetch_add(1, Ordering::SeqCst);
         let report = |e: backend::Event| {
             shell.report(
@@ -242,6 +251,7 @@ fn launch(app: AppHandle) {
             return;
         }
         timing("launch");
+        docker::pin_context(None); // follow `docker context use` again
         // The CLI's current context is Pierside's own `pierside` (the user made it current): start on
         // the own engine directly, not through the app's own pipe (cli_context.rs).
         if let Some(dk) = shell.docker() {
@@ -335,6 +345,8 @@ fn launch(app: AppHandle) {
                 shell.report(&app, Status::Ready);
                 if let (Some(w), Ok(url)) = (app.get_webview_window("main"), url.parse::<Url>()) {
                     timing("navigate");
+                    shell.proven.store(true, Ordering::SeqCst);
+                    *shell.backend.lock().unwrap() = Some(b.clone());
                     let _ = w.navigate(url);
                 }
                 if !b.exec_seen {
@@ -498,7 +510,7 @@ fn save_choice(app: &AppHandle, c: docker::Choice) -> Result<(), String> {
     let mut s = settings::load(&dir);
     s.set(&c);
     settings::save(&dir, &s)?;
-    docker::set_choice(c);
+    docker::choose(c, app.state::<Shell>().starting.load(Ordering::SeqCst));
     app.state::<Shell>().picked.store(true, Ordering::SeqCst);
     Ok(())
 }
@@ -922,6 +934,12 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
     update::install(app).await
 }
 
+/// Why the update Pierside was closed for wasn't installed (update::refused), once.
+#[tauri::command]
+fn update_take_error() -> Option<String> {
+    update::take_error()
+}
+
 /// About → "Start Pierside when you sign in" and "Start minimized".
 #[tauri::command]
 async fn autostart_get(app: AppHandle) -> Result<autostart::State, String> {
@@ -1151,12 +1169,25 @@ const WINDOW_SCRIPT: &str = r#"
 "#;
 
 /// Only the start screen and the backend's own address stay in the window.
+/// Addresses the window doesn't show go to the browser, or the mail program: only those kinds. Windows
+/// would start anything for the others (`file:` a program, a program's own scheme that program).
+fn for_outside(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https" | "mailto")
+}
+
+fn open_outside(app: &AppHandle, url: &Url) {
+    if for_outside(url) {
+        let _ = app.opener().open_url(url.as_str(), None::<&str>);
+    }
+}
+
 fn allowed_in_window(url: &Url, port: u16) -> bool {
     match url.scheme() {
         "tauri" | "about" | "data" => true,
         "http" | "https" => {
             let host = url.host_str().unwrap_or("");
-            host == "tauri.localhost" || is_dev_splash(url) || ((host == "localhost" || host == "127.0.0.1") && port != 0 && url.port() == Some(port))
+            // Never `localhost`: the webview tries [::1] first, where another program can listen.
+            is_splash(url) || (url.scheme() == "http" && host == "127.0.0.1" && port != 0 && url.port() == Some(port))
         }
         _ => false,
     }
@@ -1173,7 +1204,23 @@ fn is_dev_splash(url: &Url) -> bool {
 
 /// The start screen's own address, built in (release) or the CLI's server (development).
 fn is_splash(url: &Url) -> bool {
-    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || is_dev_splash(url)
+    // With a port `tauri.localhost` is any program on this computer.
+    url.scheme() == "tauri" || (url.host_str() == Some("tauri.localhost") && url.port().is_none()) || is_dev_splash(url)
+}
+
+/// A page of the backend is about to load (a reload, mostly): is it still ours at that port? After the
+/// backend stopped, another program could have taken it, and its page would get what ours may do.
+fn still_ours(app: &AppHandle, url: &Url) -> bool {
+    let shell = app.state::<Shell>();
+    if !matches!(url.scheme(), "http" | "https") || is_splash(url) || shell.proven.swap(false, Ordering::SeqCst) {
+        return true;
+    }
+    let b = shell.backend.lock().unwrap().clone();
+    match b {
+        // Short: this runs on the main thread. An older backend can't prove itself.
+        Some(b) => b.old || backend::identify(b.port, &b.token, std::time::Duration::from_secs(2)) == backend::Identity::Ours,
+        None => false,
+    }
 }
 
 /// What the window keeps between starts: size, place, maximized (not visibility or decorations).
@@ -1194,6 +1241,8 @@ pub fn run() {
     // The app's version picks the backend image (0.0.0, a build that isn't a release: :edge).
     let version = context.package_info().version.to_string();
     let shell = Shell {
+        backend: Mutex::new(None),
+        proven: AtomicBool::new(false),
         keepalive: Mutex::new(None),
         image: backend::image(&version),
         port: Arc::new(AtomicU16::new(0)),
@@ -1256,6 +1305,7 @@ pub fn run() {
             app_licenses,
             update_check,
             update_install,
+            update_take_error,
             autostart_get,
             autostart_set,
             close_behavior_get,
@@ -1280,12 +1330,17 @@ pub fn run() {
                 .enable_clipboard_access()
                 .on_navigation(move |url| {
                     if allowed_in_window(url, port.load(Ordering::SeqCst)) {
-                        return true;
+                        if still_ours(&nav_app, url) {
+                            return true;
+                        }
+                        let app = nav_app.clone();
+                        std::thread::spawn(move || reconnect_now(&app)); // finds it again, or says why not
+                        return false;
                     }
                     if std::env::var_os("PIERSIDE_TIMING").is_some() {
                         eprintln!("        window: {} goes to the browser", url.origin().ascii_serialization());
                     }
-                    let _ = nav_app.opener().open_url(url.as_str(), None::<&str>);
+                    open_outside(&nav_app, url);
                     false
                 })
                 .on_page_load(|w, payload| {
@@ -1306,7 +1361,7 @@ pub fn run() {
                     }
                 })
                 .on_new_window(move |url, _features| {
-                    let _ = new_app.opener().open_url(url.as_str(), None::<&str>);
+                    open_outside(&new_app, &url);
                     NewWindowResponse::Deny
                 })
                 .visible(false)
@@ -1345,6 +1400,7 @@ pub fn run() {
                 let _ = w.show();
             }
             sessionend::first_in_line();
+            update::read_error();
             docker::set_choice(stored.choice());
             cli_context::set_enabled(stored.cli_context);
             // %LOCALAPPDATA%\<identifier>\engine: Pierside's own engine (its disk, download, record).
@@ -1385,6 +1441,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_web_and_mail_addresses_leave_the_window() {
+        let ok = |u: &str| for_outside(&u.parse().unwrap());
+        assert!(ok("https://example.com/x") && ok("http://192.168.1.1/") && ok("mailto:a@b.c"));
+        for no in ["file:///C:/Windows/System32/calc.exe", "ms-settings:privacy", "vscode://x", "javascript:alert(1)", "about:blank", "data:text/html,x"] {
+            assert!(!ok(no), "{no}");
+        }
+    }
+
+    #[test]
     fn bridge_command_reaches_the_apps_engine() {
         use docker::Choice;
         assert_eq!(engine_prefix(&Choice::Context(None), false), ["docker"]);
@@ -1397,10 +1462,11 @@ mod tests {
     fn navigation_guard() {
         let ok = |u: &str, p| allowed_in_window(&u.parse().unwrap(), p);
         assert!(ok("http://tauri.localhost/index.html", 0));
-        assert!(ok("http://localhost:32772/app/#/containers", 32772));
-        assert!(ok("http://127.0.0.1:32772/app/", 32772));
-        assert!(!ok("http://localhost:32773/app/", 32772), "another local port");
-        assert!(!ok("http://localhost:32772/app/", 0), "no backend yet");
+        assert!(!ok("http://tauri.localhost:32772/", 32772), "another program, not the start screen");
+        assert!(ok("http://127.0.0.1:32772/app/#/containers", 32772));
+        assert!(!ok("http://localhost:32772/app/", 32772), "[::1] may be another program");
+        assert!(!ok("http://127.0.0.1:32773/app/", 32772), "another local port");
+        assert!(!ok("http://127.0.0.1:32772/app/", 0), "no backend yet");
         assert!(!ok("https://github.com/Hemi131/Pierside", 32772));
         assert!(!ok("file:///C:/Windows/win.ini", 32772));
         // A development build's start screen (the CLI's server), only that origin.

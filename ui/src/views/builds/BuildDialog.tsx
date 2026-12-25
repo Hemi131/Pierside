@@ -35,7 +35,7 @@ import { resolveIn } from "../../api/compose";
 import { navigate } from "../../hooks/useRoute";
 import { usePersistentState } from "../../hooks/usePersistentState";
 import { useFeedback } from "../../components/Feedback";
-import { copyText } from "../../utils/format";
+import { copyText, shellFor } from "../../utils/format";
 import { MONO } from "../../theme";
 import { tagNameProblem } from "../images/TagPushDialogs";
 import { useActiveEngine } from "./common";
@@ -148,6 +148,7 @@ function BuildDialog({ req }: { req: BuildRequest }) {
   const bakeWithoutBuildx = kind === "bake" && facts !== null && !facts.buildx;
   const problem = !folder ? "Choose the folder" : tagProblem ?? (bakeWithoutBuildx ? "Bake needs Docker Buildx" : null);
   const args = facts ? commandArgs(kind, r, facts) : null;
+  const line = args ? cliLine(args, shellFor(type), kind === "bake" ? folder : "") : "";
 
   const start = async () => {
     if (!engine || !facts) return;
@@ -343,6 +344,12 @@ function BuildDialog({ req }: { req: BuildRequest }) {
                   <Button size="small" startIcon={<AddIcon />} onClick={() => set({ buildArgs: [...buildArgsRows, { name: "", value: "" }] })} sx={{ alignSelf: "flex-start" }}>
                     Add build argument
                   </Button>
+                  {buildArgsRows.length > 0 && (
+                    <Typography variant="body2" color="text.secondary">
+                      Not for passwords or tokens: Docker keeps build arguments in the image&apos;s history, where anyone who gets the image can read them, and Pierside remembers them for the next build. Use a build
+                      secret instead, for example <code>--secret id=npm,src=.npmrc</code> under Extra arguments.
+                    </Typography>
+                  )}
                 </Stack>
               </Box>
             </>
@@ -438,11 +445,10 @@ function BuildDialog({ req }: { req: BuildRequest }) {
         {args && (
           <Stack direction="row" alignItems="flex-start" spacing={1} sx={{ mt: 2, p: 1, borderRadius: 1, bgcolor: "action.hover" }}>
             <Typography sx={{ fontFamily: MONO, fontSize: 12, flex: 1, wordBreak: "break-all" }}>
-              {kind === "bake" && folder ? `cd ${folder} && ` : ""}
-              {cliLine(args)}
+              {line}
             </Typography>
             <Tooltip title="Copy command">
-              <IconButton size="small" onClick={() => void copyText(cliLine(args)).then(() => toast("success", "Command copied", { keep: false }))} aria-label="Copy command">
+              <IconButton size="small" onClick={() => void copyText(line).then(() => toast("success", "Command copied", { keep: false }))} aria-label="Copy command">
                 <ContentCopyIcon fontSize="small" />
               </IconButton>
             </Tooltip>

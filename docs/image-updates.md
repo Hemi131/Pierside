@@ -32,7 +32,8 @@ When it doesn't work, the ⋮ menu's **Update** entry says why: no login for tha
 - **One container:** click **Update**, or **⋮ → Pull & recreate**. Pierside pulls the newest image of the container's tag and replaces the container with a new one that has the same settings: name, command, environment, ports (also a randomly assigned host port), mounts, networks and labels.
   - **Volumes are kept,** including anonymous ones.
   - **Files changed inside the container itself are lost,** as with any recreate.
-  - **If the new container can't be created or started,** the old one is put back as it was.
+  - **If the new container can't be created or started,** the old one is put back as it was. When Pierside ends or loses the engine in the middle, it does that, or finishes the update, as soon as it reaches the engine again.
+  - **Containers that share its network** (`--network container:<name>`) are named in the question and recreated after it.
   - **If the pull finds the image unchanged,** nothing is recreated.
   - **What came from the old image** (environment defaults, working directory, command, labels) comes from the new one, unless the container set it itself.
   - **To change a setting while you're at it,** use **⋮ → Edit…** and pick the new tag there: see [Edit and rename containers](edit-containers.md).

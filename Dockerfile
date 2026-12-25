@@ -103,6 +103,7 @@ RUN case "$TARGETARCH" in amd64) other=arm64 ;; arm64) other=amd64 ;; *) echo "n
  && osrc=$(dpkg-deb -f busybox-static_*.deb Source | sed 's/ *(\(.*\))/ \1/') \
  && case "$osrc" in *" "*) ;; *) osrc="$osrc $(dpkg-deb -f busybox-static_*.deb Version)" ;; esac \
  && { [ "$src" = "$osrc" ] || { echo "busybox-static for $other is from $osrc, not $src: its source wouldn't be in the sources tar" >&2; exit 1; }; } \
+ && dpkg-deb -f busybox-static_*.deb Built-Using > /opt/pierside/busybox/built-using \
  && dpkg-deb -x busybox-static_*.deb x && cp x/usr/bin/busybox "/opt/pierside/busybox/$other/busybox" \
  && cd / && rm -rf /tmp/bb /var/lib/apt/lists/* && dpkg --remove-architecture "$other" \
  && chmod 755 /opt/pierside/busybox/*/busybox

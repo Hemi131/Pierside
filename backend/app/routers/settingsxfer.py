@@ -54,12 +54,13 @@ async def preview(body: PreviewBody):
 class ImportBody(PreviewBody):
     sections: list[str] = Field(max_length=20)
     replace: list[str] = Field(default_factory=list, max_length=5000)  # conflict keys the user chose to replace
+    addressesChecked: bool = False  # the user compared the SSH engines' addresses (preview: checkAddresses)
 
 
 @router.post("/import")
 async def run_import(body: ImportBody):
     try:
-        result = await settingsxfer.run_import(body.file, body.password, body.sections, body.replace)
+        result = await settingsxfer.run_import(body.file, body.password, body.sections, body.replace, body.addressesChecked)
     except settingsxfer.TransferError as e:
         raise _err(e)
     hub.refresh_engine_meta()  # the local engine's colour may have come with it

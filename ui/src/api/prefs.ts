@@ -13,6 +13,7 @@ const SAVE_DELAY_MS = 500;
 
 let windowPrefs: Record<string, unknown> | null = null; // set only in the separate window
 let saveTimer: number | undefined;
+let loaded = true; // false: the settings couldn't be read, so what is kept isn't known
 
 /** Separate window start-up: fetch its settings (falls back to defaults if that fails). */
 export async function loadWindowPrefs(): Promise<void> {
@@ -21,10 +22,11 @@ export async function loadWindowPrefs(): Promise<void> {
     windowPrefs = await api.get<Record<string, unknown>>("/standalone/prefs");
   } catch {
     windowPrefs = {};
+    loaded = false;
   }
   // Last changes before the window closes: a keepalive request outlives the page.
   window.addEventListener("pagehide", () => {
-    if (saveTimer === undefined) return;
+    if (saveTimer === undefined || !loaded) return;
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
     void fetch("/standalone/prefs", {
@@ -46,9 +48,13 @@ export function readPref<T>(key: string): T | undefined {
   }
 }
 
+/** Typed commands and build arguments, not choices: never exported, nor taken from a file. */
+const PRIVATE = /^(terminal\.history$|builds\.last\.)/;
+const shareable = (prefs: Record<string, unknown>) => Object.fromEntries(Object.entries(prefs).filter(([k]) => !PRIVATE.test(k)));
+
 /** Every view setting of this view (settings export). */
 export function allPrefs(): Record<string, unknown> {
-  if (windowPrefs) return { ...windowPrefs };
+  if (windowPrefs) return shareable(windowPrefs);
   const out: Record<string, unknown> = {};
   try {
     for (let i = 0; i < localStorage.length; i++) {
@@ -63,16 +69,27 @@ export function allPrefs(): Record<string, unknown> {
   } catch {
     /* storage unavailable */
   }
-  return out;
+  return shareable(out);
+}
+
+/** Save the window's settings. When they couldn't be read at the start, first what is kept: only the ones
+ *  changed since then replace it, never the whole of it. */
+async function saveWindowPrefs(): Promise<void> {
+  if (!loaded) {
+    const kept = await api.get<Record<string, unknown>>("/standalone/prefs");
+    windowPrefs = { ...kept, ...windowPrefs };
+    loaded = true;
+  }
+  await api.put("/standalone/prefs", windowPrefs);
 }
 
 /** Take imported view settings over (each key replaced; others kept), saved before the caller reloads. */
 export async function applyPrefs(prefs: Record<string, unknown>): Promise<void> {
-  for (const [k, v] of Object.entries(prefs)) writePref(k, v);
+  for (const [k, v] of Object.entries(shareable(prefs))) writePref(k, v);
   if (windowPrefs) {
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
-    await api.put("/standalone/prefs", windowPrefs);
+    await saveWindowPrefs();
   }
 }
 
@@ -82,7 +99,7 @@ export function writePref(key: string, value: unknown): void {
     window.clearTimeout(saveTimer);
     saveTimer = window.setTimeout(() => {
       saveTimer = undefined;
-      void api.put("/standalone/prefs", windowPrefs).catch(() => undefined);
+      void saveWindowPrefs().catch(() => undefined);
     }, SAVE_DELAY_MS);
     return;
   }

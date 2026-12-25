@@ -3,7 +3,8 @@
 Compose labels every container with its project's config files and working directory, but those
 labels vanish with the containers (`docker compose down`). This registry records them while the
 project exists, so Pierside can bring a project back up later, and keeps the Up/Down options the
-user chose. Stored in the extension's data volume next to the engine registry.
+user chose. Labels an image could have brought are not believed (composelabels.py): an entry's `source` says who
+vouches for its location, and without one the user is asked before it is used. Stored in the extension's data volume next to the engine registry.
 
 The user can switch off keeping projects whose containers are gone (`keepRemoved`, compose-settings.json):
 then `observe` forgets a project once a listing shows none of its containers, except one that was never
@@ -15,6 +16,7 @@ import logging
 import os
 import time
 
+from app.services import composelabels
 from app.services.engines import DATA_DIR
 from app.services.store import keep_unreadable, write_json
 
@@ -79,22 +81,20 @@ class ComposeRegistry:
         projects = self.data.setdefault(engine_id, {})
         changed = False
         now = time.time()
+        seen: dict[str, list[tuple[float, dict]]] = {}
         for c in containers:
-            name = c.get("project")
-            files = c.get("projectConfigFiles")
-            if not name or not files or c.get("isExtension"):
-                continue
+            if c.get("project") and c.get("projectLocation") and not c.get("isExtension"):
+                seen.setdefault(c["project"], []).append((c.get("created") or 0, c["projectLocation"]))
+        for name, found in seen.items():
             entry = projects.get(name)
-            config_files = [f for f in files.split(",") if f]
-            working_dir = c.get("projectWorkingDir") or ""
+            loc = composelabels.best(found)
             if entry is None:
-                projects[name] = {"configFiles": config_files, "workingDir": working_dir, "options": {}, "lastSeen": now}
+                entry = projects[name] = {"configFiles": [], "workingDir": "", "envFiles": [], "options": {}}
+                self._place(entry, loc, "compose" if loc["verified"] else None)
                 changed = True
-            else:
-                if entry.get("configFiles") != config_files or entry.get("workingDir") != working_dir:
-                    entry["configFiles"], entry["workingDir"] = config_files, working_dir
-                    changed = True
-                entry["lastSeen"] = now
+            elif loc["verified"]:  # a label only an image vouches for never changes what is remembered
+                changed |= self._place(entry, loc, "compose")
+            entry["lastSeen"] = now
         if not self.keep_removed:
             live = {c.get("project") for c in containers if c.get("project")}
             for name in [n for n, e in projects.items() if n not in live and e.get("lastSeen")]:
@@ -103,6 +103,37 @@ class ComposeRegistry:
         if changed:
             self._save()
 
+    @staticmethod
+    def _place(entry: dict, loc: dict, source: str | None) -> bool:
+        """Set an entry's location and who vouches for it; whether that changed anything. The user's own word
+        for the same place stays (it is what lets a remote file run)."""
+        if composelabels.same(entry, loc) and entry.get("source") in ("user", source) and entry.get("source"):
+            return False
+        for k in composelabels.LOCATION:
+            entry[k] = loc[k]
+        entry.pop("source", None)
+        if source:
+            entry["source"] = source
+        return True
+
+    def learn(self, engine_id: str, name: str, loc: dict) -> None:
+        """A location read from Compose's own labels outside a listing (MCP)."""
+        self._load()
+        entry = self.data.setdefault(engine_id, {}).setdefault(name, {"options": {}, "lastSeen": 0})
+        if self._place(entry, loc, "compose"):
+            self._save()
+
+    def confirm(self, engine_id: str, name: str, shown: dict) -> dict:
+        """The user says the location they were shown is theirs. KeyError: not remembered; ValueError: it is
+        another one by now."""
+        self._load()
+        entry = self.data.get(engine_id, {})[name]
+        if not composelabels.same(entry, shown):
+            raise ValueError("The project's Compose file changed meanwhile, so nothing was confirmed. Look again.")
+        entry["source"] = "user"
+        self._save()
+        return entry
+
     def projects(self, engine_id: str) -> dict[str, dict]:
         self._load()
         return self.data.get(engine_id, {})
@@ -110,8 +141,10 @@ class ComposeRegistry:
     def upsert(self, engine_id: str, name: str, config_files: list[str] | None, working_dir: str | None, options: dict | None) -> dict:
         self._load()
         entry = self.data.setdefault(engine_id, {}).setdefault(name, {"configFiles": [], "workingDir": "", "options": {}, "lastSeen": 0})
-        if config_files is not None:
+        if config_files is not None:  # the user opened this file
             entry["configFiles"] = config_files
+            entry["envFiles"] = []
+            entry["source"] = "user"
         if working_dir is not None:
             entry["workingDir"] = working_dir
         if options is not None:

@@ -2946,6 +2946,7 @@ dependencies = [
  "notify-rust",
  "pierside-windows-tray",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

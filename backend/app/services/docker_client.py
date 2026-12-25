@@ -10,6 +10,8 @@ from typing import Any
 import aiodocker
 import aiohttp
 
+from app.services import pageengine
+
 # aiodocker's `_query` (0.27) yields the response and never releases it. A body read to its end gives the
 # connection back by itself, but one left unfinished (a stats / logs / events stream cancelled when its
 # container stops or its page closes, an exception halfway) kept its connection out of the pool until
@@ -55,8 +57,10 @@ _docker_url: str | None = None
 
 
 def get_docker() -> aiodocker.Docker:
-    """Client for the *active* engine (local socket, or an SSH tunnel's local socket)."""
+    """Client for the *active* engine (local socket, or an SSH tunnel's local socket). Refuses (EngineChanged)
+    in a request of a page that shows another engine."""
     global _docker, _docker_url
+    pageengine.check()
     from app.services.engines import engines  # late import (engines imports nothing from here)
 
     url = engines.url()

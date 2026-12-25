@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from app.services import hostenv, mcp_scripts, mcp_tools  # noqa: F401 (mcp_scripts registers run_script)
 from app.services.engines import LOCAL_ID, LOCAL_URL, engines
-from app.services.mcp_access import ACTIONS, MAX_LOG_LINES, Profile, StaleQuestion, activity, approvals, clients, profiles, session_code
+from app.services.mcp_access import ACTIONS, MAX_LOG_LINES, ChangedMeanwhile, Profile, StaleQuestion, activity, approvals, clients, profiles, session_code
 from app.services.mcp_invoke import invoke
 from app.services.updates import VERSION
 
@@ -137,14 +137,17 @@ async def mcp_endpoint(request: Request):
     scheme, _, token = (request.headers.get("authorization") or "").partition(" ")
     named = request.headers.get("x-pierside-profile")
     session = (request.headers.get("x-pierside-session") or "")[:64]
-    if scheme.lower() == "bearer":
-        profile = profiles.authenticate(token.strip())
-    elif named and session and request.client and request.client.host in ("127.0.0.1", "::1"):
-        # No secret: only reachable through `docker exec` into this container (the published port
-        # arrives from the Docker gateway address, never from loopback), and gated by the user.
-        profile = profiles.by_id(named.strip())
-    else:
-        profile = None
+
+    def find() -> Profile | None:
+        if scheme.lower() == "bearer":
+            return profiles.authenticate(token.strip())
+        if named and session and request.client and request.client.host in ("127.0.0.1", "::1"):
+            # No secret: only reachable through `docker exec` into this container (the published port
+            # arrives from the Docker gateway address, never from loopback), and gated by the user.
+            return profiles.by_id(named.strip())
+        return None
+
+    profile = find()
     if profile is None:
         return JSONResponse({"error": "Unknown or disabled connection, or a missing access token"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
     try:
@@ -159,7 +162,16 @@ async def mcp_endpoint(request: Request):
     # What applies to this session: the connection plus what the user allowed this session on top.
     # Looked up again for every message and for the stamp, as a call (request_access) can change it.
     if isinstance(body, list):
-        answers = [a for a in [await _handle(approvals.effective(profile, session), session, m, structured) for m in body] if a is not None]
+        answers = []
+        for m in body:
+            now = find()  # looked up for each: it can be switched off, deleted or get a new token meanwhile
+            if now is None:
+                answer = _error(m["id"], -32000, "The connection was switched off or changed in Pierside") if isinstance(m, dict) and "id" in m else None
+            else:
+                profile = now
+                answer = await _handle(approvals.effective(profile, session), session, m, structured)
+            if answer is not None:
+                answers.append(answer)
         return _stamped(approvals.effective(profile, session), JSONResponse(answers) if answers else Response(status_code=202), structured)
     answer = await _handle(approvals.effective(profile, session), session, body, structured)
     return _stamped(approvals.effective(profile, session), JSONResponse(answer) if answer is not None else Response(status_code=202), structured)
@@ -207,6 +219,8 @@ class ProfileBody(BaseModel):
     scriptConfirm: bool | None = None
     scriptWrites: str | None = None  # plan | kind | each
     trust: str | None = None  # none | day | week | month | always
+    # Saving an edit: what the changed settings were when the dialog opened. 409 if one isn't that any more.
+    was: dict[str, str | int | bool | list[str] | None] | None = None
 
 
 async def _own_container_name() -> str:
@@ -220,7 +234,7 @@ async def _own_container_name() -> str:
 
 
 def _check(body: ProfileBody) -> dict:
-    data = body.model_dump(exclude_none=True)
+    data = body.model_dump(exclude_none=True, exclude={"was"})
     for engine_id in data.get("engines") or []:
         if engine_id != LOCAL_ID and engine_id not in engines.registry.engines:
             raise HTTPException(400, "Unknown engine")
@@ -299,7 +313,7 @@ async def create_profile(body: ProfileBody):
 @admin.put("/{pid}")
 async def update_profile(pid: str, body: ProfileBody):
     try:
-        p, token = profiles.update(pid, _check(body))
+        p, token = profiles.update(pid, _check(body), body.was)
         if not p.enabled or body.trust == "none":
             withdrawn = approvals.forget_grants(pid)  # counted before forget_profile drops them with the sessions
             approvals.forget_profile(pid)  # switched off or trust withdrawn: running sessions must ask again
@@ -310,6 +324,8 @@ async def update_profile(pid: str, body: ProfileBody):
         return {"profile": p.public(), "token": token, "withdrawnSessionGrants": withdrawn}
     except KeyError:
         raise HTTPException(404, "Unknown connection")
+    except ChangedMeanwhile as e:
+        raise HTTPException(409, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
 

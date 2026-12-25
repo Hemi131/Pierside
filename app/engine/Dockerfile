@@ -7,14 +7,15 @@
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS base
 # Pinned by version prefix: Alpine drops a package's old revisions from its mirrors.
 # tar: GNU tar for updates (it replaces a file instead of writing into it, see pierside-engine.sh
-# apply-update). A Docker or Alpine security fix needs a change here (a new engine version), else an
+# apply-update). busybox-static: the tools an update runs on while it replaces all others (finish-update).
+# A Docker or Alpine security fix needs a change here (a new engine version), else an
 # installed engine keeps its packages: dev/RELEASING.md.
 # apk upgrade: the base image's own packages (busybox, musl, ...) follow the mirror too, so they match
 # aports 3.25-stable, which notices.sh takes their source from (a fix released after the image was made).
 RUN apk upgrade --no-cache && apk add --no-cache \
       docker~29.10 docker-cli-compose~5.8 docker-cli-buildx~0.39 \
       iptables~1.8 ip6tables~1.8 nftables~1.1 iproute2~7.3 \
-      ca-certificates tar
+      ca-certificates tar busybox-static
 
 FROM base AS rootfs
 COPY wsl.conf /etc/wsl.conf

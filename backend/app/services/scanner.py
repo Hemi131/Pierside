@@ -38,6 +38,7 @@ import re
 import secrets
 import shlex
 import struct
+import sys
 import tarfile
 import time
 from collections.abc import AsyncIterator, Awaitable
@@ -48,11 +49,10 @@ from urllib.parse import quote, urlsplit
 import aiodocker
 import aiohttp
 
-from app.services import credentials, hostenv, registry
+from app.services import credentials, hostenv, registry, scanreport
 from app.services.docker_client import STREAM_TIMEOUT
 from app.services.engines import DATA_DIR
 from app.services.helper import HELPER_LABEL, OWNER_LABEL, install_id
-from app.services.scanstore import SEVERITIES
 from app.services.store import keep_unreadable, write_json
 
 log = logging.getLogger("pierside.scanner")
@@ -366,6 +366,12 @@ def file_tar(name: str, data: bytes, mode: int = 0o644) -> bytes:
     return buf.getvalue()
 
 
+SCAN_MEMORY = 3 * 1024**3  # what an image lists is its own choice: without a limit it could use up the engine's
+MAX_OUTPUT = 64 * 1024 * 1024  # of a report: a big image's has a few MB
+SMALL_REPORT = 1024 * 1024
+PARSE_S = 120
+
+
 def _base(engine_id: str, cmd: list[str], *, network: bool, mounts: list[dict], read_only: bool) -> dict:
     host = {
         "Mounts": mounts,
@@ -373,6 +379,7 @@ def _base(engine_id: str, cmd: list[str], *, network: bool, mounts: list[dict], 
         "CapAdd": ["DAC_READ_SEARCH"],  # read an image's files whatever their owner and mode
         "SecurityOpt": ["no-new-privileges"],
         "PidsLimit": 256,
+        "Memory": SCAN_MEMORY,
         "ReadonlyRootfs": read_only,
     }
     if read_only:
@@ -435,7 +442,14 @@ async def run(
             async with docker._query(f"containers/{cid}/wait", method="POST", timeout=STREAM_TIMEOUT) as resp:
                 code = int((await resp.json()).get("StatusCode", -1))
             async with docker._query(f"containers/{cid}/logs", params={"stdout": "1", "stderr": "1"}, timeout=STREAM_TIMEOUT) as resp:
-                raw = await resp.read()
+                raw = bytearray()
+                async for chunk in resp.content.iter_chunked(256 * 1024):
+                    raw += chunk
+                    if len(raw) > MAX_OUTPUT:
+                        resp.close()
+                        raise ScanError(f"The scanner wrote more than {MAX_OUTPUT // (1024 * 1024)} MB, so Pierside stopped reading. The image may list an unusual number of packages.")
+            if code == 137:
+                raise ScanError(f"The scanner was stopped, probably because it needed more than {SCAN_MEMORY // 1024**3} GB of memory")
             out, err = demux(raw)
             return code, out, err
 
@@ -817,61 +831,29 @@ async def convert(docker: aiodocker.Docker, engine_id: str, report: bytes, fmt: 
     return out
 
 
-def name_report(report: bytes, name: str) -> bytes:
-    """The report with the image's name instead of the mount's ("localhost"), for the SBOM's subject."""
-    d = json.loads(report)
-    d["ArtifactName"] = name
-    d["ArtifactType"] = "container_image"
-    return json.dumps(d).encode()
-
-
-# ---- report -> stored result --------------------------------------------------------------------------
-
-_RANK = {s: i for i, s in enumerate(SEVERITIES)}
-
-
-def parse_report(report: bytes | dict) -> dict:
-    """Trivy's JSON report -> {counts, fixable, packages, os, eosl, trivyVersion, vulns[]} (vulns sorted
-    by severity, then id; one row per finding, as Trivy counts them)."""
-    d = json.loads(report) if isinstance(report, (bytes, str)) else report
-    meta_os = (d.get("Metadata") or {}).get("OS") or {}
-    os_name = " ".join(x for x in (meta_os.get("Family"), meta_os.get("Name")) if x) or None
-    counts = dict.fromkeys(SEVERITIES, 0)
-    vulns: list[dict] = []
-    packages = 0
-    for r in d.get("Results") or []:
-        packages += len(r.get("Packages") or [])
-        # The OS target is "<artifact name> (<os>)", the artifact being the mount: name it by its OS.
-        target = f"{os_name or 'OS'} packages" if r.get("Class") == "os-pkgs" else (r.get("Target") or "")
-        for v in r.get("Vulnerabilities") or []:
-            sev = str(v.get("Severity") or "UNKNOWN").lower()
-            if sev not in counts:
-                sev = "unknown"
-            counts[sev] += 1
-            vulns.append(
-                {
-                    "id": v.get("VulnerabilityID") or "",
-                    "severity": sev,
-                    "pkg": v.get("PkgName") or "",
-                    "installed": v.get("InstalledVersion") or "",
-                    "fixed": v.get("FixedVersion") or None,
-                    "status": v.get("Status") or None,
-                    "title": (v.get("Title") or (v.get("Description") or "")[:200]) or None,
-                    "url": v.get("PrimaryURL") or None,
-                    "target": target,
-                    "type": r.get("Type") or None,
-                }
-            )
-    vulns.sort(key=lambda v: (_RANK[v["severity"]], v["id"], v["pkg"]))
-    return {
-        "counts": counts,
-        "fixable": sum(1 for v in vulns if v["fixed"]),
-        "packages": packages,
-        "os": os_name,
-        "eosl": bool(meta_os.get("EOSL")),
-        "trivyVersion": (d.get("Trivy") or {}).get("Version"),
-        "vulns": vulns,
-    }
+async def read_report(report: bytes, name: str) -> tuple[dict, bytes]:
+    """(parse_report, name_report) of a scan. What is in it is the image's choice, and reading a big one
+    takes seconds and several times its size in memory: that happens in a process of its own, so the
+    backend goes on, and ends alone if it needs too much."""
+    if len(report) < SMALL_REPORT:
+        return scanreport.parse_report(report), scanreport.name_report(report, name)
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "app.services.scanreport", name, cwd=root,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(report), PARSE_S)
+    except TimeoutError:
+        raise ScanError("The scan's report is too large to read") from None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+    parsed, sep, named = out.partition(b"\n")
+    if proc.returncode != 0 or not sep:
+        log.warning("reading a scan report of %d MB failed (%s): %s", len(report) // 1024 // 1024, proc.returncode, err[-300:].decode("utf-8", "replace"))
+        raise ScanError("The scan's report is too large to read, or damaged")
+    return await asyncio.to_thread(json.loads, parsed), named
 
 
 # ---- leftovers ---------------------------------------------------------------------------------------

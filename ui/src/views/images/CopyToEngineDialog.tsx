@@ -5,6 +5,8 @@ import ComputerIcon from "@mui/icons-material/Computer";
 import CloudOutlinedIcon from "@mui/icons-material/CloudOutlined";
 import { api } from "../../api/ddclient";
 import { markJobSeen } from "../../api/notifications";
+import { OtherCopies } from "../../components/OtherCopies";
+import { useCopyJobs } from "../../hooks/useCopyJobs";
 import { useFeedback } from "../../components/Feedback";
 import { navigate } from "../../hooks/useRoute";
 import { formatBytes } from "../../utils/format";
@@ -25,7 +27,6 @@ interface CopyJob {
   elapsed?: number;
 }
 
-const POLL_MS = 600;
 const PHASE: Record<CopyJob["phase"], string> = {
   connecting: "Connecting to the target engine…",
   transferring: "Streaming the image…",
@@ -36,15 +37,25 @@ export function CopyToEngineDialog({ image, open, onClose }: { image: string | n
   const { toast } = useFeedback();
   const [engines, setEngines] = useState<EngineList | null>(null);
   const [target, setTarget] = useState("");
-  const [job, setJob] = useState<CopyJob | null>(null);
+  const [jobId, setJobId] = useState<string | null>(null); // the copy this opening of the dialog shows
   const [error, setError] = useState<string | null>(null);
-  const openRef = useRef(open);
-  openRef.current = open;
+  const shownRef = useRef<string | null>(null);
+  shownRef.current = open ? jobId : null;
+
+  // Each copy is followed to its end; one the dialog doesn't show then is reported as a toast.
+  const { jobs, put, cancel, lost } = useCopyJobs<CopyJob>("/images/copy", (j) => {
+    // The backend kept the result in the notification center: read when the dialog showed it.
+    if (shownRef.current === j.id) markJobSeen(`imagecopy:${j.id}`);
+    else if (j.state === "done") toast("success", `${j.image} copied to ${j.targetName}`, { keep: false });
+    else if (j.state === "error") toast("error", `Copying ${j.image} to ${j.targetName} failed: ${j.error}`, { keep: false });
+  });
+  const job = jobs.find((j) => j.id === jobId) ?? null;
+  const elsewhere = jobs.filter((j) => j.state === "running" && j.id !== jobId);
 
   useEffect(() => {
     if (!open) return;
     setError(null);
-    if (job?.state !== "running") setJob(null);
+    setJobId(jobs.find((j) => j.state === "running" && j.image === image)?.id ?? null); // this image's, never another's
     api
       .get<EngineList>("/engines")
       .then((l) => {
@@ -54,54 +65,17 @@ export function CopyToEngineDialog({ image, open, onClose }: { image: string | n
       })
       .catch((e) => setError((e as Error).message));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
-
-  // Poll the running job; keeps going after the dialog closes and reports the result as a toast then.
-  const jobId = job?.state === "running" ? job.id : null;
-  useEffect(() => {
-    if (!jobId) return;
-    let stop = false;
-    const tick = async () => {
-      try {
-        const j = await api.get<CopyJob>(`/images/copy/${jobId}`);
-        if (stop) return;
-        setJob(j);
-        if (j.state !== "running") {
-          // The backend kept the result in the notification center: read when the dialog showed it.
-          if (openRef.current) markJobSeen(`imagecopy:${j.id}`);
-          else if (j.state === "done") toast("success", `${j.image} copied to ${j.targetName}`, { keep: false });
-          else if (j.state === "error") toast("error", `Copying ${j.image} to ${j.targetName} failed: ${j.error}`, { keep: false });
-          return;
-        }
-      } catch (e) {
-        if (!stop) setError((e as Error).message);
-        return;
-      }
-      if (!stop) window.setTimeout(() => void tick(), POLL_MS);
-    };
-    const first = window.setTimeout(() => void tick(), POLL_MS);
-    return () => {
-      stop = true;
-      window.clearTimeout(first);
-    };
-  }, [jobId, toast]);
+  }, [open, image]);
 
   const start = async () => {
     if (!image || !target) return;
     setError(null);
     try {
-      setJob(await api.post<CopyJob>("/images/copy", { image, target }));
+      const j = await api.post<CopyJob>("/images/copy", { image, target });
+      put(j);
+      setJobId(j.id);
     } catch (e) {
       setError((e as Error).message);
-    }
-  };
-
-  const cancel = async () => {
-    if (!job) return;
-    try {
-      await api.del(`/images/copy/${job.id}`);
-    } catch {
-      /* finished meanwhile */
     }
   };
 
@@ -189,13 +163,14 @@ export function CopyToEngineDialog({ image, open, onClose }: { image: string | n
               )}
             </Box>
           )}
+          <OtherCopies jobs={elsewhere.map((j) => ({ id: j.id, text: `${j.image} to ${j.targetName}`, bytes: j.bytes }))} onCancel={cancel} lost={lost} />
           {error && <Alert severity="error">{error}</Alert>}
         </Stack>
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2 }}>
         {running ? (
           <>
-            <Button variant="outlined" color="error" onClick={() => void cancel()}>
+            <Button variant="outlined" color="error" onClick={() => job && cancel(job.id)}>
               Cancel copy
             </Button>
             <Button variant="outlined" onClick={onClose}>

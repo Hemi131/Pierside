@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::docker::{self, Cli, Output};
 use crate::{engines, own_engine};
 
-pub const CONTAINER: &str = "pierside-app";
-pub const VOLUME: &str = "pierside-app-data";
+pub const CONTAINER: &str = if cfg!(test) { "pierside-app-live-test" } else { "pierside-app" }; // a live test never touches the real one
+pub const VOLUME: &str = if cfg!(test) { "pierside-app-live-test-data" } else { "pierside-app-data" };
 const TOKEN_FILE: &str = "/run/pierside-token";
 /// The session token, given to the container when the app creates it (the backend's config.WS_TOKEN
 /// reads it), so a start reads it with the container's inspect instead of a `docker exec` (~0.25 s).
@@ -277,6 +277,8 @@ pub struct Backend {
     pub token: String,
     /// The token was read with `docker exec` (a container from an older version): exec works.
     pub exec_seen: bool,
+    /// It has no `/standalone/proof` (an older version, "Continue with the installed version").
+    pub old: bool,
 }
 
 /// What to do with the existing container (by `docker inspect`), given the image it should run.
@@ -310,8 +312,9 @@ pub fn parse_port(out: &str) -> Option<u16> {
 /// nothing for a container that isn't running or has none (verified: running, exited, created), where
 /// `index . 0` would fail the whole inspect and make it look like there's no container. Of the
 /// environment only TOKEN_ENV's value is printed, as `token=<value>` (nothing for a container an older
-/// version created).
-const INSPECT_FORMAT: &str = r#"{{.Image}} {{.State.Status}}{{range index .NetworkSettings.Ports "8080/tcp"}} {{.HostPort}}{{end}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "PIERSIDE_WS_TOKEN"}} token={{index (split . "=") 1}}{{end}}{{end}}"#;
+/// version created). `app` = the label every version gave its container, `cmd` = it runs what the image
+/// runs (Dockerfile): the environment, which whoever made the container chose, comes after both.
+const INSPECT_FORMAT: &str = r#"{{.Image}} {{.State.Status}}{{range index .NetworkSettings.Ports "8080/tcp"}} {{.HostPort}}{{end}}{{if eq (index .Config.Labels "com.pierside.app") "true"}} app{{end}}{{if and (not .Config.Entrypoint) (eq (json .Config.Cmd) `["python","-m","app.server"]`)}} cmd{{end}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "PIERSIDE_WS_TOKEN"}} token={{index (split . "=") 1}}{{end}}{{end}}"#;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Existing {
@@ -321,10 +324,15 @@ pub struct Existing {
     pub port: Option<u16>,
     /// The session token it was given (TOKEN_ENV).
     pub token: Option<String>,
+    /// Made by Pierside's app (its label).
+    pub ours: bool,
+    /// It runs the image's own command.
+    pub own_command: bool,
 }
 
-/// `docker inspect --format INSPECT_FORMAT` -> image id, state, port, token.
+/// `docker inspect --format INSPECT_FORMAT` -> image id, state, port, whose it is, token.
 pub fn parse_inspect(out: &str) -> Option<Existing> {
+    let head = out.split(" token=").next().unwrap_or_default();
     let mut it = out.split_whitespace();
     let image = it.next()?.to_string();
     let state = it.next()?.to_string();
@@ -333,7 +341,30 @@ pub fn parse_inspect(out: &str) -> Option<Existing> {
         image,
         state,
         port: rest.iter().find_map(|p| p.parse().ok()),
+        ours: head.split_whitespace().any(|w| w == "app"),
+        own_command: head.split_whitespace().any(|w| w == "cmd"),
         token: rest.iter().find_map(|t| t.strip_prefix("token=")).filter(|t| !t.is_empty()).map(String::from),
+    })
+}
+
+/// Why the container of our name can't be taken for the app's backend: its page would open in the
+/// window, with what the app lets that page do on this computer. Someone else's (no label of ours) is
+/// also never removed. One of ours that runs another command isn't used as it is (`action`); replacing
+/// it with a new one is fine.
+pub fn not_ours(e: &Existing, action: &Action) -> Option<Problem> {
+    let detail = if !e.ours {
+        format!("The container \"{CONTAINER}\" on this engine wasn't made by Pierside. Pierside didn't use, change or remove it.")
+    } else if !e.own_command && !matches!(action, Action::Run | Action::Recreate) {
+        format!("The container \"{CONTAINER}\" on this engine runs another command than Pierside's backend. Pierside didn't use, change or remove it.")
+    } else {
+        return None;
+    };
+    Some(Problem {
+        title: format!("Another container is named \"{CONTAINER}\""),
+        detail,
+        hint: Some(format!("Rename it (docker rename {CONTAINER} another-name) or remove it if you don't need it, then try again: Pierside needs this name for its backend.")),
+        installed: None,
+        retry: false,
     })
 }
 
@@ -389,10 +420,9 @@ fn read_engine_facts(dk: &Cli) -> EngineFacts {
 }
 
 /// `port`: None = Docker picks the host port; Some = this one (after Docker's pick clashed).
-pub fn run_args(image: &str, engine: &EngineFacts, port: Option<u16>, token: &str) -> Vec<String> {
+pub fn run_args(image: &str, engine: &EngineFacts, port: Option<u16>) -> Vec<String> {
     let socket = format!("{}:/var/run/docker.sock", engine.socket);
     let data = format!("{VOLUME}:/data");
-    let token = format!("{TOKEN_ENV}={token}");
     let publish = match port {
         Some(p) => format!("127.0.0.1:{p}:8080"),
         None => "127.0.0.1::8080".to_string(),
@@ -405,7 +435,8 @@ pub fn run_args(image: &str, engine: &EngineFacts, port: Option<u16>, token: &st
         // Lets the backend signal orphaned exec processes (as in docker-compose.yaml).
         "--pid", "host",
         "-e", "PIERSIDE_HOST=app",
-        "-e", &token,
+        // Its value comes from the CLI's environment (docker::run_with_env), never from the arguments.
+        "-e", TOKEN_ENV,
         "-v", &socket,
         "-v", &data,
         // No fixed host port: Docker picks one, the backend finds it (services/selfport.py).
@@ -432,14 +463,15 @@ fn free_port() -> Option<u16> {
     std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok().map(|a| a.port())
 }
 
-/// A new backend container with the session token `token`.
-fn create(dk: &Cli, image: &str, engine: &EngineFacts, token: &str) -> Output {
+/// A new backend container with a new session token (put into `token`), on `port` (None: Docker's pick).
+fn create(dk: &Cli, image: &str, engine: &EngineFacts, port: Option<u16>, token: &mut Option<String>) -> Output {
+    let t = new_token();
     let run = |port: Option<u16>| {
-        let args = run_args(image, engine, port, token);
+        let args = run_args(image, engine, port);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        docker::run(dk, &args, Duration::from_secs(60))
+        docker::run_with_env(dk, &args, TOKEN_ENV, &t, Duration::from_secs(60))
     };
-    let mut out = run(None);
+    let mut out = run(port);
     for _ in 0..3 {
         if out.ok() || !port_taken(&out) {
             break;
@@ -448,6 +480,7 @@ fn create(dk: &Cli, image: &str, engine: &EngineFacts, token: &str) -> Output {
         docker::run(dk, &["rm", "-f", CONTAINER], SHORT);
         out = run(free_port());
     }
+    *token = Some(t);
     out
 }
 
@@ -518,11 +551,20 @@ fn waiting_hint(dk: &Cli, context: &str, starters: &[engines::Starter]) -> Strin
 /// /mnt/c/â€¦, which can't run there, and every pull fails (verified).
 pub fn pull_hint(dk: &Cli, pull: &Output) -> &'static str {
     let e = pull.stderr.to_lowercase();
-    if dk.wsl_distro().is_some() && e.contains("docker-credential-") {
+    if image_gone(pull) {
+        "The registry no longer has the backend of this version of Pierside. Install the newest version: https://github.com/Hemi131/Pierside/releases/latest"
+    } else if dk.wsl_distro().is_some() && e.contains("docker-credential-") {
         "The distro's docker command found a credential helper of a Windows program (on the PATH WSL takes over from Windows) that can't run there. Add appendWindowsPath=false under [interop] in the distro's /etc/wsl.conf, run wsl --terminate <distro> in Windows, then try again."
     } else {
         "Check the internet connection and try again."
     }
+}
+
+/// The registry answered, but has no such image (both image stores' words; "not found" alone is also
+/// what a missing credential helper says).
+pub fn image_gone(pull: &Output) -> bool {
+    let e = pull.stderr.to_lowercase();
+    e.contains("manifest unknown") || (e.contains("failed to resolve reference") && e.trim_end().ends_with(": not found"))
 }
 
 const WAIT_EVERY: Duration = Duration::from_secs(3);
@@ -585,7 +627,12 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
             return "default".into();
         }
         let c = docker::run(dk, &["context", "show"], SHORT);
-        if c.ok() { c.stdout.trim().to_string() } else { "default".into() }
+        let name = c.stdout.trim().to_string();
+        if !c.ok() || name.is_empty() {
+            return "default".into(); // not pinned: only a guess
+        }
+        docker::pin_context(Some(name.clone()));
+        name
     });
     // DOCKER_HOST wins over any context: name what is actually used.
     let place = match (dk.wsl_distro(), docker::docker_host()) {
@@ -680,6 +727,10 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
     }
 
     let existing = if inspect.ok() { parse_inspect(&inspect.stdout) } else { None };
+    // Before anything is downloaded for it.
+    if let Some(p) = existing.as_ref().and_then(|e| not_ours(e, &Action::Recreate)) {
+        return Err(p);
+    }
     // "Continue with the installed version": the container's own image, never a download.
     let installed = if installed_only { existing.as_ref().map(|e| e.image.clone()) } else { None };
     let run_image = installed.clone().unwrap_or_else(|| image.to_string());
@@ -725,7 +776,11 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
             // Offline after an app update: the backend that is there still works with this app.
             if let Some(e) = &existing {
                 p.installed = Some(image_version(dk, &e.image));
-                p.hint = Some("Check the internet connection and try again, or continue with the backend that is installed; the next start tries the new one again.".into());
+                p.hint = Some(if image_gone(&pull) {
+                    format!("{} Or continue with the backend that is installed.", pull_hint(dk, &pull))
+                } else {
+                    "Check the internet connection and try again, or continue with the backend that is installed; the next start tries the new one again.".into()
+                });
             }
             return Err(p);
         }
@@ -743,6 +798,9 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
     let wanted = image_id.stdout.trim().to_string();
 
     let action = decide(existing.as_ref().map(|e| (e.image.as_str(), e.state.as_str())), &wanted);
+    if let Some(p) = existing.as_ref().and_then(|e| not_ours(e, &action)) {
+        return Err(p);
+    }
     // PIERSIDE_TIMING=1: why the backend is reused or replaced (never the token).
     if std::env::var_os("PIERSIDE_TIMING").is_some() {
         let had = existing.as_ref().map(|e| format!("{} {} port {:?} token {}", e.image, e.state, e.port, e.token.is_some()));
@@ -756,12 +814,6 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
     // The token the container was given (None: an older version's container, read with docker exec);
     // a new container gets a new one.
     let mut token = existing.as_ref().and_then(|e| e.token.clone());
-    let mut create = |dk: &Cli, image: &str, engine: &EngineFacts| {
-        let t = new_token();
-        let o = create(dk, image, engine, &t);
-        token = Some(t);
-        o
-    };
     let fail = |title: &str, out: &Output| Err(problem(title, out, None));
     match action {
         Action::Reuse => {}
@@ -772,7 +824,7 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
                 // Its host port is in use now (by another engine, or a run that clashed): a new
                 // container gets another one; the data volume is kept.
                 docker::run(dk, &["rm", "-f", CONTAINER], SHORT);
-                o = create(dk, &run_image, &read_engine_facts(dk));
+                o = create(dk, &run_image, &read_engine_facts(dk), None, &mut token);
             }
             if !o.ok() {
                 return fail("Pierside's backend didn't start", &o);
@@ -794,7 +846,7 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
             } else {
                 say("Creating Pierside's backend");
             }
-            let o = create(dk, &run_image, &read_engine_facts(dk));
+            let o = create(dk, &run_image, &read_engine_facts(dk), None, &mut token);
             if !o.ok() {
                 return fail("Pierside's backend couldn't be created", &o);
             }
@@ -816,7 +868,7 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
     if port.is_none() {
         say("Recreating Pierside's backend (it had no port; your settings are kept)");
         docker::run(dk, &["rm", "-f", CONTAINER], SHORT);
-        let o = create(dk, &run_image, &read_engine_facts(dk));
+        let o = create(dk, &run_image, &read_engine_facts(dk), None, &mut token);
         if !o.ok() {
             return fail("Pierside's backend couldn't be created", &o);
         }
@@ -831,7 +883,12 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
         ))
     };
     waiting();
-    let deadline = Instant::now() + READY;
+    let mut deadline = Instant::now() + READY;
+    // A program on this computer that listens on the backend's port already (Docker in a WSL distro
+    // doesn't notice): the backend gets another port. `moves` such containers so far; `silent` since when
+    // nothing has answered at the current one.
+    let mut moves = 0;
+    let mut silent = Some(Instant::now());
     let mut last = Output { code: Some(-1), stdout: String::new(), stderr: "no answer yet".into() };
     let mut restarted = false;
     while Instant::now() < deadline {
@@ -840,11 +897,63 @@ pub fn ensure(dk: &Cli, image: &str, installed_only: bool, report: &dyn Fn(Event
         }
         // The port found above for the first try; asked again if it doesn't answer (a restart may move it).
         match connect(dk, port.take(), token.as_deref()) {
-            Ok((port, token, exec_seen)) => {
-                if answers(port, &token) {
-                    return Ok(Backend { port, token, exec_seen });
-                }
+            Ok((port, t, exec_seen)) => {
                 last = Output { code: Some(-1), stdout: String::new(), stderr: format!("http://127.0.0.1:{port} doesn't answer yet") };
+                // The token goes only to a backend that has shown it is ours.
+                let (who, old) = match identify(port, &t, ASK) {
+                    Identity::Unproven => match old_is_ours(dk, port) {
+                        Ok(ours) => (if ours { Identity::Ours } else { Identity::Foreign }, true),
+                        Err(o) => {
+                            if !restarted && exec_broken(&o) {
+                                restarted = true;
+                                docker::run(dk, &["restart", CONTAINER], Duration::from_secs(60));
+                            }
+                            last = o;
+                            (Identity::Silent, true)
+                        }
+                    },
+                    who => (who, false),
+                };
+                let foreign = match who {
+                    Identity::Ours if answers(port, &t) => return Ok(Backend { port, token: t, exec_seen, old }),
+                    Identity::Foreign => {
+                        // Not a container whose token isn't the one we think it was given?
+                        let now = docker::run(dk, &["inspect", "--type", "container", "--format", INSPECT_FORMAT, CONTAINER], SHORT);
+                        match parse_inspect(&now.stdout).filter(|_| now.ok()) {
+                            Some(e) if e.ours && e.own_command && e.token != token => {
+                                token = e.token;
+                                false
+                            }
+                            _ => true,
+                        }
+                    }
+                    // Something took the connection's place without speaking HTTP, or the port isn't
+                    // forwarded: only when the backend does answer inside its container, and only once.
+                    Identity::Silent if moves == 0 && silent.is_some_and(|s| s.elapsed() > SILENCE) => {
+                        silent = None;
+                        serves_inside(dk)
+                    }
+                    _ => false,
+                };
+                if foreign {
+                    if moves == MAX_MOVES {
+                        return Err(Problem {
+                            title: "Another program answers on the port of Pierside's backend".into(),
+                            detail: format!("Port {port} of this computer doesn't lead to Pierside's backend, also after {MAX_MOVES} tries with other ports. Pierside sent it nothing."),
+                            hint: Some("Find out which program listens there (Windows: netstat -ano, Linux: ss -ltnp), end it, then try again.".into()),
+                            installed: None, retry: false,
+                        });
+                    }
+                    moves += 1;
+                    say(&format!("Port {port} is used by another program: giving Pierside's backend another one (your settings are kept)"));
+                    docker::run(dk, &["rm", "-f", CONTAINER], SHORT);
+                    let o = create(dk, &run_image, &read_engine_facts(dk), free_port(), &mut token);
+                    if !o.ok() {
+                        return fail("Pierside's backend couldn't be created", &o);
+                    }
+                    waiting();
+                    deadline = Instant::now() + READY;
+                }
             }
             Err(o) if !restarted && exec_broken(&o) => {
                 // Seen with Docker Engine in WSL: after the distro booted, dockerd's own start of the
@@ -927,23 +1036,117 @@ fn connect(dk: &Cli, known_port: Option<u16>, known_token: Option<&str>) -> Resu
     Ok((port, token, true))
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build()
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout(timeout).redirects(0).build()
+}
+
+const ASK: Duration = Duration::from_secs(5);
+/// How long nothing may answer before the port itself is doubted.
+const SILENCE: Duration = Duration::from_secs(12);
+const MAX_MOVES: u32 = 3;
+
+/// Who is on the backend's port, found out without sending the token. Docker's word for the port isn't
+/// enough: in a WSL distro Docker knows nothing of the ports taken on Windows, and any user's program may
+/// listen there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// It knows the session token.
+    Ours,
+    /// It has no `/standalone/proof`: an older backend, or something else (`old_is_ours`).
+    Unproven,
+    Foreign,
+    /// Nothing answers, or not in HTTP.
+    Silent,
+}
+
+#[derive(serde::Deserialize)]
+struct Proof {
+    proof: String,
+}
+
+/// What `/standalone/proof?nonce=` has to answer (routers/standalone.py, ui/src/host/proof.ts): the
+/// HMAC-SHA256 of the nonce under the session token.
+fn proof_ok(token: &str, nonce: &str, answer: &str) -> bool {
+    use ring::hmac;
+    let hex = |s: &str| -> Option<Vec<u8>> {
+        s.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok().filter(|c| c.len() == 2)?, 16).ok()).collect()
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes());
+    hex(answer).is_some_and(|tag| hmac::verify(&key, format!("pierside-proof:{nonce}").as_bytes(), &tag).is_ok())
+}
+
+/// The start of an answer's text: whoever sends it may not be ours.
+fn short_text(r: ureq::Response) -> String {
+    use std::io::Read;
+    let mut s = String::new();
+    let _ = r.into_reader().take(4096).read_to_string(&mut s);
+    s
+}
+
+pub fn identify(port: u16, token: &str, timeout: Duration) -> Identity {
+    let nonce = new_token();
+    match agent(timeout).get(&format!("http://127.0.0.1:{port}/standalone/proof?nonce={nonce}")).call() {
+        Ok(r) => match serde_json::from_str::<Proof>(&short_text(r)) {
+            Ok(p) if proof_ok(token, &nonce, &p.proof) => Identity::Ours,
+            _ => Identity::Foreign,
+        },
+        Err(ureq::Error::Status(403 | 404, _)) => Identity::Unproven,
+        Err(ureq::Error::Status(500.., _)) | Err(ureq::Error::Transport(_)) => Identity::Silent,
+        Err(_) => Identity::Foreign,
+    }
+}
+
+/// An older backend can't prove itself: the container writes a random file into the folder it serves
+/// without a token (`/app`), and that has to come back over the port. Err: exec into it failed.
+fn old_is_ours(dk: &Cli, port: u16) -> Result<bool, Output> {
+    let name = format!("proof-{}.txt", new_token());
+    let sh = |script: &str| docker::run(dk, &["exec", CONTAINER, "sh", "-c", script, "sh", &name], SHORT);
+    let made = sh(r#"cd "${PIERSIDE_UI_DIR:-/ui}" && cat /proc/sys/kernel/random/uuid > "$1" && cat "$1""#);
+    let want = made.stdout.trim().to_string();
+    if !made.ok() || want.len() < 32 {
+        return Err(made);
+    }
+    let got = agent(ASK).get(&format!("http://127.0.0.1:{port}/app/{name}")).call().map(short_text).unwrap_or_default();
+    sh(r#"rm -f "${PIERSIDE_UI_DIR:-/ui}/$1""#);
+    Ok(got.trim() == want)
+}
+
+/// The backend answers inside its own container: if not on its port here too, the port is the problem.
+fn serves_inside(dk: &Cli) -> bool {
+    docker::run(dk, &["exec", CONTAINER, "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 3)"], SHORT).ok()
 }
 
 fn answers(port: u16, token: &str) -> bool {
-    agent().get(&format!("http://127.0.0.1:{port}/system/version")).set("X-Pierside-Token", token).call().is_ok()
+    agent(ASK).get(&format!("http://127.0.0.1:{port}/system/version")).set("X-Pierside-Token", token).call().is_ok()
+}
+
+#[derive(serde::Deserialize)]
+struct Ticket {
+    url: String,
+}
+
+/// The window's address for a ticket. Built here, only the ticket is taken from the answer: 127.0.0.1,
+/// never `localhost`, which the webview tries at [::1] first, where the backend isn't published and
+/// any program (also a container with host networking) can listen.
+fn window_url(port: u16, answered: &str) -> Option<String> {
+    let ticket = answered.split_once("ticket=")?.1.split(['&', '#']).next()?;
+    let ok = !ticket.is_empty() && ticket.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    ok.then(|| format!("http://127.0.0.1:{port}/app/?ticket={ticket}"))
 }
 
 /// A one-time link that opens the UI with a fresh session (routers/standalone.py).
 pub fn ticket(b: &Backend) -> Result<String, String> {
-    let r = agent()
+    // Again: the start may have waited for the list of engines since.
+    if !b.old && identify(b.port, &b.token, ASK) != Identity::Ours {
+        return Err(format!("http://127.0.0.1:{} doesn't answer as Pierside's backend", b.port));
+    }
+    let r = agent(ASK)
         .post(&format!("http://127.0.0.1:{}/standalone/ticket", b.port))
         .set("X-Pierside-Token", &b.token)
         .send_string("")
         .map_err(|e| e.to_string())?;
-    let v: serde_json::Value = r.into_json().map_err(|e| e.to_string())?;
-    v.get("url").and_then(|u| u.as_str()).map(String::from).ok_or_else(|| "no url in the answer".into())
+    let t: Ticket = serde_json::from_str(&short_text(r)).map_err(|e| e.to_string())?;
+    window_url(b.port, &t.url).ok_or_else(|| "no ticket in the answer".into())
 }
 
 #[cfg(test)]
@@ -976,7 +1179,7 @@ mod tests {
         assert_eq!(parse_port("127.0.0.1:5000\n[::1]:5000\n"), Some(5000));
         assert_eq!(parse_port(""), None);
         assert_eq!(parse_port("Error: No public port '8080/tcp' published"), None);
-        let e = |image: &str, state: &str, port, token: Option<&str>| Existing { image: image.into(), state: state.into(), port, token: token.map(Into::into) };
+        let e = |image: &str, state: &str, port, token: Option<&str>| Existing { image: image.into(), state: state.into(), port, token: token.map(Into::into), ours: false, own_command: false };
         assert_eq!(parse_inspect("sha256:abc exited\n"), Some(e("sha256:abc", "exited", None, None)));
         assert_eq!(parse_inspect("sha256:abc running 52362\n"), Some(e("sha256:abc", "running", Some(52362), None)));
         assert_eq!(parse_inspect("sha256:abc running 5000 5000\n"), Some(e("sha256:abc", "running", Some(5000), None)));
@@ -986,6 +1189,41 @@ mod tests {
         assert_eq!(parse_inspect("sha256:abc running 5000 5000 token=0a1b\n"), Some(e("sha256:abc", "running", Some(5000), Some("0a1b"))));
         assert_eq!(parse_inspect("sha256:abc exited token=0a1b\n"), Some(e("sha256:abc", "exited", None, Some("0a1b"))));
         assert_eq!(parse_inspect("sha256:abc exited token=\n"), Some(e("sha256:abc", "exited", None, None)));
+    }
+
+    #[test]
+    fn only_its_own_container_is_the_backend() {
+        let e = |s: &str| parse_inspect(s).unwrap();
+        let ours = e("sha256:abc running 5000 app cmd token=0a1b\n");
+        assert!(ours.ours && ours.own_command && ours.port == Some(5000) && ours.token.as_deref() == Some("0a1b"));
+        for a in [Action::Reuse, Action::Start, Action::Unpause, Action::Recreate] {
+            assert!(not_ours(&ours, &a).is_none());
+            // A user's own container of that name, or a planted one with the genuine image.
+            for other in ["sha256:abc running 5000", "sha256:abc running 5000 cmd token=x", "sha256:abc running 5000 token=x app cmd", "sha256:abc running 5000 token= app cmd"] {
+                assert!(not_ours(&e(other), &a).is_some_and(|p| p.detail.contains("wasn't made by Pierside")), "{other}");
+            }
+        }
+        let odd = e("sha256:abc running 5000 app token=x cmd");
+        assert!(not_ours(&odd, &Action::Reuse).is_some_and(|p| p.detail.contains("another command")));
+        assert!(not_ours(&odd, &Action::Recreate).is_none(), "ours, replaced by a new one");
+        // The command in INSPECT_FORMAT is the image's.
+        let dockerfile = include_str!("../../../Dockerfile");
+        assert!(dockerfile.contains(r#"CMD ["python", "-m", "app.server"]"#) && !dockerfile.contains("\nENTRYPOINT"));
+    }
+
+    #[test]
+    fn a_version_the_registry_no_longer_has() {
+        let o = |e: &str| Output { code: Some(1), stdout: String::new(), stderr: e.into() };
+        // Recorded (engine 29, containerd store; then the classic store).
+        assert!(image_gone(&o("Error response from daemon: failed to resolve reference \"ghcr.io/hemi131/pierside:2.3.0\": ghcr.io/hemi131/pierside:2.3.0: not found\n")));
+        assert!(image_gone(&o("Error response from daemon: manifest unknown")));
+        for other in [
+            "error getting credentials - err: exec: \"docker-credential-desktop\": executable file not found in $PATH, out: ``",
+            "Error response from daemon: failed to resolve reference \"ghcr.io/hemi131/pierside:2.7.2\": failed to do request: Head \"https://ghcr.io/v2/\": dial tcp: lookup ghcr.io: no such host",
+            "Error response from daemon: error from registry: denied\ndenied",
+        ] {
+            assert!(!image_gone(&o(other)), "{other}");
+        }
     }
 
     #[test]
@@ -1143,13 +1381,13 @@ docker.io/library/redis:7-alpine";
         assert_eq!(plain, EngineFacts::default());
         let rootless = engine_facts(r#"["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]"#, "unix:///run/user/1000/docker.sock");
         assert!(rootless.rootless && rootless.socket == "/run/user/1000/docker.sock");
-        let a = run_args("img", &rootless, None, "t0k").join(" ");
+        let a = run_args("img", &rootless, None).join(" ");
         assert!(a.contains("-v /run/user/1000/docker.sock:/var/run/docker.sock"), "{a}");
         // Rootless behind ssh: the socket isn't known here, keep the usual one.
         assert_eq!(engine_facts(r#"["name=rootless"]"#, "ssh://me@box").socket, "/var/run/docker.sock");
         let selinux = engine_facts(r#"["name=selinux","name=seccomp,profile=builtin"]"#, "npipe:////./pipe/docker_engine");
         assert!(selinux.selinux && !selinux.rootless);
-        let a = run_args("img", &selinux, None, "t0k").join(" ");
+        let a = run_args("img", &selinux, None).join(" ");
         assert!(a.contains("--security-opt label=disable") && a.ends_with(" img"), "{a}");
         assert_eq!(parse_security_options("not json"), (false, false));
         assert_eq!(unix_socket("npipe:////./pipe/docker_engine"), None);
@@ -1157,16 +1395,16 @@ docker.io/library/redis:7-alpine";
 
     #[test]
     fn run_matches_the_extensions_compose_file() {
-        let a = run_args("img", &EngineFacts::default(), None, "t0k").join(" ");
-        assert!(a.contains("--name pierside-app"));
+        let a = run_args("img", &EngineFacts::default(), None).join(" ");
+        assert!(a.contains(&format!("--name {CONTAINER} ")));
         assert!(a.contains("-e PIERSIDE_HOST=app"));
-        assert!(a.contains("-e PIERSIDE_WS_TOKEN=t0k"), "{a}");
-        assert!(a.contains("-v pierside-app-data:/data"));
+        assert!(a.contains("-e PIERSIDE_WS_TOKEN -v") && !a.contains("PIERSIDE_WS_TOKEN="), "{a}");
+        assert!(a.contains(&format!("-v {VOLUME}:/data")));
         assert!(a.contains("-p 127.0.0.1::8080"));
         assert!(a.contains("-v /var/run/docker.sock:/var/run/docker.sock"));
         assert!(!a.contains("label=disable"));
         assert!(a.ends_with(" img"));
-        let fixed = run_args("img", &EngineFacts::default(), Some(40123), "t0k").join(" ");
+        let fixed = run_args("img", &EngineFacts::default(), Some(40123)).join(" ");
         assert!(fixed.contains("-p 127.0.0.1:40123:8080"), "{fixed}");
     }
 
@@ -1175,10 +1413,160 @@ docker.io/library/redis:7-alpine";
         let (a, b) = (new_token(), new_token());
         assert_ne!(a, b);
         assert!(a.len() == 48 && a.bytes().all(|c| c.is_ascii_hexdigit()), "{a}");
-        // Never in PIERSIDE_TIMING's lines.
-        let args = run_args("img", &EngineFacts::default(), None, &a);
-        let shown = docker::shown_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
-        assert!(!shown.contains(&a) && shown.contains("-e PIERSIDE_WS_TOKEN=*** "), "{shown}");
+    }
+
+    #[test]
+    fn a_backend_proves_that_it_knows_the_token() {
+        // The same vector as dev/tests/test_app_trust.py and test_proof.mjs.
+        let (token, nonce) = ("0123456789abcdef", "00112233445566778899aabbccddeeff");
+        let good = "75e46bfc566897bf9072414ebbb276f9e9a7d3934e1a72d1eb8de7756a659bd4";
+        assert!(proof_ok(token, nonce, good));
+        assert!(!proof_ok("another", nonce, good) && !proof_ok(token, "ff", good));
+        for bad in ["", "zz", "a", "é", &good[..62]] {
+            assert!(!proof_ok(token, nonce, bad), "{bad}");
+        }
+    }
+
+    /// One listener that gives every request the same answer, and what it was sent.
+    fn stand_in(answer: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = s.write_all(answer.as_bytes());
+            }
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn another_program_on_the_port_never_gets_the_token() {
+        let t = Duration::from_secs(2);
+        for (answer, want) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", Identity::Foreign),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"proof\":\"0011\"}", Identity::Foreign),
+            ("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", Identity::Foreign),
+            ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", Identity::Unproven),
+            ("SSH-2.0-x\r\n", Identity::Silent),
+        ] {
+            let (port, got) = stand_in(answer);
+            assert_eq!(identify(port, "s3cret", t), want, "{answer}");
+            let b = Backend { port, token: "s3cret".into(), exec_seen: false, old: false };
+            assert!(ticket(&b).is_err());
+            for sent in got.try_iter() {
+                assert!(!sent.contains("s3cret"), "{sent}");
+            }
+        }
+    }
+
+    /// Programs that hold these ports on this computer, and everything they were sent.
+    fn squat(ports: std::ops::Range<u16>, answer: &'static str) -> (Vec<u16>, std::sync::mpsc::Receiver<String>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let mut held = vec![];
+        for p in ports {
+            let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", p)) else { continue };
+            l.set_nonblocking(true).unwrap();
+            held.push(p);
+            let (tx, stop) = (tx.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let Ok((mut s, _)) = l.accept() else {
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    };
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    let _ = s.write_all(answer.as_bytes());
+                }
+            });
+        }
+        (held, rx, stop)
+    }
+
+    /// `cargo test live_backend -- --ignored --nocapture`, on Pierside's own engine while the app runs on it,
+    /// with a container and volume of its own. PIERSIDE_TEST_IMAGE: this source's backend, PIERSIDE_TEST_OLD:
+    /// a release up to 2.7.2 (no proof); both already on the engine.
+    #[test]
+    #[ignore]
+    fn live_backend() {
+        use std::sync::atomic::Ordering;
+        let dk = Cli::Wsl { wsl: crate::wsl::exe().unwrap(), distro: own_engine::DISTRO.into() };
+        docker::set_choice(docker::Choice::Wsl(own_engine::DISTRO.into()));
+        let (new, old) = (std::env::var("PIERSIDE_TEST_IMAGE").unwrap(), std::env::var("PIERSIDE_TEST_OLD").unwrap());
+        let clean = || {
+            docker::run(&dk, &["rm", "-f", CONTAINER], SHORT);
+            docker::run(&dk, &["volume", "rm", VOLUME], SHORT);
+        };
+        let start = |image: &str| {
+            let t = Instant::now();
+            let r = ensure(&dk, image, false, &|e| if let Event::Step(s) = e { println!("    {}", s.text) }, &|| false);
+            println!("  {:?} in {} ms", r.as_ref().map(|b| (b.port, b.old)).map_err(|p| (&p.title, &p.detail)), t.elapsed().as_millis());
+            r.map_err(|p| p.title)
+        };
+        let opens = |b: &Backend| {
+            let url = ticket(b).unwrap();
+            assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+            assert_eq!(agent(ASK).get(&url).call().unwrap().status(), 200);
+        };
+        clean();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            println!("a new container, then a reuse");
+            let b = start(&new).unwrap();
+            assert!(!b.old);
+            opens(&b);
+            assert_eq!(start(&new).unwrap().token, b.token);
+            let mut next = b.port;
+            for (what, image, answer) in [
+                ("a web server on the port", &new, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"),
+                ("a program that doesn't speak HTTP", &new, "hello\r\n"),
+                ("an older backend", &old, ""),
+                ("an older backend, a web server that answers 404", &old, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            ] {
+                println!("{what}");
+                docker::run(&dk, &["rm", "-f", CONTAINER], SHORT);
+                // Docker picks the ports in turn, so one of the next ones.
+                let base = if (32768..60000).contains(&next) { next } else { 32768 };
+                let (held, got, stop) = squat(if answer.is_empty() { 0..0 } else { base + 1..base + 60 }, answer);
+                let r = start(image);
+                stop.store(true, Ordering::SeqCst);
+                let b = r.unwrap();
+                assert_eq!(b.old, image == &old);
+                assert!(!held.contains(&b.port), "{} is held", b.port);
+                opens(&b);
+                let sent: Vec<String> = got.try_iter().collect();
+                println!("  the other program was asked {} times", sent.len());
+                assert_eq!(sent.is_empty(), answer.is_empty(), "Docker's pick was among the held ports");
+                assert!(sent.iter().all(|s| !s.contains(&b.token) && !s.to_lowercase().contains("x-pierside-token")), "{sent:?}");
+                if b.port < 49152 {
+                    next = b.port;
+                }
+            }
+        }));
+        clean();
+        if let Err(e) = ran {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    #[test]
+    fn the_window_never_goes_to_localhost() {
+        let url = |a: &str| window_url(32768, a);
+        assert_eq!(url("http://localhost:32768/app/?ticket=aB-_9").as_deref(), Some("http://127.0.0.1:32768/app/?ticket=aB-_9"));
+        assert_eq!(url("http://evil.example:1/?ticket=x#y").as_deref(), Some("http://127.0.0.1:32768/app/?ticket=x"));
+        for bad in ["", "http://localhost/app/", "x?ticket=", "x?ticket=a/b", "x?ticket=a%20b"] {
+            assert_eq!(url(bad), None, "{bad}");
+        }
     }
 
     #[test]

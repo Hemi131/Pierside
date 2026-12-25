@@ -65,7 +65,7 @@ export function CommandPalette({
     loadCommands()
       .then(setList)
       .catch((e) => {
-        setList((l) => l ?? []);
+        // The list stays unknown: saving one command then would delete all the others.
         toast("error", `Can't load your commands: ${(e as Error).message}`);
       });
   }, [open, toast]);
@@ -101,8 +101,9 @@ export function CommandPalette({
     }
   };
 
-  const save = async (next: PaletteCommand[]) => {
+  const save = async (change: (all: PaletteCommand[]) => PaletteCommand[]) => {
     try {
+      const next = change(list ?? (await loadCommands()));
       setList(await saveCommands(next));
       return true;
     } catch (e) {
@@ -196,15 +197,14 @@ export function CommandPalette({
           target={target}
           onClose={() => setEditing(null)}
           onSave={async (c) => {
-            const all = list ?? [];
-            const ok = await save(c.id ? all.map((x) => (x.id === c.id ? c : x)) : [...all, c]);
+            const ok = await save((all) => (c.id ? all.map((x) => (x.id === c.id ? c : x)) : [...all, c]));
             if (ok) setEditing(null);
           }}
           onDelete={
             editing.id
               ? async () => {
                   if (!(await confirm({ title: "Delete command?", message: `"${editing.label}" is removed from your commands.`, confirmLabel: "Delete", destructive: true }))) return;
-                  if (await save((list ?? []).filter((x) => x.id !== editing.id))) setEditing(null);
+                  if (await save((all) => all.filter((x) => x.id !== editing.id))) setEditing(null);
                 }
               : undefined
           }

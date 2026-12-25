@@ -6,7 +6,6 @@ see the same commands on every engine. The UI matches the scopes and types the c
 open shell; nothing is run here, and the MCP server doesn't see this list.
 """
 
-import json
 import logging
 import os
 import uuid
@@ -16,7 +15,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.services.engines import DATA_DIR
-from app.services.store import write_json
+from app.services.store import read_json, write_json
 
 router = APIRouter(prefix="/commands", tags=["commands"])
 log = logging.getLogger("pierside.commands")
@@ -43,15 +42,7 @@ class Command(BaseModel):
 
 
 def _read() -> list[dict]:
-    try:
-        with open(COMMANDS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, list) else []
-    except FileNotFoundError:
-        return []
-    except Exception as e:
-        log.warning("cannot read %s: %s", COMMANDS_FILE, e)
-        return []
+    return read_json(COMMANDS_FILE, list, [])
 
 
 @router.get("")

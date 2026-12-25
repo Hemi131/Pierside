@@ -103,7 +103,7 @@ export function ContainersView() {
       ),
     [all, showSystem, showExtension, showSwarmHistory, onlyRunning, search],
   );
-  const rows = useMemo(() => buildRows(visible, sort, stats), [visible, sort, stats]);
+  const rows = useMemo(() => buildRows(visible, sort, stats, all), [visible, sort, stats, all]);
   const downProjects = useMemo(() => {
     if (onlyRunning) return [];
     const q = search.trim().toLowerCase();

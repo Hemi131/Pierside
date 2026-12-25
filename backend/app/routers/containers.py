@@ -29,8 +29,8 @@ async def inspect_container(cid: str):
 
 
 @router.get("/{cid}/run-command")
-async def run_command(cid: str):
-    return {"command": await docker_run_command(cid)}
+async def run_command(cid: str, shell: Literal["sh", "powershell"] = "sh"):
+    return {"command": await docker_run_command(cid, shell=shell)}
 
 
 @router.get("/{cid}/edit")
@@ -49,6 +49,13 @@ async def layer_changes(cid: str):
     info = await query_json(f"containers/{cid}/json")
     found = await query_json(f"containers/{info['Id']}/changes")
     return containeredit.layer_changes(info, found)
+
+
+@router.get("/{cid}/sharers")
+async def network_sharers(cid: str):
+    """Containers that use this one's network, PID or IPC namespace: a recreate must recreate them too."""
+    info = await query_json(f"containers/{cid}/json")
+    return {"sharers": [{k: s[k] for k in ("name", "running", "how", "why")} for s in await containeredit.sharers(get_docker(), info["Id"])]}
 
 
 class RenameBody(BaseModel):
@@ -86,7 +93,7 @@ def _snapshot_http(e: snapshot.SnapshotError) -> HTTPException:
 
 
 def _fs_http(e: fsbrowse.FsError) -> HTTPException:
-    return HTTPException(e.status, str(e))
+    return HTTPException(e.status, getattr(e, "detail", str(e)))
 
 
 def _no_shell(e: Exception) -> bool:
@@ -99,9 +106,9 @@ def _no_shell(e: Exception) -> bool:
     return False
 
 
-async def _fs_call(cid: str, coro_fn, written=None):
+async def _fs_call(cid: str, coro_fn, written: str | None = None):
     """Run a Files action. A stopped container is read through its snapshot, and a change (`written`:
-    the changed path from the action's result) is made there and copied into the container
+    the path it changes) is made there and copied into the container
     (services/snapshot.py). A running container without a shell is routed through the debug helper
     (services/debughelper.py) and the action is tried once more there; nothing of an upload's body has
     been read by then (the first exec is the probe)."""
@@ -149,10 +156,6 @@ def _via(cid: str, result: dict) -> dict:
     return result
 
 
-def _path_of(result) -> str:
-    return result if isinstance(result, str) else result["path"]
-
-
 @router.get("/{cid}/files")
 async def container_files(cid: str, path: str = "/"):
     return _via(cid, await _fs_call(cid, lambda: fsbrowse.list_dir(cid, "/", path)))
@@ -186,18 +189,19 @@ async def container_upload(cid: str, request: Request, path: str, name: str):
     size = request.headers.get("content-length")
     if not size or not size.isdigit():
         raise HTTPException(411, "Content-Length is required")
-    target = await _fs_call(cid, lambda: fswrite.upload(cid, path, name, int(size), request.stream()), _path_of)
+    target = await _fs_call(cid, lambda: fswrite.upload(cid, path, name, int(size), request.stream()), posixpath.join(path, name.strip()))
     return {"path": target}
 
 
 class SaveFile(BaseModel):
     path: str
     content: str
+    version: str | None = None  # as the preview gave it, "new" for a file made here: refused (409 `changed`) if it isn't that any more
 
 
 @router.put("/{cid}/file")
 async def container_save_file(cid: str, body: SaveFile):
-    return await _fs_call(cid, lambda: fswrite.save_text(cid, body.path, body.content), _path_of)
+    return await _fs_call(cid, lambda: fswrite.save_text(cid, body.path, body.content, version=body.version), body.path)
 
 
 class MakeDir(BaseModel):
@@ -206,7 +210,7 @@ class MakeDir(BaseModel):
 
 @router.post("/{cid}/mkdir")
 async def container_mkdir(cid: str, body: MakeDir):
-    return await _fs_call(cid, lambda: fswrite.make_dir(cid, body.path), _path_of)
+    return await _fs_call(cid, lambda: fswrite.make_dir(cid, body.path), body.path)
 
 
 @router.post("/{cid}/delete")
@@ -226,7 +230,7 @@ class Chmod(BaseModel):
 async def container_chmod(cid: str, body: Chmod):
     if body.recursive and _stopped(await _state(cid)):
         raise HTTPException(409, "In a stopped container permissions can be changed one entry at a time. Start it to change a whole folder.")
-    return await _fs_call(cid, lambda: fswrite.chmod(cid, body.path, body.mode, body.recursive), _path_of)
+    return await _fs_call(cid, lambda: fswrite.chmod(cid, body.path, body.mode, body.recursive), body.path)
 
 
 # ---- snapshot shells (services/snapshot.py): their changes, written back into the stopped container ----

@@ -28,6 +28,7 @@ import UploadFileIcon from "@mui/icons-material/UploadFile";
 import { ApiError } from "../api/ddclient";
 import { saveBlob } from "../api/download";
 import { allPrefs, applyPrefs } from "../api/prefs";
+import { dropEdits, mayLeave } from "../api/unsaved";
 import {
   exportSettings,
   fileName,
@@ -35,6 +36,7 @@ import {
   importSettings,
   ImportResult,
   Preview,
+  PreviewItem,
   previewSettings,
   readSettingsFile,
   SECTION_HELP,
@@ -43,6 +45,7 @@ import {
   SettingsFile,
   sourceText,
 } from "../api/settingsTransfer";
+import { MONO } from "../theme";
 import { useFeedback } from "./Feedback";
 
 const MIN_PASSWORD = 8;
@@ -207,6 +210,74 @@ export function SettingsExportDialog({ open, onClose }: { open: boolean; onClose
   );
 }
 
+/** What a section brings, to read before importing: far-reaching rights always, the rest behind Show. */
+function SectionItems({ items }: { items: PreviewItem[] }) {
+  const [open, setOpen] = useState(false);
+  const risky = items.filter((i) => i.warnings?.length);
+  if (!items.length) return null;
+  return (
+    <>
+      {risky.map((i, n) => (
+        <Alert key={n} severity="warning" sx={{ mt: 0.75 }}>
+          <b>{i.label}</b> {i.warnings!.join("; ")}. Import it only if you know where this file comes from.
+        </Alert>
+      ))}
+      <Button size="small" onClick={() => setOpen((o) => !o)} aria-expanded={open} sx={{ mt: 0.5, ml: -0.5 }}>
+        {open ? "Hide" : "Show"} {items.length === 1 ? "it" : `all ${items.length}`}
+      </Button>
+      {open && (
+        <Box sx={{ maxHeight: 320, overflow: "auto", border: 1, borderColor: "divider", borderRadius: 1, px: 1.5, py: 1, mb: 1 }}>
+          {items.map((i, n) => (
+            <Box key={n} sx={{ "& + &": { mt: 1.25 } }}>
+              <Typography variant="body2" sx={{ fontWeight: 600, wordBreak: "break-word" }}>
+                {i.label}
+              </Typography>
+              {i.text !== undefined && (
+                <Typography sx={{ fontFamily: MONO, fontSize: 12, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{i.text}</Typography>
+              )}
+              {i.lines.map((l, k) => (
+                <Typography key={k} variant="body2" color="text.secondary" sx={{ wordBreak: "break-word" }}>
+                  {l}
+                </Typography>
+              ))}
+            </Box>
+          ))}
+        </Box>
+      )}
+    </>
+  );
+}
+
+/** Where the engines the import adds lead: with a box to tick when nothing in the file proves it. */
+function Addresses({ preview, checked, setChecked, disabled }: { preview: Preview; checked: boolean; setChecked: (on: boolean) => void; disabled: boolean }) {
+  const list = preview.engines
+    .filter((e) => e.address)
+    .map((e) => (
+      <Box key={e.id} sx={{ mt: 0.75 }}>
+        <Typography variant="body2">{e.toName ?? e.name}</Typography>
+        <Typography variant="body2" sx={{ fontFamily: MONO, fontSize: 12, wordBreak: "break-all" }}>
+          {e.address}
+          <br />
+          {e.fingerprint === "?" ? "host key can't be read" : e.fingerprint}
+        </Typography>
+      </Box>
+    ));
+  if (!list.length) return null;
+  if (!preview.checkAddresses) return <Box sx={{ mb: 1 }}>{list}</Box>;
+  return (
+    <Alert severity="warning" sx={{ mt: 0.75, mb: 1 }}>
+      Nothing proves that these are the addresses that were exported. You will sign in there, so compare them with what you know of your servers
+      {preview.secrets === "locked" ? ", or unlock the file with its password" : ""}.{list}
+      <FormControlLabel
+        sx={{ display: "flex", mt: 0.5 }}
+        disabled={disabled}
+        control={<Checkbox size="small" checked={checked} onChange={(e) => setChecked(e.target.checked)} />}
+        label="I checked these addresses and fingerprints"
+      />
+    </Alert>
+  );
+}
+
 function EnginesMap({ preview, importingEngines }: { preview: Preview; importingEngines: boolean }) {
   const rows = preview.engines.filter((e) => e.how !== "local");
   if (!rows.length) return null;
@@ -241,6 +312,7 @@ export function SettingsImportDialog({ open, onClose }: { open: boolean; onClose
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ImportResult | null>(null);
+  const [checked, setChecked] = useState(false); // the addresses shown
 
   useEffect(() => {
     if (!open) return;
@@ -252,6 +324,7 @@ export function SettingsImportDialog({ open, onClose }: { open: boolean; onClose
     setPasswordError(null);
     setError(null);
     setResult(null);
+    setChecked(false);
   }, [open]);
 
   const load = async (f: File | undefined) => {
@@ -261,6 +334,7 @@ export function SettingsImportDialog({ open, onClose }: { open: boolean; onClose
     setPreview(null);
     setUnlocked(null);
     setPassword("");
+    setChecked(false);
     try {
       const parsed = await readSettingsFile(f);
       const p = await previewSettings(parsed, null, null);
@@ -328,7 +402,7 @@ export function SettingsImportDialog({ open, onClose }: { open: boolean; onClose
     try {
       const sections = [...chosen];
       const keys = preview.sections.filter((s) => chosen.has(s.id)).flatMap((s) => s.conflicts.map((c) => c.key)).filter((k) => replace.has(k));
-      const r = await importSettings(file, unlocked, sections, keys);
+      const r = await importSettings(file, unlocked, sections, keys, checked);
       if (r.viewPrefs) await applyPrefs(r.viewPrefs);
       setResult(r);
     } catch (e) {
@@ -338,15 +412,17 @@ export function SettingsImportDialog({ open, onClose }: { open: boolean; onClose
     }
   };
 
-  const finish = () => {
-    if (result) window.location.reload(); // every view reads the imported settings afresh
-    else onClose();
+  const finish = async () => {
+    if (!result || !(await mayLeave())) return onClose();
+    dropEdits();
+    window.location.reload(); // every view reads the imported settings afresh
   };
 
+  const mustCheck = !!preview?.checkAddresses && chosen.has("sshEngines");
   const sshInFile = preview?.sections.some((s) => s.id === "sshEngines" && s.count > 0);
 
   return (
-    <Dialog open={open} onClose={busy ? undefined : finish} maxWidth="sm" fullWidth>
+    <Dialog open={open} onClose={busy ? undefined : () => void finish()} maxWidth="sm" fullWidth>
       <DialogTitle>Import settings</DialogTitle>
       <DialogContent>
         {result ? (
@@ -393,6 +469,16 @@ export function SettingsImportDialog({ open, onClose }: { open: boolean; onClose
                     {n}
                   </Typography>
                 ))}
+                {preview.hidden && (
+                  <Alert severity="warning" sx={{ mt: 2 }}>
+                    This file has characters you couldn&apos;t see. They are written out below, for example as \u202e or [600 spaces].
+                  </Alert>
+                )}
+                {preview.changed && (
+                  <Alert severity="warning" sx={{ mt: 2 }}>
+                    This file was changed after it was exported. The servers its keys and passwords belong to are unchanged; look closely at everything else, or export again.
+                  </Alert>
+                )}
                 {preview.secrets !== "none" && (
                   <Box sx={{ mt: 2 }}>
                     {preview.secrets === "unlocked" ? (
@@ -432,13 +518,19 @@ export function SettingsImportDialog({ open, onClose }: { open: boolean; onClose
                         control={<Checkbox size="small" checked={chosen.has(s.id)} onChange={(e) => toggle(s.id, e.target.checked)} sx={{ mt: -0.25 }} />}
                         label={<SectionLabel label={s.label} count={s.id === "general" ? null : s.count} help={SECTION_HELP[s.id]} />}
                       />
-                      {chosen.has(s.id) && (s.notes.length > 0 || s.conflicts.length > 0) && (
+                      {s.id === "sshEngines" && chosen.has(s.id) && (
+                        <Box sx={{ ml: 4 }}>
+                          <Addresses preview={preview} checked={checked} setChecked={setChecked} disabled={busy} />
+                        </Box>
+                      )}
+                      {chosen.has(s.id) && (s.notes.length > 0 || s.conflicts.length > 0 || s.items.length > 0) && (
                         <Box sx={{ ml: 4 }}>
                           {s.notes.map((n) => (
                             <Typography key={n} variant="body2" color="text.secondary">
                               {n}
                             </Typography>
                           ))}
+                          <SectionItems items={s.items} />
                           {s.conflicts.map((c) => (
                             <Stack key={c.key} direction="row" spacing={1} alignItems="center" sx={{ mt: 0.75 }}>
                               <Box sx={{ flex: 1, minWidth: 0 }}>
@@ -446,6 +538,11 @@ export function SettingsImportDialog({ open, onClose }: { open: boolean; onClose
                                 <Typography variant="body2" color="text.secondary">
                                   {c.detail}
                                 </Typography>
+                                {c.gains && (
+                                  <Typography variant="body2" color="warning.main" sx={{ wordBreak: "break-word" }}>
+                                    {c.gains}
+                                  </Typography>
+                                )}
                               </Box>
                               <ToggleButtonGroup size="small" exclusive value={replace.has(c.key) ? "replace" : "skip"} onChange={(_, v) => v && setChoice(c.key, v)} disabled={busy}>
                                 <ToggleButton value="skip" sx={{ px: 1.25, py: 0.125, textTransform: "none" }}>
@@ -475,7 +572,7 @@ export function SettingsImportDialog({ open, onClose }: { open: boolean; onClose
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2 }}>
         {result ? (
-          <Button variant="contained" onClick={finish}>
+          <Button variant="contained" onClick={() => void finish()}>
             Close and reload
           </Button>
         ) : (
@@ -485,7 +582,7 @@ export function SettingsImportDialog({ open, onClose }: { open: boolean; onClose
             </Button>
             <Box sx={{ flex: 1 }} />
             {busy && preview && <CircularProgress size={18} />}
-            <Button variant="contained" onClick={() => void run()} disabled={busy || !preview || chosen.size === 0}>
+            <Button variant="contained" onClick={() => void run()} disabled={busy || !preview || chosen.size === 0 || (mustCheck && !checked)}>
               {preview?.secrets === "locked" && chosen.has("sshEngines") && sshInFile ? "Import without keys" : "Import"}
             </Button>
           </>

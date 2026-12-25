@@ -65,11 +65,21 @@ export function anchorOf(q: Question, calls: readonly Call[]): string | null {
   }
 }
 
+/** Lines and characters of a question's text the band still shows whole (an older Pierside cuts at 500). */
+const MAX_LINES = 4
+const CUT_CHARS = 500
+
+/** The text is too long to be read whole here, so it can't be allowed here either. */
+export function tooLong(q: Question): boolean {
+  return q.kind === 'call' && (Boolean(q.long) || q.detail.length >= CUT_CHARS || q.detail.split('\n').length > MAX_LINES)
+}
+
 export type Answer = { decision: string; label: string; allows: boolean }
 
 /**
  * The answers the band offers. Only short-lived ones: lasting trust (day … always), "Add to
- * connection", scripts and change plans are answered in Pierside. Deny comes first.
+ * connection", scripts and change plans are answered in Pierside, and so is allowing a call too long
+ * to be read here. Deny comes first.
  */
 export function answersFor(q: Question): Answer[] {
   switch (q.kind) {
@@ -81,8 +91,8 @@ export function answersFor(q: Question): Answer[] {
     case 'call':
       return [
         { decision: 'deny', label: 'Deny', allows: false },
-        { decision: 'allow', label: 'Allow', allows: true },
-        ...(q.kindOption ? [{ decision: 'allow_kind', label: 'Allow all of this kind', allows: true }] : []),
+        ...(tooLong(q) ? [] : [{ decision: 'allow', label: 'Allow', allows: true }]),
+        ...(q.kindOption && !tooLong(q) ? [{ decision: 'allow_kind', label: 'Allow all of this kind', allows: true }] : []),
       ]
     case 'access':
       return [

@@ -7,6 +7,7 @@ when they don't run as root: the server-files feature then retries through a hel
 """
 
 import asyncio
+import hashlib
 import posixpath
 import re
 import secrets
@@ -74,6 +75,9 @@ async def _exec(cid: str, cmd: list[str], user: str = "", stdin: bytes | AsyncIt
     return await exec_with(get_docker(), cid, cmd, user=user, stdin=stdin)
 
 
+MAX_OUTPUT = 32 * 1024 * 1024  # a listing, a preview, a search: far more than any of them needs
+
+
 async def exec_with(docker: aiodocker.Docker, cid: str, cmd: list[str], user: str = "", stdin: bytes | AsyncIterator[bytes] | None = None, env: list[str] | None = None) -> tuple[int | None, bytes, bytes]:
     """`_exec` on a given engine, never routed (see _exec). `env`: added to the exec's environment."""
     c = docker.containers.container(cid)
@@ -91,8 +95,11 @@ async def exec_with(docker: aiodocker.Docker, cid: str, cmd: list[str], user: st
                 err += msg.data
             else:
                 out += msg.data
+            if len(out) + len(err) > MAX_OUTPUT:  # the container's own sh or stat, printing without end
+                failed = FsError(f"The command in the container sent more than {MAX_OUTPUT // (1024 * 1024)} MB, so Pierside stopped reading. Its shell may not be a real one.", 502)
     if failed is not None:
-        await exit_code(exe, 10)
+        if stdin is not None:
+            await exit_code(exe, 10)
         raise failed
     return await exit_code(exe, EXIT_WAIT_S), bytes(out), bytes(err)
 
@@ -211,46 +218,50 @@ _TYPES = {
 }
 
 
+# %F type | %s size | %Y mtime | %A mode | %U user | %G group | %n name (last, so it may contain SEP)
+_FORMAT = SEP.join(["%F", "%s", "%Y", "%A", "%U", "%G", "%n"])
+_SEP = SEP.encode()
+
+
+def _record_end() -> str:
+    """What ends each record of one listing, before its line break: a name may hold line breaks itself, and
+    whoever can write in the folder could make one that reads as another file's record. New per call."""
+    return "@@" + secrets.token_hex(8)
+
+
+def _name(raw: bytes) -> tuple[str, bool]:
+    """A path as text, and whether that text can name the file in a request. Docker's API and JSON carry only
+    UTF-8, so a name in another encoding (Latin-1 from an old server or zip) is shown with its bytes escaped
+    (`caf\\xe9.txt`) and can't be opened or changed."""
+    try:
+        return raw.decode("utf-8"), True
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", "backslashreplace"), False
+
+
 async def list_dir(cid: str | None, root: str, path: str, run: Runner | None = None) -> dict:
     full = confine(root, path)
-    # %F type | %s size | %Y mtime | %A mode | %U user | %G group | %n name (last: may contain SEP-free '|')
-    fmt = SEP.join(["%F", "%s", "%Y", "%A", "%U", "%G", "%n"])
+    end = _record_end()
     # "$P/" (trailing slash) makes find follow the start path when it is a symlink to a directory.
     script = (
         'P="$1"; [ -d "$P" ] || ' + _MISSING_OR_DENIED + '; [ -r "$P" ] && [ -x "$P" ] || { echo "permission denied" >&2; exit 3; }; '
         + _NEED_FIND_STAT
         + 'find "$P/" -mindepth 1 -maxdepth 1 -exec stat -c "$2" {} + 2>/dev/null; '
         # For symlinks, report whether the target is a directory (so the UI can navigate into it).
-        'find "$P/" -mindepth 1 -maxdepth 1 -type l -exec sh -c \'for l; do [ -d "$l" ] && echo "@@LINKDIR@@$l"; done\' _ {} + 2>/dev/null; true'
+        'find "$P/" -mindepth 1 -maxdepth 1 -type l -exec sh -c \'for l; do [ -d "$l" ] && printf "@@LINKDIR@@%s%s\\n" "$l" "$0"; done\' "$4" {} + 2>/dev/null; true'
     )
     runner = run or (lambda cmd: _exec(cid, cmd))
-    out = await run_script(runner, script, full, fmt, "not a directory", path=path, missing="not a directory", what="Listing the folder")
-    entries = []
+    out = await run_script(runner, script, full, _FORMAT + end, "not a directory", end, path=path, missing="not a directory", what="Listing the folder")
+    found = []  # (its path as printed, the entry)
     link_dirs = set()
-    for line in out.decode(errors="replace").splitlines():
-        if line.startswith("@@LINKDIR@@"):
-            link_dirs.add(posixpath.normpath(line[len("@@LINKDIR@@") :]))
-            continue
-        parts = line.split(SEP, 6)
-        if len(parts) != 7:
-            continue
-        ftype, size, mtime, mode, user, group, name = parts
-        name = posixpath.normpath(name)
-        entries.append(
-            {
-                "name": posixpath.basename(name),
-                "path": "/" + posixpath.relpath(name, root) if name != root else "/",
-                "type": _TYPES.get(ftype, "other"),
-                "size": int(size) if size.isdigit() else None,
-                "mtime": int(mtime) if mtime.isdigit() else None,
-                "mode": mode,
-                "owner": f"{user}:{group}",
-                "_full": name,
-            }
-        )
-    for e in entries:
-        e["linkToDir"] = e["type"] == "link" and e.pop("_full") in link_dirs
-        e.pop("_full", None)
+    for record in out.split(end.encode() + b"\n"):
+        if record.startswith(b"@@LINKDIR@@"):
+            link_dirs.add(posixpath.normpath(record[len(b"@@LINKDIR@@") :]))
+        elif e := _entry(record, root):
+            found.append((posixpath.normpath(record.split(_SEP, 6)[6]), e))
+    for name, e in found:
+        e["linkToDir"] = e["type"] == "link" and name in link_dirs
+    entries = [e for _, e in found]
     if cid is not None and full == "/" and _snapshot_routed(cid):  # Pierside's tools in the snapshot
         entries = [e for e in entries if e["name"] != ".pierside"]
     entries.sort(key=lambda e: (not (e["type"] == "dir" or e["linkToDir"]), e["name"].lower()))
@@ -269,14 +280,15 @@ SEARCH_SECONDS = 20  # where the system has `timeout`; the search is stopped the
 _GLOB = str.maketrans({"\\": "\\\\", "*": "\\*", "?": "\\?", "[": "\\["})
 
 
-def _entry(line: str, root: str) -> dict | None:
-    """One line of `stat -c` output in list_dir's format as an entry (path relative to root)."""
-    parts = line.split(SEP, 6)
+def _entry(record: bytes, root: str) -> dict | None:
+    """One record of `stat -c` output (_FORMAT) as an entry (path relative to root). `unusable`: see _name."""
+    parts = record.split(_SEP, 6)
     if len(parts) != 7:
         return None
-    ftype, size, mtime, mode, user, group, name = parts
-    name = posixpath.normpath(name)
+    ftype, size, mtime, mode, user, group = (p.decode("utf-8", "backslashreplace") for p in parts[:6])
+    name, usable = _name(posixpath.normpath(parts[6]))
     return {
+        **({} if usable else {"unusable": True}),
         "name": posixpath.basename(name),
         "path": "/" + posixpath.relpath(name, root) if name != root else "/",
         "type": _TYPES.get(ftype, "other"),
@@ -293,6 +305,8 @@ async def search_names(cid: str | None, root: str, path: str, query: str, run: R
     Never looks into /proc, /sys or /dev, doesn't follow symbolic links, and leaves out what the
     user running it may not read ("skipped" says that happened)."""
     full = confine(root, path)
+    if "\n" in full:  # find's output is read by lines
+        raise FsError("Folders with a line break in their name can't be searched")
     query = query.strip()
     if len(query) < 2 or len(query) > 100 or "/" in query or "\0" in query:
         raise FsError("Type at least two characters of the name (without /)")
@@ -305,32 +319,44 @@ async def search_names(cid: str | None, root: str, path: str, query: str, run: R
         + 'T=""; command -v timeout >/dev/null 2>&1 && T="timeout $4"; '
         # From "/" find prints "//proc", hence both spellings. Its complaints come along on the same
         # stream (they start with "find:", paths with "/"), which tells us when folders were skipped.
-        '{ $T find "$P/" -mindepth 1 \\( -path /proc -o -path /sys -o -path /dev -o -path //proc -o -path //sys -o -path //dev \\) -prune -o -iname "$2" -print 2>&1; '
+        # Names with a line break are left out: their second line would read as another path.
+        '{ $T find "$P/" -mindepth 1 \\( -path /proc -o -path /sys -o -path /dev -o -path //proc -o -path //sys -o -path //dev -o -name "$6" \\) -prune -o -iname "$2" -print 2>&1; '
         'echo "@@EXIT@@$?"; } | head -n "$5"; true'
     )
     pattern = "*" + query.translate(_GLOB) + "*"
     out = await run_script(
-        runner, script, full, pattern, "not a directory", str(SEARCH_SECONDS), str(SEARCH_LIMIT + 3), path=path, missing="not a directory", what="Searching"
+        runner, script, full, pattern, "not a directory", str(SEARCH_SECONDS), str(SEARCH_LIMIT + 3), "*\n*", path=path, missing="not a directory", what="Searching"
     )
     found, timed_out, skipped, finished = [], False, False, False
-    for line in out.decode(errors="replace").splitlines():
-        if line.startswith("@@EXIT@@"):
+    for line in out.split(b"\n"):
+        if line.startswith(b"@@EXIT@@"):
             finished = True
-            timed_out = line[len("@@EXIT@@") :].strip() in ("124", "143", "137")
-        elif not line.startswith("/"):
-            skipped = skipped or "Permission denied" in line
+            timed_out = line[len(b"@@EXIT@@") :].strip() in (b"124", b"143", b"137")
+        elif not line.startswith(b"/"):
+            skipped = skipped or b"Permission denied" in line
         else:
-            found.append(posixpath.normpath("/" + line.lstrip("/")))
+            found.append(posixpath.normpath(b"/" + line.lstrip(b"/")))
     truncated = len(found) > SEARCH_LIMIT or not finished
     found = found[:SEARCH_LIMIT]
     entries: list[dict] = []
-    fmt = SEP.join(["%F", "%s", "%Y", "%A", "%U", "%G", "%n"])
-    for i in range(0, len(found), 100):
-        _code, stat_out, _err = await runner(["stat", "-c", fmt, "--", *found[i : i + 100]])
-        entries += [e for e in (_entry(line, root) for line in stat_out.decode(errors="replace").splitlines()) if e]
+    usable: list[str] = []
+    for raw in found:
+        name, ok = _name(raw)
+        if ok:
+            usable.append(name)
+        elif e := _entry(_SEP * 6 + raw, root):  # `stat` can't be given this name: listed without its details
+            entries.append({**e, "owner": ""})
+    end = _record_end()
+    for i in range(0, len(usable), 100):
+        _code, stat_out, _err = await runner(["stat", "-c", _FORMAT + end, "--", *usable[i : i + 100]])
+        entries += [e for e in (_entry(record, root) for record in stat_out.split(end.encode() + b"\n")) if e]
     rel = "/" + posixpath.relpath(full, root) if full != root else "/"
     entries.sort(key=lambda e: (e["path"].count("/"), e["path"].lower()))
     return {"path": rel, "query": query, "entries": entries, "truncated": truncated, "timedOut": timed_out, "skipped": skipped}
+
+
+def version_of(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 async def read_preview(cid: str | None, root: str, path: str, run: Runner | None = None) -> dict:
@@ -354,7 +380,9 @@ async def read_preview(cid: str | None, root: str, path: str, run: Runner | None
                 text = data[: e.start].decode("utf-8")
             else:
                 binary = True
-    return {"path": path, "size": size, "truncated": truncated, "binary": binary, "content": text}
+    # What a save must still find there (fswrite.check_version); none for what the editor can't take whole.
+    version = version_of(data) if text is not None and not truncated else None
+    return {"path": path, "size": size, "truncated": truncated, "binary": binary, "content": text, "version": version}
 
 
 async def file_size(cid: str, root: str, path: str, run: Runner | None = None) -> int:

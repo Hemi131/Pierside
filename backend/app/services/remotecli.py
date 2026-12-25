@@ -42,9 +42,9 @@ def docker_command(args: list[str], cwd: str = "") -> str:
     return command
 
 
-async def _run(job: dict, command: str, record: Callable[[dict], None] | None) -> None:
+async def _run(job: dict, tunnel, command: str, record: Callable[[dict], None] | None) -> None:
     try:
-        conn = await engines.tunnel._connection()  # the active SSH engine's connection
+        conn = await tunnel._connection()
         proc = await conn.create_process(command, encoding="utf-8", errors="replace")
         job["proc"] = proc
 
@@ -104,12 +104,13 @@ async def output(command: str, timeout: float = 60.0, max_lines: int = 20000) ->
 
 
 def start(command: str, record: Callable[[dict], None] | None = None, **fields) -> str:
-    """Starts `command` (from docker_command) on the active SSH engine; `fields` are kept on the job for `record`."""
+    """Starts `command` (from docker_command) on the active SSH engine; `fields` are kept on the job for `record`.
+    The server is the one active now, which `command` was made for, also if another one is by the task's first step."""
     _prune()
     jid = secrets.token_hex(6)
     job = {**fields, "id": jid, "state": "running", "code": None, "lines": [], "offset": 0, "finished": 0.0, "command": command, "engine": engines.active_id}
     _jobs[jid] = job
-    job["task"] = asyncio.create_task(_run(job, command, record), name=f"remotecli-{jid}")
+    job["task"] = asyncio.create_task(_run(job, engines.tunnel, command, record), name=f"remotecli-{jid}")
     return jid
 
 

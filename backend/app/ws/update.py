@@ -20,7 +20,7 @@ from app.services.docker_client import get_docker
 from app.services.engines import engines
 from app.services.forwards import forwards
 from app.services.notifications import notifications
-from app.services.recreate import SWARM_TASK_LABEL, RecreateError, recreate
+from app.services.recreate import SWARM_TASK_LABEL, RecreateError, auto_removed, recreate, start
 from app.ws.common import accept_authorized
 from app.ws.logs import run_until_disconnect
 from app.ws.pull import PullError, pull_with_progress
@@ -48,15 +48,15 @@ def refusal(info: dict) -> str | None:
         return "This container was created from an image id, not a name with a tag."
     if ref.digest:
         return "This container's image is pinned by its digest."
-    return None
+    return auto_removed(info)  # before the pull, not after it
 
 
-def _record(engine_id: str, name: str, ref: str, new_id: str | None, error: str | None) -> None:
+def _record(engine_id: str, name: str, ref: str, new_id: str | None, error: str | None, note: str = "") -> None:
     link = {"route": ["containers", new_id] if new_id else ["containers"], "engineId": engine_id, "name": name}
     if error:
         notifications.add("job", "error", "Update failed", f"{name}: {error}", engine_id=engine_id, link=link, read=True)
     elif new_id:
-        notifications.add("job", "success", "Container updated", f"{name} was recreated from the newest {ref}.", engine_id=engine_id, link=link, read=True)
+        notifications.add("job", "success", "Container updated", f"{name} was recreated from the newest {ref}.{note}", engine_id=engine_id, link=link, read=True)
 
 
 @router.websocket("/ws/containers/update")
@@ -80,18 +80,8 @@ async def ws_update(ws: WebSocket):
     name = info["Name"].lstrip("/")
     ref = info["Config"]["Image"]
 
-    async def replace() -> str:
-        try:
-            new_id = await recreate(docker, info, on_created=lambda old, new: forwards.retarget(engine_id, old, new))
-        except (RecreateError, aiodocker.DockerError) as e:
-            message = str(e) if isinstance(e, RecreateError) else str(e.message)
-            _record(engine_id, name, ref, None, message)
-            raise
-        _record(engine_id, name, ref, new_id, None)
-        imageupdates.recreated(engine_id, ref)
-        return new_id
-
     async def run():
+        nonlocal info, name
         try:
             await pull_with_progress(ref, ws.send_json, docker=docker, engine_id=engine_id)
         except PullError as e:
@@ -102,20 +92,41 @@ async def ws_update(ws: WebSocket):
             tag_image = await docker._query_json(f"images/{ref}/json")
         except aiodocker.DockerError:
             tag_image = {}
+        # As it is now: it can have been renamed, edited or deleted while the image was pulled.
+        problem = None
+        try:
+            info = await docker._query_json(f"containers/{info['Id']}/json")
+            name = info["Name"].lstrip("/")
+            problem = refusal(info) or (f"it was changed to {info['Config']['Image']} while {ref} was pulled" if info["Config"]["Image"] != ref else None)
+        except aiodocker.DockerError as e:
+            problem = "the container was deleted while the image was pulled" if e.status == 404 else str(e.message)
+        if problem:
+            _record(engine_id, name, ref, None, problem)
+            await ws.send_json({"type": "error", "message": f"{name} wasn't recreated: {problem}"})
+            return
         if tag_image.get("Id") == info.get("Image"):
             await ws.send_json({"type": "done", "id": None, "message": f"{name} already runs the newest {ref}; nothing was recreated."})
             imageupdates.recreated(engine_id, ref)
             return
         await ws.send_json({"type": "recreating"})
-        # Once started, the replacement goes on to the end even if the dialog is closed.
-        task = asyncio.ensure_future(replace())
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # read even when nobody waits any more
+
+        async def replace(own: aiodocker.Docker):
+            try:
+                done = await recreate(own, info, on_created=lambda old, new: forwards.retarget(engine_id, old, new), engine=engine_id)
+            except RecreateError as e:
+                _record(engine_id, name, ref, None, str(e))
+                raise
+            _record(engine_id, name, ref, done.id, None, done.note())
+            imageupdates.recreated(engine_id, ref)
+            return done
+
+        # Once started, the replacement goes on to the end, also when the dialog is closed or the engine switched.
         try:
-            new_id = await asyncio.shield(task)
-        except (RecreateError, aiodocker.DockerError) as e:
-            await ws.send_json({"type": "error", "message": str(e) if isinstance(e, RecreateError) else str(e.message)})
+            done = await asyncio.shield(start(engine_id, info["Id"], replace))
+        except RecreateError as e:
+            await ws.send_json({"type": "error", "message": str(e)})
             return
-        await ws.send_json({"type": "done", "id": new_id, "message": f"{name} was recreated from the newest {ref}."})
+        await ws.send_json({"type": "done", "id": done.id, "message": f"{name} was recreated from the newest {ref}.{done.note()}"})
         await asyncio.sleep(0.2)
 
     try:

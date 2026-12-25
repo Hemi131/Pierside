@@ -1,9 +1,11 @@
 """Disk usage (docker system df) per category, with one-click cleanup per category."""
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Literal
 
+import aiodocker
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
@@ -219,16 +221,38 @@ def summarise_df(df: dict) -> dict:
     }
 
 
+_STOPPED = ("created", "exited", "dead")
+
+
+async def _prune_containers() -> dict:
+    """The stopped containers, one by one like the engine's prune (unnamed volumes stay), except Pierside's
+    own, extensions' and Kubernetes': the pages hide those, and a stopped extension needs its container."""
+    raw = await query_json("containers/json", params={"all": "1", "size": "1", "filters": json.dumps({"status": list(_STOPPED)})})
+    targets = [c for c in raw if c.get("State") in _STOPPED and not hostenv.is_protected(c.get("Labels"), _name(c))]
+    limit = asyncio.Semaphore(8)
+
+    async def remove(c: dict) -> int | None:
+        async with limit:
+            try:
+                await query_json(f"containers/{c['Id']}", method="DELETE")  # not forced: one started meanwhile stays
+            except aiodocker.DockerError:
+                return None
+        return _size(c.get("SizeRw"))
+
+    sizes = [s for s in await asyncio.gather(*(remove(c) for c in targets)) if s is not None]
+    containers_svc.invalidate()
+    return {"deleted": len(sizes), "spaceReclaimed": sum(sizes)}
+
+
 @router.post("/prune/{kind}")
 async def prune(kind: Literal["containers", "images", "volumes", "buildCache"]):
     if kind == "containers":
-        res = await query_json("containers/prune", method="POST")
-        containers_svc.invalidate()
-        return {"deleted": len(res.get("ContainersDeleted") or []), "spaceReclaimed": res.get("SpaceReclaimed", 0)}
+        return await _prune_containers()
     if kind == "images":
-        res = await query_json("images/prune", method="POST", params={"filters": json.dumps({"dangling": ["false"]})})
-        deleted = [d for d in res.get("ImagesDeleted") or [] if d.get("Deleted")]
-        return {"deleted": len(deleted), "spaceReclaimed": res.get("SpaceReclaimed", 0)}
+        from app.routers.images import prune_images
+
+        res = await prune_images("unused")  # never images of extensions or Kubernetes
+        return {"deleted": len(res["deleted"]), "spaceReclaimed": res["spaceReclaimed"]}
     if kind == "volumes":
         from app.routers.volumes import prune_unused
 

@@ -22,7 +22,6 @@ one notification (key signin:<id>) while it stays signed out.
 """
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -31,11 +30,12 @@ import time
 import aiodocker
 
 from app.services import docker_client
-from app.services.alerts import Alerts, ServerRules, _timestamp, confirm
+from app.services import sshrun
+from app.services.alerts import Alerts, ServerRules, _alert, _timestamp, confirm
 from app.services.engines import DATA_DIR, LOCAL_ID, NeedsSignIn, engines
 from app.services.notifications import notifications
 from app.services.mcp_access import EngineClients
-from app.services.store import write_json
+from app.services.store import read_json, write_json
 
 log = logging.getLogger("pierside.watch")
 
@@ -47,6 +47,9 @@ IDLE_CLOSE_S = 600  # connection of an engine that is neither watched nor looked
 TIMEOUT_S = 20
 SWARM_WATCH_S = 30.0
 SERVER_CHECK_S = 30.0  # server alerts: how often memory / swap / load / disks are looked at
+DF_TRIES = 3  # df without an answer this often: say so, and ask less
+DF_TIMEOUT_S = 40  # DF_COMMAND gives up by itself after 2 x 15 s where the server has `timeout`
+DF_PAUSE_S = 3600
 IMAGE_CHECK_S = 30 * 60  # image update alerts: how often the engine's containers are looked at
 DOWN_AFTER_FAILURES = 2  # failed connection attempts in a row before a watched engine is reported
 STATS_CONCURRENCY = 6
@@ -159,14 +162,7 @@ class Watch:
 
     # ---- settings ----------------------------------------------------------------------------
     def _load(self) -> None:
-        try:
-            with open(SETTINGS_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            return
-        except Exception as e:
-            log.warning("cannot read %s: %s", SETTINGS_FILE, e)
-            return
+        data = read_json(SETTINGS_FILE, dict, {})
         if data.get("interval") in INTERVALS:
             self.interval = data["interval"]
         self.background = [str(x) for x in data.get("background") or []]
@@ -516,6 +512,7 @@ class Watch:
         from app.services.hostperf import SYSTEM_SCRIPT, _sections, new_marker, parse_system, with_marker
 
         rules = ServerRules()
+        df_after, df_failed = 0.0, 0  # disks aren't asked before that moment; tries in a row without an answer
         prev_vm: dict | None = None
         prev_at = 0.0
         while True:
@@ -524,11 +521,9 @@ class Watch:
                 conn = await asyncio.wait_for(self._clients.ssh(engine_id), TIMEOUT_S)
                 # The script on stdin, with its own marker (see hostperf: never in a command line).
                 marker = new_marker()
-                script = with_marker(marker, SYSTEM_SCRIPT + "\nmark df; " + DF_COMMAND)
-                result = await asyncio.wait_for(conn.run("sh -s", input=script, check=False), TIMEOUT_S)
-                out = result.stdout
-                text = out if isinstance(out, str) else (out or b"").decode("utf-8", "replace")
-                sec = _sections(text, marker)
+                script = with_marker(marker, SYSTEM_SCRIPT)
+                _code, out, _err = await sshrun.run(conn, "sh -s", script.encode(), TIMEOUT_S)
+                sec = _sections(out.decode("utf-8", "replace"), marker)
                 system = parse_system(sec)
                 now = time.monotonic()
                 swap_rate = 0.0
@@ -540,8 +535,22 @@ class Watch:
                 memory = {"total": mem.get("MemTotal", 0), "available": mem.get("MemAvailable", mem.get("MemFree", 0))}
                 cpus = len([k for k in system["cpus"] if k != "cpu"])
                 name = next((e["name"] for e in engines.list() if e["id"] == engine_id), engine_id)
-                # parse_df skips the first line (df's header); the section starts with df's own header.
-                for problem in rules.check(name, memory, swap_rate, system["load"][1], cpus, parse_df(sec.get("df", ""))):
+                # The disks on their own: a dead network mount hangs df, and must not cost the other alerts,
+                # nor leave another stuck df on the server with every check.
+                disks: list[dict] = []
+                if now >= df_after:
+                    listing = ""
+                    try:
+                        listing = (await sshrun.run(conn, DF_COMMAND, None, DF_TIMEOUT_S))[1].decode("utf-8", "replace")
+                    except (TimeoutError, sshrun.TooMuch):
+                        pass
+                    disks = parse_df(listing)
+                    df_failed = 0 if listing.strip() else df_failed + 1  # an answer without real disks is one, too
+                    if df_failed >= DF_TRIES:
+                        df_after = now + DF_PAUSE_S
+                    if df_failed == DF_TRIES:
+                        self.emit(engine_id, _alert("server-disk", "warning", name, "", f'Server "{name}": ' "its disks can't be checked: df gives no answer, often because of a network mount that is gone. Pierside tries again every hour and still watches memory and load."))
+                for problem in rules.check(name, memory, swap_rate, system["load"][1], cpus, disks):
                     self.emit(engine_id, problem)
             except asyncio.CancelledError:
                 raise

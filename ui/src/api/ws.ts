@@ -1,5 +1,6 @@
 import { api, sessionToken, standalone } from "./ddclient";
 import { host } from "../host";
+import { pageEngineParam } from "./pageEngine";
 
 interface WsInfo {
   port: number;
@@ -27,12 +28,19 @@ export function getWsInfo(): Promise<WsInfo> {
   return info.promise;
 }
 
+/** Where the backend's TCP port is: 127.0.0.1, never localhost, which a browser tries at [::1] first, where
+ *  the port isn't published and another program could take the token. */
+export const tcpHost = () => (standalone ? window.location.hostname : "127.0.0.1");
+
+/** Sockets that change something or open a shell: refused when another engine is active (pageEngine.ts). */
+const BOUND = /^\/ws\/(exec\/|image-shell|host-shell|images\/pull|containers\/(update|edit))/;
+
 /** Build an authenticated ws:// URL for a backend WebSocket path. */
 export async function wsUrl(path: string, params: Record<string, string> = {}): Promise<string> {
   const ws = await getWsInfo();
   const port = ws.port;
   // The host's live token (inside Rancher it's re-read when the backend restarts); else /ws-info's.
   const token = (await host.token()) || ws.token;
-  const qs = new URLSearchParams({ ...params, token });
-  return `ws://localhost:${port}${path}?${qs}`;
+  const qs = new URLSearchParams({ ...params, ...(BOUND.test(path) ? pageEngineParam() : {}), token });
+  return `ws://${tcpHost()}:${port}${path}?${qs}`;
 }

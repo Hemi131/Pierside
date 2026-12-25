@@ -42,6 +42,8 @@ async def add_notifications(body: NewEntries):
     out = []
     for e in body.items:
         link = e.link.model_dump(exclude_none=True) if e.link else None
+        if link and e.engineId and not link.get("engineId"):
+            link["engineId"] = e.engineId  # opened later on another engine, it switches back first
         if link and any(len(p) > 300 for p in link["route"]):
             raise HTTPException(400, "Link too long")
         # The same toast again soon after folds into the one before.

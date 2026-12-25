@@ -8,7 +8,10 @@ export interface ProjectGroup {
   /** compose project, or swarm stack (task containers grouped by com.docker.stack.namespace) */
   source: "compose" | "swarm";
   name: string;
+  /** The ones the list shows (after search and filters). */
   containers: Container[];
+  /** All of a compose project's: what its state says and what its actions act on. */
+  all: Container[];
   running: number;
   state: ContainerState | "partial";
 }
@@ -48,9 +51,9 @@ export function statusLabel(c: Container): string {
 }
 
 export function projectStatus(g: ProjectGroup): string {
-  const total = g.containers.length;
-  if (g.running === 0) return g.containers.some((c) => c.state === "paused") ? "Paused" : "Exited";
-  const unhealthy = g.containers.filter((c) => c.health === "unhealthy").length;
+  const total = g.all.length;
+  if (g.running === 0) return g.all.some((c) => c.state === "paused") ? "Paused" : "Exited";
+  const unhealthy = g.all.filter((c) => c.health === "unhealthy").length;
   return `Running (${g.running}/${total})${unhealthy ? ` · ${unhealthy} unhealthy` : ""}`;
 }
 
@@ -110,7 +113,8 @@ function cmpTop(a: TopRow, b: TopRow, key: SortKey, stats: Record<string, Contai
   }
 }
 
-export function buildRows(list: Container[], sort: Sort, stats: Record<string, ContainerStats>): TopRow[] {
+/** `list`: the containers to show; `everything`: also the ones a search or filter hides. */
+export function buildRows(list: Container[], sort: Sort, stats: Record<string, ContainerStats>, everything: Container[] = list): TopRow[] {
   const groups = new Map<string, Container[]>();
   const rows: TopRow[] = [];
   for (const c of list) {
@@ -125,7 +129,8 @@ export function buildRows(list: Container[], sort: Sort, stats: Record<string, C
   for (const [key, cs] of groups) {
     cs.sort((a, b) => sign * cmpContainers(a, b, sort.key, stats) || a.name.localeCompare(b.name));
     const [source, name] = key.split(/:(.*)/s) as ["compose" | "swarm", string];
-    rows.push({ kind: "project", source, name, containers: cs, running: cs.filter((c) => c.state === "running").length, state: aggregateState(cs) });
+    const all = source === "compose" ? everything.filter((c) => c.project === name) : cs;
+    rows.push({ kind: "project", source, name, containers: cs, all, running: all.filter((c) => c.state === "running").length, state: aggregateState(all) });
   }
   rows.sort((a, b) => sign * cmpTop(a, b, sort.key, stats) || (a.kind === "project" ? a.name : a.c.name).localeCompare(b.kind === "project" ? b.name : b.c.name));
   return rows;

@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, field_validator
 
 from app.services import containers as containers_svc
-from app.services import builds, credentials, docker_client, imageupdates, scanner
+from app.services import builds, credentials, docker_client, imageupdates, recreate, scanner
 from app.services.mcp_access import clients as mcp_clients, profiles as mcp_profiles
 from app.services.engines import LOCAL_ID, EngineConfig, EngineError, NeedsSignIn, engines, key_path, probe, server_host_key
 from app.services.helper import forget_helpers, remove_all_helpers
@@ -275,4 +275,5 @@ async def activate_engine(engine_id: str):
         raise _err(e)
     except Exception as e:
         raise HTTPException(502, f"Couldn't connect: {e}")
+    recreate.engine_ready(engine_id)
     return {"ok": True, "active": engines.active_meta()}

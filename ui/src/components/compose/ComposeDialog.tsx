@@ -30,7 +30,9 @@ import {
   commandLine,
   ComposeProject,
   composeOutput,
+  confirmProject,
   DownOptions,
+  envFilesOf,
   downArgs,
   explainComposeError,
   OutputLine,
@@ -42,7 +44,7 @@ import {
   UpOptions,
   upArgs,
 } from "../../api/compose";
-import { copyText } from "../../utils/format";
+import { copyText, shellFor } from "../../utils/format";
 import { MONO } from "../../theme";
 import { useFeedback } from "../Feedback";
 import { addNotification } from "../../api/notifications";
@@ -78,7 +80,75 @@ const subscribe = (cb: () => void) => {
 
 export function ComposeDialogHost() {
   const req = useSyncExternalStore(subscribe, () => current);
-  return req ? <ComposeDialog key={req.seq} req={req} /> : null;
+  if (!req) return null;
+  if (req.project.needsConfirm) return <ConfirmLocation key={req.seq} req={req} />;
+  return <ComposeDialog key={req.seq} req={req} />;
+}
+
+/** The file isn't known to be the user's: they see all of it before anything reads it, whatever was asked for. */
+function ConfirmLocation({ req }: { req: ComposeRequest }) {
+  const { project: p, mode } = req;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const yes = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const project = await confirmProject(p);
+      if (current === req) openCompose({ ...req, project: { ...project, needsConfirm: false } });
+      req.onDone?.();
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+      req.onDone?.();
+    }
+  };
+  return (
+    <Dialog open onClose={busy ? undefined : closeCompose} maxWidth="md" fullWidth>
+      <DialogTitle>Is this your Compose file?</DialogTitle>
+      <DialogContent>
+        <Typography sx={{ mb: 2 }}>
+          {p.remote
+            ? `The files of "${p.name}" are on another computer. Whoever controls that place decides what runs here.`
+            : `Pierside remembers this for "${p.name}", but can't tell whether it came from you. It may be from an older version, an imported settings file, or an image that claims it.`}{" "}
+          A Compose file can start anything on this engine and use its folders. Nothing has been read yet.
+        </Typography>
+        {p.confirm?.hidden && (
+          <Alert severity="warning" sx={{ mb: 2 }}>
+            This has characters you couldn&apos;t see. They are written out here, for example as \u202e.
+          </Alert>
+        )}
+        <Stack spacing={1.5}>
+          {(p.confirm?.items ?? []).map((it, i) => (
+            <Box key={i}>
+              <Typography variant="body2" color="text.secondary">
+                {it.label}
+              </Typography>
+              <Typography sx={{ fontFamily: MONO, fontSize: 13, wordBreak: "break-all" }}>{it.value}</Typography>
+            </Box>
+          ))}
+        </Stack>
+        <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
+          If it isn&apos;t yours, cancel, and use Open compose file to choose the right one.
+        </Typography>
+        {error && (
+          <Alert severity="error" sx={{ mt: 2 }}>
+            {error} Close this and open it again to see the current one.
+          </Alert>
+        )}
+      </DialogContent>
+      <DialogActions sx={{ px: 3, pb: 2 }}>
+        <Button variant="outlined" onClick={closeCompose} disabled={busy}>
+          {error ? "Close" : "Cancel"}
+        </Button>
+        {!error && (
+          <Button variant="contained" onClick={() => void yes()} disabled={busy}>
+            {mode === "up" && !req.direct ? "Yes, continue" : `Yes, ${{ up: "bring it up", down: "continue", pull: "pull and recreate", config: "show it" }[mode]}`}
+          </Button>
+        )}
+      </DialogActions>
+    </Dialog>
+  );
 }
 
 /**
@@ -94,6 +164,10 @@ function warningText(line: string): string {
 const TITLES: Record<ComposeMode, string> = { up: "Compose up", down: "Compose down", pull: "Pull and recreate", config: "Compose configuration" };
 const MAX_OUTPUT = 3000;
 
+/** Of Down's options, those a later Down may open with: deleting volumes is chosen each time anew, also
+ *  when it was typed as an extra argument. */
+const rememberedDown = ({ volumes: _v, extra: _e, ...keep }: DownOptions): DownOptions => keep;
+
 function ComposeDialog({ req }: { req: ComposeRequest }) {
   const { project: p, engine, mode } = req;
   const what = req.services?.length ? `${p.name} / ${req.services.join(", ")}` : p.name;
@@ -103,8 +177,8 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
     ...(mode === "pull" ? { pull: true } : {}),
     ...(req.services?.length ? { services: req.services, noDeps: true } : {}),
   });
-  const [down, setDown] = useState<DownOptions>(p.options.down ?? {});
-  const [advanced, setAdvanced] = useState(!!(up.envFile || up.extra || up.profiles?.length || down.extra));
+  const [down, setDown] = useState<DownOptions>(rememberedDown(p.options.down ?? {}));
+  const [advanced, setAdvanced] = useState(!!(up.envFile !== undefined || p.envFiles.length || up.extra || up.profiles?.length || down.extra));
   const [services, setServices] = useState<string[] | null>(null);
   const [profiles, setProfiles] = useState<string[]>([]);
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -143,7 +217,7 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
       // Remember the flags for next time (one-click Up uses them), but not a one-off service selection.
       const { services: _s, noDeps: _n, ...keep } = up;
       const savedUp = mode === "pull" ? { ...keep, pull: p.options.up?.pull } : keep;
-      void saveOptions(p.name, { up: savedUp, down }).catch(() => undefined);
+      void saveOptions(p.name, { up: savedUp, down: rememberedDown(down) }).catch(() => undefined);
     }
     lines.current = [];
     const r = runCompose(engine, args, cwd, (l) => {
@@ -207,6 +281,20 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
           )}
         </span>
       }
+    />
+  );
+
+  const recorded = p.envFiles.join("\n");
+  const envField = (
+    <TextField
+      size="small"
+      multiline
+      label="Env files"
+      placeholder=".env (default)"
+      value={up.envFile ?? recorded}
+      onChange={(e) => setUp({ ...up, envFile: e.target.value === recorded ? undefined : e.target.value })}
+      helperText={p.envFiles.length ? "--env-file, one per line. Filled in with what the project was started with; empty means only the folder's .env" : "--env-file, one per line, relative to the project folder"}
+      InputProps={{ sx: { fontFamily: MONO, fontSize: 13 } }}
     />
   );
 
@@ -274,7 +362,7 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
                       renderInput={(params) => <TextField {...params} label="Profiles" helperText="--profile" />}
                     />
                   )}
-                  <TextField size="small" label="Env file" placeholder=".env (default)" value={up.envFile ?? ""} onChange={(e) => setUp({ ...up, envFile: e.target.value })} helperText="--env-file, relative to the project folder" />
+                  {envField}
                   <TextField size="small" label="Extra arguments for up" placeholder="--wait --timeout 30" value={up.extra ?? ""} onChange={(e) => setUp({ ...up, extra: e.target.value })} InputProps={{ sx: { fontFamily: MONO } }} />
                 </Stack>
               </Collapse>
@@ -293,15 +381,16 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
             )}
             {check("Also delete images built by the project", down.rmi, (v) => setDown({ ...down, rmi: v }), "--rmi local")}
             {check("Remove containers of services no longer in the file", down.removeOrphans, (v) => setDown({ ...down, removeOrphans: v }), "--remove-orphans")}
-            <TextField size="small" label="Extra arguments for down" value={down.extra ?? ""} onChange={(e) => setDown({ ...down, extra: e.target.value })} InputProps={{ sx: { fontFamily: MONO } }} sx={{ mt: 1 }} />
+            <TextField size="small" label="Extra arguments for down" value={down.extra ?? ""} onChange={(e) => setDown({ ...down, extra: e.target.value })} InputProps={{ sx: { fontFamily: MONO } }} sx={{ mt: 1, mb: 1.5 }} />
+            {envFilesOf(p, up.envFile).length + p.envFiles.length > 0 && envField}
           </Stack>
         )}
 
         {mode !== "config" && (
           <Stack direction="row" alignItems="flex-start" spacing={1} sx={{ mt: 2, p: 1, borderRadius: 1, bgcolor: "action.hover" }}>
-            <Typography sx={{ fontFamily: MONO, fontSize: 12, flex: 1, wordBreak: "break-all" }}>{commandLine(args)}</Typography>
+            <Typography sx={{ fontFamily: MONO, fontSize: 12, flex: 1, wordBreak: "break-all" }}>{commandLine(args, shellFor(engine))}</Typography>
             <Tooltip title="Copy command">
-              <IconButton size="small" onClick={() => void copyText(commandLine(args)).then(() => toast("success", "Command copied", { keep: false }))} aria-label="Copy command">
+              <IconButton size="small" onClick={() => void copyText(commandLine(args, shellFor(engine))).then(() => toast("success", "Command copied", { keep: false }))} aria-label="Copy command">
                 <ContentCopyIcon fontSize="small" />
               </IconButton>
             </Tooltip>

@@ -18,8 +18,10 @@ import { api } from "../../api/ddclient";
 import { host as uiHost } from "../../host";
 import { wsUrl } from "../../api/ws";
 import { splitArgs } from "../../api/compose";
+import { holdsSecret } from "../../api/secrets";
 import { useFeedback } from "../Feedback";
 import { useEngine } from "../../hooks/useEngine";
+import { useHoldPage } from "../../hooks/useHoldPage";
 import { usePersistentState } from "../../hooks/usePersistentState";
 import { MONO } from "../../theme";
 import { xtermTheme } from "../logs/xtermTheme";
@@ -108,9 +110,16 @@ function ConsoleUnavailable() {
 function DockerConsole() {
   const { host, term } = useXterm(false);
   const [line, setLine] = useState("");
-  const [history, setHistory] = usePersistentState<string[]>("terminal.history", []);
+  // Commands with a password or a variable's value are remembered only while the panel is open.
+  const [kept, setKept] = usePersistentState<string[]>("terminal.history", []);
+  const [history, setHistory] = useState(kept);
+  useEffect(() => {
+    if (kept.some(holdsSecret)) setKept(kept.filter((x) => !holdsSecret(x))); // written by earlier versions
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [pos, setPos] = useState<number | null>(null); // position while browsing history
   const [running, setRunning] = useState(false);
+  useHoldPage(running);
   const proc = useRef<{ close: () => void } | null>(null);
   const input = useRef<HTMLInputElement>(null);
 
@@ -131,7 +140,9 @@ function DockerConsole() {
   const run = () => {
     const text = line.trim().replace(/^docker\s+/, "");
     if (!text || running || !term) return;
-    setHistory((h) => [...h.filter((x) => x !== text), text].slice(-50));
+    const add = (h: string[]) => [...h.filter((x) => x !== text), text].slice(-50);
+    setHistory(add);
+    if (!holdsSecret(text)) setKept(add);
     setPos(null);
     setLine("");
     term.write(`\r\n\x1b[36m$ docker ${text}\x1b[0m\r\n`);

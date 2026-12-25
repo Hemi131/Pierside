@@ -22,6 +22,7 @@ import base64
 import binascii
 import contextvars
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -30,9 +31,9 @@ import secrets
 import shlex
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from app.services import registry
+from app.services import registry, sshrun
 from app.services.engines import DATA_DIR, LOCAL_ID
 from app.services.store import keep_unreadable, write_json
 
@@ -135,6 +136,7 @@ def forget_all() -> None:
 
 def forget_engine(engine_id: str) -> None:
     """An engine removed from Pierside."""
+    _insecure.pop(engine_id, None)
     for key in [k for k in _cache if k[0] == engine_id]:
         _cache.pop(key, None)
     for key in [k for k in _refused if k[0] == engine_id]:
@@ -251,22 +253,22 @@ async def _ssh_read(ssh: SshProvider, server: str) -> _Entry:
     """The server's login for `server`, read as the SSH user."""
     now = time.monotonic()
     conn = await ssh()
-    res = await asyncio.wait_for(conn.run(_READ_CONFIG, encoding=None, check=False), SSH_TIMEOUT_S)
-    if res.exit_status == 3:
+    code, out, _err = await sshrun.run(conn, _READ_CONFIG, None, SSH_TIMEOUT_S, 2 * CONFIG_MAX_BYTES)
+    if code == 3:
         return _Entry(now + MISS_TTL_S, None, NO_LOGIN)
     try:
-        config = json.loads((res.stdout or b"").decode("utf-8"))
+        config = json.loads(out.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return _Entry(now + MISS_TTL_S, None, NO_LOGIN)
     found = pick(config, server)
     if isinstance(found, tuple):
         helper = "docker-credential-" + found[1]
         cmd = shlex.join([helper, "get"])
-        got = await asyncio.wait_for(conn.run(cmd, input=helper_key(server).encode(), encoding=None, check=False), SSH_TIMEOUT_S)
+        code, out, _err = await sshrun.run(conn, cmd, helper_key(server).encode(), SSH_TIMEOUT_S, 2 * CONFIG_MAX_BYTES)
         cred = None
-        if got.exit_status == 0:
+        if code == 0:
             try:
-                body = json.loads((got.stdout or b"").decode("utf-8"))
+                body = json.loads(out.decode("utf-8"))
                 cred = make_credential(str(body.get("Username") or ""), str(body.get("Secret") or ""))
             except (UnicodeDecodeError, ValueError, AttributeError):
                 cred = None
@@ -457,6 +459,68 @@ def answer(request_id: str, items: list[dict], missing: list[dict]) -> bool:
 # ---- for one request ----------------------------------------------------------------------------------
 
 
+# ---- plain http ------------------------------------------------------------------------------------------
+
+INFO_TTL_S = 10 * 60
+_insecure: dict[str, tuple[float, set[str], list]] = {}  # engine -> (until, hosts, address ranges)
+
+
+def insecure_registries(info: dict) -> tuple[set[str], list]:
+    """The registries an engine uses over plain http, from its /info: named ones and address ranges."""
+    config = info.get("RegistryConfig") or {}
+    hosts = {name for name, c in (config.get("IndexConfigs") or {}).items() if isinstance(c, dict) and c.get("Secure") is False}
+    ranges = []
+    for cidr in config.get("InsecureRegistryCIDRs") or []:
+        try:
+            ranges.append(ipaddress.ip_network(cidr, strict=False))
+        except ValueError:
+            pass
+    return hosts, ranges
+
+
+async def _engine_info(engine_id: str, ssh: SshProvider | None) -> dict:
+    from app.services.engines import docker_get_via, engines  # late, as elsewhere here
+
+    if engine_id == LOCAL_ID:
+        from app.services.forwards import forwards  # its client always is the local engine's
+
+        return await forwards.docker._query_json("info")
+    job = _job_ssh.get()
+    ssh = ssh or (job[1] if job is not None and job[0] == engine_id else None) or _active_ssh(engine_id)
+    cfg = engines.registry.engines.get(engine_id)
+    if ssh is None or cfg is None:
+        return {}
+    status, body = await docker_get_via(await ssh(), cfg.mode, cfg.socketPath, "/info")
+    return body if status == 200 and isinstance(body, dict) else {}
+
+
+async def _with_http(engine_id: str, server: str, cred: registry.Credential | None, ssh: SshProvider | None) -> registry.Credential | None:
+    """The login, knowing where the engine itself would send it over plain http. Asked only for a
+    registry that is tried over http at all."""
+    if cred is None or not registry.http_allowed(server) or registry.is_loopback(server):
+        return cred
+    known = _insecure.get(engine_id)
+    if known is None or known[0] < time.monotonic():
+        try:
+            hosts, ranges = insecure_registries(await asyncio.wait_for(_engine_info(engine_id, ssh), SSH_TIMEOUT_S))
+        except Exception as e:
+            log.info("can't read the insecure registries of %s: %s", engine_id, type(e).__name__)
+            return cred  # https only
+        known = _insecure[engine_id] = (time.monotonic() + INFO_TTL_S, hosts, ranges)
+    _, hosts, ranges = known
+
+    def plain(host: str) -> bool:
+        if host in hosts:
+            return True
+        try:
+            ip = ipaddress.ip_address(registry.host_name(host))
+        except ValueError:
+            return False
+        return any(ip in r for r in ranges)
+
+    return replace(cred, plain_http=plain)
+
+
 async def with_login(engine_id: str, server: str, attempt: Callable[[registry.Credential | None], Awaitable],
                      *, wait: float, ssh: SshProvider | None = None):
     """Run `attempt(cred)`: with a known login (Docker Hub: the user's own rate limit), else anonymously;
@@ -464,7 +528,7 @@ async def with_login(engine_id: str, server: str, attempt: Callable[[registry.Cr
     a refused login is read again once. Raises what the last attempt raised."""
     cred = cached(engine_id, server)
     try:
-        return await attempt(cred)
+        return await attempt(await _with_http(engine_id, server, cred, ssh))
     except registry.AuthFailed:
         if cred is None:
             raise
@@ -478,7 +542,7 @@ async def with_login(engine_id: str, server: str, attempt: Callable[[registry.Cr
         err.reason = reason(engine_id, server)  # loginsOff | noLogin | noHost | authFailed | auth
         raise err
     try:
-        return await attempt(fresh)
+        return await attempt(await _with_http(engine_id, server, fresh, ssh))
     except registry.AuthFailed:
         refused(engine_id, server, fresh)
         _store(engine_id, server, _Entry(time.monotonic() + MISS_TTL_S, None, AUTH_FAILED))

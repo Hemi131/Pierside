@@ -34,7 +34,10 @@ import {
   LayerChanges,
   loadEditForm,
   loadLayerChanges,
+  loadSharers,
   planEdit,
+  Sharer,
+  sharersText,
 } from "../api/containerEdit";
 import type { ComposeProjects } from "../api/compose";
 import type { ImageRow } from "../views/images/types";
@@ -101,13 +104,15 @@ function followTo(old: Target, newId: string) {
 }
 
 function EditDialog({ t }: { t: Target }) {
-  const { toast } = useFeedback();
+  const { toast, confirm } = useFeedback();
   const { engine } = useEngine();
   const [form, setForm] = useState<EditForm | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [wanted, setWanted] = useState<ContainerSettings | null>(null);
   const [changes, setChanges] = useState<LayerChanges | null>(null);
   const [changesError, setChangesError] = useState<string | null>(null);
+  const [sharers, setSharers] = useState<Sharer[] | null>(null);
+  const [sharersError, setSharersError] = useState<string | null>(null);
   const [showChanges, setShowChanges] = useState(false);
   const [keepOld, setKeepOld] = useState(false);
   const [tagsOpen, setTagsOpen] = useState(false);
@@ -146,20 +151,34 @@ function EditDialog({ t }: { t: Target }) {
       (e) => setChangesError((e as Error).message),
     );
   }, [recreate, changes, changesError, t.id]);
+  useEffect(() => {
+    if (!recreate || sharers || sharersError) return;
+    loadSharers(t.id).then(setSharers, (e) => setSharersError((e as Error).message));
+  }, [recreate, sharers, sharersError, t.id]);
 
   const imageOptions = useMemo(
     () => [...new Set((images.data ?? []).filter((i) => !i.dangling && i.repo && i.tag && i.tag !== "<none>").map((i) => `${i.repo}:${i.tag}`))].sort(),
     [images.data],
   );
   const imageRef = wanted?.image.trim() ?? "";
-  const needsPull = !!form && !!wanted && imageRef !== form.settings.image && images.data != null && !imageOptions.includes(imageRef) && !imageOptions.includes(`${imageRef}:latest`);
+  const sameName = !!form && imageRef === form.settings.image;
+  const tagChanged = recreate && sameName && facts!.imageTag !== "same";
+  const needsPull = !!form && !!wanted && (sameName ? facts!.imageTag === "gone" : imageRef !== facts!.keepImage) && images.data != null && !imageOptions.includes(imageRef) && !imageOptions.includes(`${imageRef}:latest`);
   const busy = phase != null;
   const problem = wanted ? settingsProblem(wanted, "edit") ?? (!imageRef ? "The image can't be empty" : null) : null;
   const pausedRecreate = recreate && facts?.paused;
+  // --rm: Docker deletes it (and its unnamed volumes) as soon as it stops, so there is nothing to recreate from.
+  const rmRecreate = recreate && facts?.autoRemove && facts.running;
   const compose = facts?.compose ?? null;
   const composeProject = compose ? composeProjects.data?.projects.find((p) => p.name === compose.project) : undefined;
   const composeEngine = composeProjects.data?.engine.type ?? "local";
   const canOpenCompose = !!composeProject && !composeUnavailable(composeEngine, composeProject);
+
+  /** A click beside the dialog or Esc: what was typed isn't thrown away without a question. */
+  const dismiss = async () => {
+    if (plan && plan.mode !== "none" && !(await confirm({ title: "Discard changes?", message: "Your changes to this container haven't been applied.", confirmLabel: "Discard", destructive: true }))) return;
+    closeEdit();
+  };
 
   const save = async () => {
     if (!form || !wanted) return;
@@ -171,7 +190,7 @@ function EditDialog({ t }: { t: Target }) {
     try {
       const sock = new WebSocket(await wsUrl("/ws/containers/edit", { id: t.id }));
       ws.current = sock;
-      sock.onopen = () => sock.send(JSON.stringify({ type: "apply", wanted, generation: form.generation, keepOld: recreate && keepOld }));
+      sock.onopen = () => sock.send(JSON.stringify({ type: "apply", wanted, generation: form.generation, imageTag: form.settings.facts.imageTag, keepOld: recreate && keepOld }));
       sock.onmessage = (ev) => {
         const m = JSON.parse(ev.data);
         if (m.type === "phase") setPhase(m.phase);
@@ -238,7 +257,7 @@ function EditDialog({ t }: { t: Target }) {
   );
 
   return (
-    <Dialog open maxWidth="sm" fullWidth onClose={busy ? undefined : closeEdit}>
+    <Dialog open maxWidth="sm" fullWidth onClose={busy ? undefined : () => void dismiss()}>
       <DialogTitle>
         Edit {form?.settings.name ?? t.name}
         {form && (
@@ -287,6 +306,11 @@ function EditDialog({ t }: { t: Target }) {
               <Alert severity="info" icon={false}>
                 Applies now without restarting: {fieldList(plan.live)}.
               </Alert>
+            ) : rmRecreate ? (
+              <Alert severity="warning">
+                The new {fieldList(plan.recreate)} can't be applied: that needs a new container, and this one was started with <code>--rm</code>, so Docker deletes it and its unnamed volumes
+                as soon as it stops.
+              </Alert>
             ) : (
               <Alert severity="info" icon={false}>
                 <b>Recreates the container</b> for the new {fieldList(plan.recreate)}
@@ -300,7 +324,34 @@ function EditDialog({ t }: { t: Target }) {
                 The container is paused. Resume it first: this change recreates it.
               </Alert>
             )}
-            {recreate && changes && changes.count > 0 && (
+            {tagChanged && !rmRecreate && (
+              <Alert
+                severity="warning"
+                sx={{ mt: 1 }}
+                action={
+                  facts!.keepImage ? (
+                    <Button size="small" color="inherit" disabled={busy} sx={{ whiteSpace: "nowrap" }} onClick={() => setWanted({ ...wanted, image: facts!.keepImage! })}>
+                      Keep its image
+                    </Button>
+                  ) : undefined
+                }
+              >
+                {facts!.imageTag === "moved"
+                  ? `${imageRef} means another image now than the one this container runs (a newer one was pulled or built). The new container gets that one.`
+                  : `${imageRef} isn't on this engine any more. It is pulled again, and can be a newer image than the one this container runs.`}
+              </Alert>
+            )}
+            {recreate && !rmRecreate && !!sharers?.length && (
+              <Alert severity="warning" sx={{ mt: 1 }}>
+                {sharersText(sharers)}
+              </Alert>
+            )}
+            {recreate && !rmRecreate && sharersError && (
+              <Alert severity="warning" sx={{ mt: 1 }}>
+                Couldn't check which containers share this one's network ({sharersError}). Any that do are recreated too.
+              </Alert>
+            )}
+            {recreate && !rmRecreate && changes && changes.count > 0 && (
               <Alert severity="warning" sx={{ mt: 1 }}>
                 {changes.count === 1 ? "1 file was" : `${changes.count} files were`} changed inside the container and {changes.count === 1 ? "is" : "are"} not in a volume: a new
                 container starts without {changes.count === 1 ? "it" : "them"}.{" "}
@@ -324,7 +375,7 @@ function EditDialog({ t }: { t: Target }) {
                 Couldn't check the container's own files ({changesError}). Keep the old container if it holds anything you need.
               </Alert>
             )}
-            {recreate && (changesError || (changes && changes.count > 0)) && (
+            {recreate && !rmRecreate && (changesError || (changes && changes.count > 0)) && (
               <FormControlLabel
                 sx={{ mt: 0.5 }}
                 control={<Checkbox checked={keepOld} onChange={(e) => setKeepOld(e.target.checked)} />}
@@ -382,7 +433,7 @@ function EditDialog({ t }: { t: Target }) {
         <Button
           variant="contained"
           onClick={() => void save()}
-          disabled={busy || !plan || plan.mode === "none" || !!problem || !!pausedRecreate || !!facts?.refusal || (recreate && !changes && !changesError)}
+          disabled={busy || !plan || plan.mode === "none" || !!problem || !!pausedRecreate || !!rmRecreate || !!facts?.refusal || (recreate && ((!changes && !changesError) || (!sharers && !sharersError)))}
         >
           {recreate ? "Recreate" : "Save"}
         </Button>

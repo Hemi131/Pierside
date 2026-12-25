@@ -251,32 +251,41 @@ async def _open_channel(conn, mode: str, socket_path: str):
     return await conn.open_unix_connection(socket_path)
 
 
+MAX_ANSWER = 32 * 1024 * 1024  # of one read of a server's Docker API: whoever runs the server writes it
+ANSWER_S = 60
+
+
 async def _http_over(reader, writer, request: bytes) -> bytes:
     writer.write(request)
-    out = b""
-    while True:
-        chunk = await asyncio.wait_for(reader.read(65536), 10)
-        if not chunk:
-            break
-        out += chunk
-        if b"\r\n\r\n" in out:
-            head, _, body = out.partition(b"\r\n\r\n")
-            length = next((int(h.split(b":")[1]) for h in head.split(b"\r\n") if h.lower().startswith(b"content-length:")), None)
-            if length is not None and len(body) >= length:
+    out = bytearray()
+    end = None  # where the answer ends, once its head names a length
+    async with asyncio.timeout(ANSWER_S):
+        while end is None or len(out) < end:
+            chunk = await asyncio.wait_for(reader.read(65536), 10)
+            if not chunk:
                 break
-    return out
+            out += chunk
+            if len(out) > MAX_ANSWER:
+                raise EngineError(f"the server's answer is larger than {MAX_ANSWER // (1024 * 1024)} MB")
+            if end is None and (at := out.find(b"\r\n\r\n", 0, 65536)) >= 0:
+                lengths = [h.split(b":")[1].strip() for h in bytes(out[:at]).split(b"\r\n") if h.lower().startswith(b"content-length:")]
+                end = at + 4 + int(lengths[0]) if lengths and lengths[0].isdigit() else float("inf")
+    return bytes(out)
 
 
 def _dechunk(body: bytes) -> bytes:
     """Decode an HTTP chunked body."""
-    out, rest = b"", body
-    while rest:
-        size_line, _, rest = rest.partition(b"\r\n")
-        size = int(size_line.split(b";")[0].strip() or b"0", 16)
-        if size == 0:
+    out, at = bytearray(), 0
+    while (end := body.find(b"\r\n", at)) >= 0:
+        try:
+            size = int(body[at:end].split(b";")[0].strip() or b"0", 16)
+        except ValueError:
+            raise EngineError("the Docker API on the server gave a broken answer") from None
+        if size <= 0:
             break
-        out, rest = out + rest[:size], rest[size + 2 :]
-    return out
+        out += body[end + 2 : end + 2 + size]
+        at = end + 2 + size + 2
+    return bytes(out)
 
 
 async def docker_get_via(conn, mode: str, socket_path: str, path: str) -> tuple[int, object]:
@@ -340,10 +349,14 @@ async def docker_version_via(conn, mode: str, socket_path: str) -> dict:
             msg = _PERMISSION_HINT.format(path=socket_path)
         raise EngineError(msg or f"Docker API returned {status_line.decode(errors='replace')}")
     if b"transfer-encoding: chunked" in head.lower():
-        # Tiny chunked body: strip chunk-size lines.
-        parts = body.split(b"\r\n")
-        body = b"".join(parts[i] for i in range(1, len(parts), 2))
-    return json.loads(body)
+        body = _dechunk(body)
+    try:
+        version = json.loads(body)
+    except ValueError:
+        version = None
+    if not isinstance(version, dict):
+        raise EngineError("what answered at the Docker socket isn't the Docker API")
+    return version
 
 
 async def server_host_key(host: str, port: int) -> dict:

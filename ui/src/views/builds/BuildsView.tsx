@@ -59,7 +59,7 @@ import { usePersistentState } from "../../hooks/usePersistentState";
 import { href, navigate } from "../../hooks/useRoute";
 import { EmptyState, PageHeader, SearchField } from "../../components/common";
 import { useFeedback } from "../../components/Feedback";
-import { copyText, formatBytes, relativeTime } from "../../utils/format";
+import { copyText, formatBytes, relativeTime, shellFor } from "../../utils/format";
 import { openBuild } from "./BuildDialog";
 import { BuildStatus, formatDuration, useActiveEngine } from "./common";
 
@@ -80,8 +80,8 @@ export function useBuildActions(data: BuildsData) {
   const copyCommand = (row: BuildRow) => {
     const recipe = recipeOf(row);
     if (!row.kind || !recipe || !data.facts) return;
-    const line = cliLine(commandArgs(row.kind, recipe, data.facts));
-    void copyText(row.kind === "bake" ? `cd ${recipe.folder} && ${line}` : line).then(() => toast("success", "Command copied", { keep: false }));
+    const line = cliLine(commandArgs(row.kind, recipe, data.facts), shellFor(engine?.type), row.kind === "bake" ? recipe.folder : "");
+    void copyText(line).then(() => toast("success", "Command copied", { keep: false }));
   };
 
   const remove = async (row: BuildRow): Promise<boolean> => {

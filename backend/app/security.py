@@ -12,7 +12,7 @@ Rules (both doors unless noted):
   * a foreign Origin (some website) is rejected;
   * a valid token is required (`X-Pierside-Token` header or `?token=`), compared in constant time;
   * no token needed for: POST /diag (append-only error sink), POST /standalone/redeem (needs a
-    one-time ticket instead), GET /downloads/<ticket> (a one-time download link, checked by the
+    one-time ticket instead), GET /standalone/proof on the tcp door (shows that we know the token), GET /downloads/<ticket> (a one-time download link, checked by the
     route: routers/downloads.py), GET /app/* (the public UI files of the standalone window), and CORS
     preflights;
   * the Vite dev server gets no exemption: an Origin header is forgeable by any local process and
@@ -58,6 +58,11 @@ def _origin_ok(origin: str) -> bool:
     return not origin or origin in DEV_ORIGINS or origin in self_origins or hostenv.origin_allowed(origin)
 
 
+def token_ok(given: str) -> bool:
+    """Compared as bytes: compare_digest refuses text with other than ASCII characters."""
+    return secrets.compare_digest(given.encode("utf-8", "surrogatepass"), WS_TOKEN.encode())
+
+
 class Guard:
     def __init__(self, app, door: str) -> None:
         assert door in ("socket", "tcp")
@@ -69,16 +74,17 @@ class Guard:
             return await self.app(scope, receive, send)
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         origin = headers.get("origin", "")
-        token = headers.get("x-pierside-token") or (parse_qs(scope.get("query_string", b"").decode()).get("token") or [""])[0]
+        token = headers.get("x-pierside-token") or (parse_qs(scope.get("query_string", b"").decode("latin-1")).get("token") or [""])[0]
         path = scope.get("path", "")
         method = scope.get("method", "GET")
         http = scope["type"] == "http"
 
         allowed = _origin_ok(origin) and (
-            secrets.compare_digest(token, WS_TOKEN)
+            token_ok(token)
             or (self.door == "tcp" and http and path == "/mcp" and not origin)  # non-browser clients only
             or (http and path == "/diag" and method == "POST")
             or (http and path == "/standalone/redeem" and method == "POST")
+            or (self.door == "tcp" and http and method == "GET" and path == "/standalone/proof")
             or (http and method == "GET" and path.startswith("/downloads/"))  # the ticket is checked by the route
             or (http and method == "GET" and (path == "/app" or path.startswith("/app/")))
             or (http and method == "OPTIONS")  # CORS preflight (dev origins only, see CORS config); the request itself needs the token

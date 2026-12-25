@@ -5,7 +5,7 @@
 // configuration; Pierside never edits those files itself.
 //
 //	pierside-mcp-setup find                                  which assistants are installed
-//	pierside-mcp-setup add <claude|devin> <name> [--dir <folder>] -- docker … | wsl.exe -d <distro> --exec docker …
+//	pierside-mcp-setup add <claude|devin> <name> [--dir <folder>] [--env PIERSIDE_MCP_TOKEN=…] [--env WSLENV=PIERSIDE_MCP_TOKEN/u] -- docker … | wsl.exe -d <distro> --exec docker …
 //	                                                         register (replacing an entry of that name)
 //	pierside-mcp-setup remove <claude|devin> <name> [--dir <folder>]
 //	                                                         unregister (for the user, or for that folder)
@@ -50,10 +50,13 @@ var clients = map[string]struct {
 
 var (
 	validName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
-	// What the registered command may contain: `docker exec -i [-e PIERSIDE_MCP_TOKEN=…] <container>
+	// What the registered command may contain: `docker exec -i [-e PIERSIDE_MCP_TOKEN] <container>
 	// python -m app.mcp_stdio [--profile <id>]`. Plain words only: no quotes, spaces or shell
 	// characters, so nothing can be smuggled through a .cmd wrapper's command line.
 	validArg = regexp.MustCompile(`^[A-Za-z0-9_.=:/-]{1,200}$`)
+	// The environment the assistant starts it with: a token connection's token (never in the command,
+	// whose arguments other users of the computer can read), and WSLENV to hand it on into a WSL distro.
+	validEnv = regexp.MustCompile(`^(PIERSIDE_MCP_TOKEN=[A-Za-z0-9_-]{1,200}|WSLENV=PIERSIDE_MCP_TOKEN/u)$`)
 	// The app's docker context, when the user chose one there (docker's own rule, without the `+`
 	// that validArg doesn't take).
 	validContext = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
@@ -98,6 +101,13 @@ func run(args []string) result {
 				return result{Message: "the folder doesn't exist: " + dir}
 			}
 		}
+		var env []string
+		for len(rest) >= 2 && rest[0] == "--env" {
+			if !validEnv.MatchString(rest[1]) {
+				return result{Message: "refusing an unexpected environment variable"}
+			}
+			env, rest = append(env, rest[1]), rest[2:]
+		}
 		if len(rest) < 3 || rest[0] != "--" || (rest[1] != "docker" && rest[1] != "wsl.exe") {
 			return usage
 		}
@@ -109,7 +119,7 @@ func run(args []string) result {
 		if !pierside(rest[1:]) {
 			return result{Message: "refusing a command that isn't Pierside's MCP bridge (docker exec -i … python -m app.mcp_stdio)"}
 		}
-		return add(args[1], args[2], dir, rest[1:])
+		return add(args[1], args[2], dir, env, rest[1:])
 	case "remove":
 		dir := ""
 		switch {
@@ -127,7 +137,7 @@ func run(args []string) result {
 }
 
 // pierside checks the exact shape of the command to register: `[wsl.exe -d <distro> --exec] docker [--context <name>] exec -i
-// [-e PIERSIDE_MCP_TOKEN=…] <container> python -m app.mcp_stdio [--profile <id>]`. Anything else,
+// [-e PIERSIDE_MCP_TOKEN] <container> python -m app.mcp_stdio [--profile <id>]`. Anything else,
 // even made of plain words, could make an assistant start some other docker command on every launch.
 // The context is there when the app uses one other than the CLI's current (its own choice).
 func pierside(cmd []string) bool {
@@ -152,7 +162,7 @@ func pierside(cmd []string) bool {
 	}
 	rest := cmd[3:]
 	if len(rest) >= 2 && rest[0] == "-e" {
-		if !strings.HasPrefix(rest[1], "PIERSIDE_MCP_TOKEN=") {
+		if rest[1] != "PIERSIDE_MCP_TOKEN" { // the name only: docker takes the value from its environment
 			return false
 		}
 		rest = rest[2:]
@@ -164,7 +174,7 @@ func pierside(cmd []string) bool {
 	return len(rest) == 0 || (len(rest) == 2 && rest[0] == "--profile" && !strings.HasPrefix(rest[1], "-"))
 }
 
-func add(client, name, dir string, command []string) result {
+func add(client, name, dir string, env, command []string) result {
 	c, ok := clients[client]
 	if !ok || !validName.MatchString(name) {
 		return result{Message: "unknown assistant or bad name"}
@@ -179,11 +189,27 @@ func add(client, name, dir string, command []string) result {
 	}
 	// Replace an older entry of the same name (an earlier connection, or one with another token).
 	_, _ = exe(dir, path, append([]string{"mcp", "remove", name}, scope...)...)
-	output, err := exe(dir, path, append(append(append([]string{"mcp", "add"}, scope...), name, "--"), command...)...)
+	output, err := exe(dir, path, addArgs(client, name, scope, env, command)...)
 	if err != nil {
 		return result{Path: path, Output: output, Message: c.label + " couldn't add the server: " + err.Error()}
 	}
 	return result{OK: true, Path: path, Output: output}
+}
+
+// addArgs is the assistant's `mcp add` command line. Claude Code's -e takes every word up to the next
+// option, so there it goes after the name; Devin's documentation puts its options first.
+func addArgs(client, name string, scope, env, command []string) []string {
+	var vars []string
+	for _, e := range env {
+		vars = append(vars, "-e", e)
+	}
+	args := append([]string{"mcp", "add"}, scope...)
+	if client == "claude" {
+		args = append(append(args, name), vars...)
+	} else {
+		args = append(append(args, vars...), name)
+	}
+	return append(append(args, "--"), command...)
 }
 
 func remove(client, name, dir string) result {
@@ -253,6 +279,8 @@ func exe(dir, path string, args ...string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = dir
+	// npm's claude.cmd starts `node` by name, and cmd.exe looks in the current folder first: the project's.
+	cmd.Env = append(os.Environ(), "NoDefaultCurrentDirectoryInExePath=1")
 	// On Windows a .cmd wrapper's child (node) can keep the output pipes open after the wrapper is
 	// killed: stop waiting for them shortly after.
 	cmd.WaitDelay = 5 * time.Second

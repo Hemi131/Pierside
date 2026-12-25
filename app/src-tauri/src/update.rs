@@ -5,6 +5,8 @@
 //! start: the new version wants its own image, so backend::ensure pulls it and recreates the container.
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Runtime, Url};
 use tauri_plugin_updater::{Updater, UpdaterExt};
 
@@ -26,11 +28,44 @@ pub fn updatable(version: &str, appimage: bool, linux: bool) -> bool {
     version != "0.0.0" && (!linux || appimage)
 }
 
+/// The app stopped everything for the installer (`on_before_exit` below): there is no way back into
+/// this process, its window and tray icon are gone and `quitting` keeps it from starting anything.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Why the update wasn't installed, for the process started after it (`refused`, `take_error`).
+const FAILED: &str = "PIERSIDE_UPDATE_FAILED";
+static ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Read at the start, and taken out of the environment: other programs and later restarts don't get it.
+pub fn read_error() {
+    if let Ok(e) = std::env::var(FAILED) {
+        std::env::remove_var(FAILED);
+        *ERROR.lock().unwrap() = Some(e).filter(|e| !e.is_empty());
+    }
+}
+
+pub fn take_error() -> Option<String> {
+    ERROR.lock().unwrap().take()
+}
+
+/// `download_and_install` failed. After the app was stopped for the installer (Windows refused to start
+/// it: antivirus, a policy) nobody sees an error here, and the process would stay without a window, not
+/// to be opened or ended: Pierside starts again and says it there.
+fn refused(e: String, stopped: bool, restart: impl FnOnce()) -> String {
+    if stopped {
+        std::env::set_var(FAILED, &e);
+        std::env::set_var(crate::autostart::REOPENED, "1"); // with its window, also when started minimized
+        restart();
+    }
+    e
+}
+
 fn updater<R: Runtime>(app: &AppHandle<R>) -> Result<Updater, String> {
     // On Windows the installer's start ends this process without RunEvent::Exit, so what that does
     // (stopping Pierside's own engine cleanly) happens here; then what the plugin's own hook does.
     let exiting = app.clone();
     let mut b = app.updater_builder().on_before_exit(move || {
+        STOPPED.store(true, Ordering::SeqCst);
         crate::stop_all(&exiting);
         exiting.cleanup_before_exit();
     });
@@ -75,7 +110,7 @@ pub async fn install<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
             || {},
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| refused(e.to_string(), STOPPED.load(Ordering::SeqCst), || app.request_restart()))?;
     app.restart();
 }
 
@@ -89,5 +124,29 @@ mod tests {
         assert!(updatable("1.6.0", false, false), "Windows release");
         assert!(updatable("1.6.0", true, true), "Linux AppImage");
         assert!(!updatable("1.6.0", false, true), "Linux .deb: by package");
+    }
+
+    #[test]
+    fn a_refused_installer_starts_the_app_again() {
+        let mut restarts = 0;
+        assert_eq!(refused("the download failed".into(), false, || restarts += 1), "the download failed");
+        read_error();
+        assert_eq!((restarts, take_error()), (0, None), "the app still runs: the page says it");
+        refused("Access is denied. (os error 5)".into(), true, || restarts += 1);
+        read_error();
+        assert_eq!(restarts, 1);
+        assert_eq!(take_error().as_deref(), Some("Access is denied. (os error 5)"));
+        read_error();
+        assert_eq!(take_error(), None, "said once");
+        std::env::remove_var(crate::autostart::REOPENED);
+    }
+
+    /// Each package is signed for one version (.github/scripts/sign-updates.sh), and the app insists on it: a changed
+    /// latest.json can't offer an old installer, properly signed once, as a new version.
+    #[test]
+    fn an_update_must_be_signed_for_its_version() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let updater: tauri_plugin_updater::Config = serde_json::from_value(conf["plugins"]["updater"].clone()).unwrap();
+        assert!(updater.require_signed_version);
     }
 }

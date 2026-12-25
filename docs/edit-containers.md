@@ -11,9 +11,9 @@ Change a container's settings without retyping them: **⋮ → Edit…** in the 
 - **Restart policy**, **memory limit** (for example `512m` or `2g`) and **CPUs** (for example `1.5`).
 - Under **Advanced**: **command**, **entrypoint**, **networks** (with aliases) and **labels**.
 
-Values that come from the image are marked **image**: environment variables and labels you can give another value but not remove, since Docker adds the image's back. An empty command or entrypoint means the image's own. When you switch to another image, everything you didn't change that came from the old image (environment defaults, working directory, command, labels) comes from the new image instead.
+Values that come from the image are marked **image**: environment variables and labels you can give another value but not remove, since Docker adds the image's back. An empty command or entrypoint means the image's own; **No entrypoint** runs the command directly although the image has an entrypoint. A command, a variable or a label can have several lines: paste them. When you switch to another image, everything you didn't change that came from the old image (environment defaults, working directory, command, labels) comes from the new image instead.
 
-Everything you don't see in the dialog, such as capabilities, devices, log settings or the hostname, stays as it is.
+Everything you don't see in the dialog, such as capabilities, devices, log settings, a fixed MAC address or the hostname, stays as it is. What a mount has besides its path (`z`, a subpath, the size of a tmpfs) is shown under its row and stays when you change the row.
 
 ## Live or recreated
 
@@ -22,7 +22,17 @@ Before you save, the dialog says what will happen:
 - **Applies now without restarting:** restart policy, a memory or CPU limit set or changed, networks added or removed, and the name. The container keeps running and keeps its files.
 - **Recreates the container:** anything else. Pierside stops the container, creates a new one with the new settings under the same name, and starts it if the old one was running. Volumes are kept, including anonymous ones, and so are port forwards. Removing a memory or CPU limit also needs a recreate, because Docker can't take a limit away from a running container.
 
-If the new container can't be created or started (for example because a host port is taken), the old one is put back as it was, running if it ran, and the dialog shows why, with your changes still in it.
+A running container that was started with `--rm` can't be recreated: Docker deletes it, with its unnamed volumes, as soon as it stops. Changes that apply without a restart still work.
+
+If the new container can't be created or started (for example because a host port is taken), the old one is put back as it was, running if it ran, and the dialog shows why, with your changes still in it. The same goes for a recreate that is cut off, because Pierside ended or lost the engine: as soon as Pierside reaches the engine again, it puts the old container back or finishes the new one, and the notification center says which.
+
+### When the image's tag moved
+
+A container keeps running the image it was made from, also after a newer one was pulled or built under the same tag. A recreate takes what the tag means now. When those differ, the dialog says so before you save, and **Keep its image** picks a name for the image the container has.
+
+### Containers in its network
+
+Containers started with `--network container:<name>` (behind a VPN container, for example), or with its PID or IPC namespace, would stop working when it is replaced. The dialog names them, and they are recreated right after it. If one of them has files changed inside it, its old container is kept, stopped, as `<name>-before-edit`. One that was started with `--rm` can't follow; the dialog says so.
 
 ## Files inside the container
 

@@ -24,7 +24,6 @@ KEEP_S = 30 * 24 * 3600  # results older than this are dropped
 KEEP_MAX = 500  # and at most this many (the newest)
 OUTDATED_S = 7 * 24 * 3600  # a result whose database is older than this is shown as outdated
 
-SEVERITIES = ("critical", "high", "medium", "low", "unknown")
 _ID = re.compile(r"^(sha256:)?([0-9a-f]{64})$")
 
 _index: dict[str, dict] | None = None  # image id -> summary

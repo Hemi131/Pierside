@@ -29,13 +29,18 @@ python3 "$here/native.py" check
 python3 "$here/native.py" write "$rust" /licenses/backend-native.txt
 # The Python interpreter itself (built by the official python image from python.org's source).
 cp "$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')/LICENSE.txt" /licenses/python.txt
-# The Debian packages of the base image: each with its version, source package and copyright file, and
+# The Debian packages (the base image's and busybox-static): each with its version, source package and copyright file, and
 # the common licence texts those files refer to. Their sources: each release's image sources tar.
 {
-  printf 'Debian packages in the Pierside image (from its base image, python:3.12-slim, unmodified)\n\n'
+  printf 'Debian packages in the Pierside image (from its base image, python:3.12-slim, and busybox-static; unmodified)\n\n'
   printf 'Their complete source is attached to each Pierside release on GitHub as\n'
   printf 'pierside-image-<version>-sources.tar, and is also at https://sources.debian.org.\n\n'
-  dpkg-query -W -f='${binary:Package} ${Version} (source: ${source:Package} ${source:Version})\n'
+  # deb_sources.py --check reads these lines.
+  dpkg-query -W -f='${binary:Package} ${Version} (source: ${source:Package} ${source:Version})\n${Built-Using}\t${Static-Built-Using}\n' \
+    | awk -F'\t' '/ \(source: /{ print; next } { for (i = 1; i <= NF; i++) if ($i != "") print "  built using: " $i }'
+  # The busybox of the other architecture (Dockerfile) was built apart, maybe with another libc.
+  other=/opt/pierside/busybox/built-using
+  if [ -s "$other" ]; then sed 's/^/  built using: /' "$other"; fi
   for d in /usr/share/doc/*/; do
     p=$(basename "$d")
     [ -f "$d/copyright" ] || continue

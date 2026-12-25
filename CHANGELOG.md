@@ -4,6 +4,130 @@ Each release of Pierside, newest first. The desktop app, the Rancher Desktop ext
 
 ## Unreleased
 
+## 2.8.0 - 2026-12-25
+
+No new pages this time: Pierside was reviewed from end to end for bugs and security, and this release is what came of it. Your data is safer when something goes wrong halfway, other programs and containers can get at less, and AI access shows you all of what you allow.
+
+After updating:
+
+- **Volume backups** made while containers were writing to the volume are worth making again: they could be incomplete.
+- **Compose:** Pierside may ask once per project before it reads its file, also for projects that are down.
+- **AI access connections with a token:** add them to your assistant again with the key button, so that the token is no longer in a command line.
+
+### Your data
+
+- **Fixed: a volume backup could be incomplete without a word.** When a file in the volume got shorter while it was being read (a log being emptied, a database cleaning up), the backup ended at that file and the download still looked fine. Now the download fails, and the notification center names the file. Backups made while containers were writing to the volume are worth making again. Restoring refuses a backup that isn't whole.
+- **Restore and copy keep a volume's old data until the new data is there.** Restoring into a volume, or copying with **replace its contents**, emptied the volume first, so a wrong or cut-off file, a lost connection or a cancel left it empty, and an empty file even counted as a success. Now the new contents are unpacked beside the old ones, which are deleted only at the end; if anything goes wrong, the volume is as it was. The volume needs room for both meanwhile.
+- **Fixed: containers started with `--rm` could lose their data.** Docker deletes such a container, with its unnamed volumes, as soon as it stops. **Edit**, **Pull & recreate** and the assistant's recreate now refuse it instead of stopping it (changes that apply without a restart still work), and a volume backup, copy or restore no longer offers to stop it. Backing up its unnamed volume that way gave an empty backup and deleted the original.
+- **Copying into a volume that running containers use** no longer replaces its contents under them. Pierside names the containers and offers to stop them during the copy.
+- **Compose down never opens with "Also delete the project's volumes" ticked** from last time.
+- **Prune keeps what a stopped container or an extension needs.** Pruning networks also removed those of stopped containers, which then couldn't start. **Disk usage → Remove stopped containers** and **Remove unused images** also removed those of extensions, Kubernetes and Pierside itself.
+- **Deleting a Compose project from a filtered list says everything it deletes.** With a search or **Only show running containers** on, the question counted just the containers in view while all of them were deleted. It now names the hidden ones, and the row shows "1 of 5 containers".
+- **Copying a volume or image to another engine:** opening the dialog for a second one while a copy was running could keep the first one's target and **replace its contents**. Each copy now has its own form, and a short loss of connection no longer leaves the dialog stuck.
+- **Fixed: settings that couldn't be read once were lost with the next change** (AI access connections, saved commands, watched engines and others). A damaged file is now kept as a copy.
+- **A click beside the Edit dialog or the engine settings,** or Esc, asks before it throws away what you typed.
+- **Fixed:** cancelling a volume backup, copy or restore while it was still stopping a container could leave that container stopped.
+- A container that can't be started again after a volume backup, copy or restore now shows up in the notification center.
+- **Fixed: opening the files of a volume that was just deleted made it again,** empty.
+- **Fixed: long work on a volume's files broke off** when its helper container was an hour old.
+- **Fixed: a volume you had only looked at stayed in use** for an hour, so it couldn't be removed.
+
+### Security
+
+- **Desktop app: another program can no longer pose as Pierside's backend.** On a computer with several users, a program of another user (or, on an engine in WSL, a container with host networking) could listen where the app looks for its backend, receive its session token and show its own page in Pierside's window. The app now sends the token only to a backend that has proved it is Pierside's, checks again before a reload and after a lost connection, and uses 127.0.0.1 instead of `localhost`.
+- **Security: other containers can't use a port forward to an SSH engine.** In the desktop app, any container on the default network could reach the forwarded service through Pierside's SSH connection.
+- **Security: registry logins stay away from plain HTTP,** except on `localhost` and for registries your engine lists under `insecure-registries`. An access token is no longer sent on when a registry's login address redirects to another host.
+- **Security: AI access tokens are no longer in the command line** of the running assistant connection, where other users of the computer could read them. Add existing token connections again with the key button to change them.
+- **Security: copied Compose and build commands** are for PowerShell on Windows, like Copy docker run, so a folder or file name can't run anything when you paste them. Commands for an SSH engine are for the server's shell.
+- **Security: Copy docker run** on Windows copies a command for PowerShell. The old one was quoted for Linux shells, so a container's label or variable could run commands when it was pasted into PowerShell or cmd. **Copy docker run (bash)** still gives that one.
+- **Security: a container can't hide its log lines** or put escape characters into text you copy from the log.
+- **Security: other fixes.** Links to anything but web pages and mail aren't opened from the app's window. An upload to a server that replaces a private file stays private while it arrives. A server's oversized answers, crafted settings files and crafted Compose files can't fill the memory or freeze the window. Adding an AI connection for one project never starts a program from that project's folder.
+- **Import settings: a changed file can no longer send your SSH password to another server.** Only the passwords and keys in the file were encrypted, not the addresses, so somebody who could change the file could redirect them. The addresses are now sealed together with the logins, a changed one is refused, and the import shows each new engine's address and host key fingerprint. Files without that proof, such as those from older versions, still import once you confirm the addresses.
+- **Import settings: see what a file brings before you import it.** The preview only counted things. It now warns about AI access connections that can do a lot, shows what a connection would gain when you replace the one you have, and lists commands, Compose projects and scanner sources in full.
+- **Compose: an image can no longer choose which file runs.** Pierside learns where a project's Compose files are from labels on its containers, and an image can carry such labels. A container of a bad image could so replace the file behind a project's **Up**. Now only labels written by Compose itself count. When Pierside can't tell, or the file is on another computer, it shows the file and asks once before reading it; projects that are down when you update are asked about once too. The AI's Compose tools refuse such a project until you have confirmed it.
+- **The Docker console doesn't save commands with passwords or variable values,** and exported settings leave out its history and the last build's options.
+- **Desktop app: a container that only has Pierside's name is no longer taken for its backend.** A container called `pierside-app` that Pierside didn't make was used, with its page shown in Pierside's window, or removed without a question. Now the start stops and says so, and AI assistants can't use that name.
+- **Desktop app: the `pierside` docker context is safe while Pierside is closed.** On a computer with several users, another user could take the engine's place then and receive registry logins and build files from your terminal. The context now leads nowhere until Pierside serves the engine again, and Pierside says so when another program is in the way.
+- **Desktop app: an update must be signed for the version it says it is.** An older, genuine installer can no longer be offered as a new version.
+- Desktop app: the backend's session token is no longer in the arguments of a `docker` command, where other users of a Linux computer could read it.
+
+### AI access
+
+- **AI access: a question shows all of what you allow.** Before, the text of an action was cut at 500 characters without a sign, so the end of a long command, or a folder or user given after it, could go unseen. Now every argument is shown, with the content of files to be written (its first 20,000 characters, and how many are missing), the container's id, image and age, and a script's lines wrapped and numbered. Characters that can't be seen are written out. An action too long to show is refused.
+- **AI access: your answer counts for the container you saw.** An action went to whatever container had the name when you answered, so a rename or a new container in between could send it to another one. The question also warns when an assistant has renamed the container lately.
+- **AI access:** "Allow all … of this script" no longer covers the same tool on another engine, or one with more reach (a folder of the host, replacing the container).
+- **AI access: editing a connection saves only what you changed.** An open dialog could undo what was allowed or taken away meanwhile; now it tells you and shows the current values. Containers, projects and paths are separated by lines only: an entry with a comma used to be split into two when the connection was saved again.
+- **AI access:** an assistant's edit that would recreate a container on a newer image, or together with containers in its network, must say so in the action you are asked about.
+- **AI access: hidden environment values can't be read through an edit any more.** A connection that may edit containers and read logs could make a container print them. Changing variables, the image or adding volumes on a container with such values now needs **Run commands** or the option to show values; the same for a Swarm service's image.
+- **Security: AI access.** The menu under **Allow longer** closes when another question comes, so a click can't answer that one. **Show the values of environment variables** is a choice of its own now and no longer stays on unseen. A planned script stops when you change the connection to ask about more while its plan waits.
+- **AI access, more limits:** a Swarm service an assistant creates can't join the host's network. The options of a volume, such as a network share's password, are hidden like environment values. A volume or folder used by a container with hidden values can be mounted read-only only. With **Only deleting, overwriting and running commands** you are now also asked about a Compose up that removes or recreates containers, and about stopping a container that was started with `--rm`.
+- **AI access:** build arguments and values with spaces in an image's history are hidden like other environment values, and WSL's own system folders can't be mounted.
+- **Fixed: an AI script that calls tools from several threads** could get another call's answer.
+- **Claude Code add-on (experimental):** an action too long to read there can only be denied there and is allowed in Pierside, and a double click no longer also answers the next question.
+
+### Containers, images and Compose
+
+- **Edit and Pull & recreate finish what they started.** Switching the engine, closing Pierside or losing the server in the middle could leave a container stopped under another name. It is now put back, or the update finished, as soon as Pierside reaches the engine again, and the notification center says so.
+- **Edit and Pull & recreate keep containers that share a network.** Containers started with `--network container:<name>` (behind a VPN container, for example) stopped working for good when that one was replaced, and couldn't be edited themselves. They are now named in the question and recreated with it.
+- **Edit no longer changes the image without a word.** When a newer image had been pulled under the same tag, any edit that recreates the container also moved it to that image. The dialog now says so and can keep the one it runs.
+- **Edit keeps all options.** A cleared entrypoint, a fixed MAC address, a network's gateway priority, and what a mount has besides its path (`z`, a subpath, a tmpfs size) were lost by a recreate or a change of that row. Values and commands with several lines are kept and can be pasted.
+- **Compose: Up and Down keep how a project was started.** `--env-file` and `--project-directory` from the terminal were forgotten, so **Up** could recreate containers with missing or other values. Both are now kept, and the env files can be seen and changed in the dialog.
+- **Fixed: Pull & recreate used the settings from before the pull,** so a rename or a new limit made while a long pull ran was undone.
+- **Fixed: starting a container connected it again to a network you had taken it off.**
+- **Fixed: an image that declares a volume couldn't be run from the Run dialog** without naming a volume or removing the row.
+- **Fixed: arguments with quotes inside a word** (`--label="a b"`) were split in the wrong place in Run, Edit, Build and Compose options.
+- **Build dialog:** a note that build arguments end up in the image's history, and what to use for passwords instead.
+- **Fixed: the tag list in the Pull dialog** could keep asking a faulty registry without end.
+- **Older versions stay installable.** The images of all releases are now kept, from 2.4.0 on (on Docker Hub from 2.6.0 on); before, only the newest few were, and an older app that couldn't download its own blamed the internet connection.
+
+### Files
+
+- **Files: unsaved changes are no longer lost without a question.** Going to another page, switching the engine or reloading dropped an open edit, and so did a restart of the container. Pierside now asks first, and an edit stays open when its container restarts, stops or is removed. What you type while a file is being saved also stays.
+- **Saving a file asks before it overwrites someone else's change:** when the file was changed, deleted or created on the server or in the container since you opened it, Pierside says so and keeps your text.
+- **Files: replacing a file by an upload keeps its owner and permissions.** A private file became readable for everyone, a script could no longer be run, and a link turned into a file. An upload onto a link is now refused, with the path it leads to.
+- **Files: a full disk no longer destroys the file you save.** Its old contents are put back, also on SSH servers.
+- **Fixed: Files could delete the wrong file, or say "deleted" for one that was still there,** when a name held a line break or wasn't in UTF-8. The first now show under their real name, the second are listed only.
+- **Fixed: changes to a stopped container's files could vanish.** When a folder the container mounts was deleted from the computer, an edit or upload under it was reported as saved. It is now refused.
+- **Fixed: deleting or changing permissions of a big folder** in a volume or a container without a shell stopped after a minute, half done.
+- Files: a program in a container can no longer use an upload or a new folder to become the owner of another file.
+
+### Several engines and servers
+
+- **Two windows: an action can no longer land on the wrong engine.** When one window switched to another engine, a second window still showed the old one's volumes, images, networks and projects, and deleting one there deleted the one of the same name on the new engine. Now such an action is refused, also when the switch comes in the middle of it, and the second window starts over on the new engine. It waits, and says so, while a dialog is open, a file isn't saved or a command is running in it.
+- **Fixed: port forwards to SSH engines in the desktop app** didn't carry any data. A forward also comes back when its helper container was removed, and reaches a port that is published on one address only.
+- **Fixed: a push, build or Compose run on a server that had already finished** was shown as stopped when you pressed Cancel at the end.
+- **Fixed: server file downloads that were cancelled** kept a session on the server; after ten, nothing over SSH worked until a reconnect.
+- **Root terminal:** what runs in it now also ends when the connection to the server is lost, as it says, at the latest after 15 minutes.
+- **Alerts:** a Swarm service whose tasks run out of memory or are unhealthy is one alert that can be muted, not one for every new container. A server with a dead network mount no longer collects hanging `df` processes; Pierside says so once and goes on watching memory and load.
+- **Fixed: merged logs stopped for good** when the engine couldn't be reached for a moment, and a server's Compose run, build or push was shown as failed although it went on.
+- **Fixed:** opening the notification of a local Compose run while on a server showed the server's project of the same name. Pressing Enter on a notification's small buttons also opened the notification.
+
+### Desktop app
+
+- **Desktop app: a port that is already in use no longer stops the start.** When another program holds the port Docker picked for the backend, which Docker in WSL doesn't notice, Pierside moves its backend to a free one. Before, every start failed after a minute.
+- **Desktop app: an open window stays on its engine.** When the docker command's current context changed while Pierside was open (`docker context use`, or Docker Desktop starting), Compose, pushes and the console went to the other engine while the window still showed the first. They now stay on the window's engine; the next start follows the change.
+- **Desktop app: Docker's settings file stays whole.** When `config.json` couldn't be read for a moment while Pierside added its folder for Compose, it was replaced, with your registry logins and other settings gone. The same is fixed for the user's `Path`.
+- **Desktop app:** choosing another engine while Pierside is starting no longer sends the rest of that start's steps to the newly chosen engine.
+- **Fixed: Pierside could disappear when Windows refused to start an update's installer** (a virus scanner or a company policy), and couldn't be opened again until its process was ended. It now starts again and says why the update wasn't installed.
+- **Fixed: Install WSL… asked for a Windows restart although nothing was installed** when you said no to Windows' permission prompt, or when the setup couldn't start. It now says what happened.
+- Desktop app: the small helper that sets up AI clients is built with a current version of Go, which still gets security fixes.
+
+### Pierside's own engine
+
+- **Pierside's own engine: networks with an address range of their own work and are separated.** Containers in a network with its own `subnet:` (as in some Compose files) had no internet, and could reach containers in other such networks. Both are fixed, also for networks with IPv6, which could reach each other over it.
+- **Pierside's own engine: an update that is cut off is finished at the next start.** The update replaced the very programs it ran on, so a crash or power cut in the middle could leave an engine that no longer started. The new version is now unpacked and checked beside the old one first, and puts itself in place with tools of its own.
+- **Pierside's own engine: a failed download no longer stops Pierside from starting.** When the new version of the engine can't be downloaded (you are offline, for example), the engine you have starts, **About** says why, and the next start tries again.
+- **Pierside's engine:** a start that takes longer than a minute, with many containers on a slow disk, no longer counts as failed, so good settings aren't taken back. When Windows can't remove the engine at an uninstall, its data stays and you are told how to remove it.
+- **Pierside's own engine: log settings that can't work are refused.** Choosing another log driver kept the size limits, with which the engine didn't start, and a mistyped size stopped every new container from starting.
+- **Pierside's own engine: compacting its disk runs nothing another program can change.** The commands for Windows' `diskpart`, which run with administrator rights, were in a file that any program of yours could rewrite just before. They are now in a new folder only administrators can write to.
+- **Fixed: saying No to Windows' permission prompt while compacting the engine's disk** was reported as a failure, with garbled letters on a Windows that isn't in English. Pierside now says that nothing was compacted because permission was refused.
+- Pierside's own engine: containerd 2.4.4.
+
+### Also fixed
+
+- **Fixed: Pierside could run out of memory** through very long log lines, a registry's oversized answer, an image with a huge package list, a container whose shell prints without end, or an AI script. Each now has a limit, with a message that says so.
+- **Fixed:** a notification marked as unread became read again when the notification center closed.
+
 ## 2.7.2 - 2026-12-20
 
 - **Desktop app on Windows: shutting down Windows stops the containers on Pierside's own engine cleanly.** When you shut down, restart or sign out while Pierside runs, also in the tray, it now stops them as `docker stop` would. Before, they were cut off. Windows waits for this, up to 20 seconds, and may show "Stopping the containers on Pierside's engine" meanwhile. If Pierside itself crashes, the engine now stops its containers cleanly too.

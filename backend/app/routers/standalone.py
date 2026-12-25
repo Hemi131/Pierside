@@ -1,4 +1,4 @@
-"""Standalone window: the UI served by the backend itself (http://localhost:<published port>/app/).
+"""Standalone window: the UI served by the backend itself (http://127.0.0.1:<published port>/app/).
 
 Rancher Desktop embeds the extension next to its own navigation, which an extension can't hide.
 "Open in separate window" opens the same UI in the user's browser instead. To avoid putting the
@@ -7,19 +7,21 @@ token-authenticated vm.service path, the browser page redeems it once for the to
 from the URL.
 """
 
+import hashlib
+import hmac
 import json
 import logging
 import os
 import secrets
 import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from app.config import WS_TOKEN, public_port
 from app.services import hostenv
 from app.services.engines import DATA_DIR
-from app.services.store import write_json
+from app.services.store import read_json, write_json
 
 router = APIRouter(prefix="/standalone", tags=["standalone"])
 
@@ -40,7 +42,17 @@ async def create_ticket():
     _prune()
     ticket = secrets.token_urlsafe(24)
     _tickets[ticket] = time.monotonic() + TICKET_TTL_S
-    return {"url": f"http://localhost:{public_port()}/app/?ticket={ticket}", "expiresIn": TICKET_TTL_S}
+    # 127.0.0.1, not localhost: a browser tries [::1] first, where the port isn't published and any
+    # other program (or a container with host networking) can listen.
+    return {"url": f"http://127.0.0.1:{public_port()}/app/?ticket={ticket}", "expiresIn": TICKET_TTL_S}
+
+
+@router.get("/proof")
+async def proof(nonce: str = Query(pattern=r"^[0-9a-f]{32,128}$")):
+    """That this is the backend that has the session token, asked by the app and the window before they send
+    it (backend.rs `identify`, ui/src/host/proof.ts): another program can be on the port. No token needed
+    (security.py)."""
+    return {"proof": hmac.new(WS_TOKEN.encode(), f"pierside-proof:{nonce}".encode(), hashlib.sha256).hexdigest()}
 
 
 class Redeem(BaseModel):
@@ -60,14 +72,7 @@ MAX_PREFS_BYTES = 256 * 1024
 
 @router.get("/prefs")
 async def get_prefs():
-    try:
-        with open(PREFS_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {}
-    except Exception as e:
-        log.warning("cannot read %s: %s", PREFS_FILE, e)
-        return {}
+    return read_json(PREFS_FILE, dict, {})
 
 
 @router.put("/prefs")

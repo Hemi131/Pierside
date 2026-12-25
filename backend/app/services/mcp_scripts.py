@@ -37,6 +37,7 @@ Approvals (approval-mode profiles; a token profile is never asked):
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -47,10 +48,11 @@ from contextlib import asynccontextmanager
 
 import aiodocker
 
+from app.services import mcp_question
 from app.services.engines import LOCAL_URL
 from app.services.helper import HELPER_LABEL, OWNER_LABEL, install_id
-from app.services.mcp_access import APPROVAL_WAIT_S, Profile, approvals, clients, profiles, waiting
-from app.services.mcp_invoke import PLANNED, Called, Via, _target, call_detail, invoke, needs_confirm
+from app.services.mcp_access import APPROVAL_WAIT_S, Profile, approvals, clients, profiles, short_target, waiting
+from app.services.mcp_invoke import PLANNED, Called, Via, _target, invoke, needs_confirm, shown
 from app.services.mcp_tools import (
     NOT_IN_SCRIPTS,
     RESULT_CHARS,
@@ -77,7 +79,9 @@ from app.services.mcp_tools import (
     _truncated,
     _TRUNCATED,
     allowed_tools,
+    bind,
     call_level,
+    meant,
     tool,
 )
 
@@ -94,7 +98,11 @@ MAX_TIMEOUT_S = 120
 # is lost, and the assistant might run the script again.
 WALL_S = 270
 MAX_CALLS = 500  # tool calls per run
-MAX_LINE_BYTES = 8 * 1024 * 1024  # one protocol line from the sandbox
+MAX_LINE_BYTES = 4 * 1024 * 1024  # a call from the sandbox: a 1 MB write_file, escaped
+MAX_OTHER_LINE_BYTES = 1024 * 1024  # any other line: the runner sends at most 64 K characters in one, escaped
+MAX_PRINT_LINES = 5000  # the runner sends one a second, before each call, or per 64 K characters
+MAX_RUN_BYTES = 64 * 1024 * 1024  # everything the sandbox may send in one run: reading it takes the backend's time
+CALL_START = b'{"t": "call"'
 SLOTS = 3  # sandboxes at a time
 SLOT_WAIT_S = 30
 OTHER_OUTPUT_CHARS = 4000  # what the sandbox wrote below Python (stderr stream), kept from the end
@@ -121,7 +129,7 @@ async def _take_slot(wait: float, busy: str) -> None:
     except asyncio.TimeoutError:
         raise ToolError(busy)
 
-STOPS = ("time", "wall", "calls", "connection", "protocol", "sandbox", "offPlan")
+STOPS = ("time", "wall", "calls", "connection", "protocol", "sandbox", "offPlan", "output")
 _STOP_TEXT = {
     "time": "The script reached its time limit and was stopped.",
     "wall": f"The script was stopped: everything together (waiting for the user included) may take at most {WALL_S} seconds.",
@@ -129,6 +137,7 @@ _STOP_TEXT = {
     "connection": "The connection was switched off, removed or changed in Pierside (AI access), or this session is no longer allowed, so the script was stopped.",
     "protocol": "The script wrote something to Pierside's channel that isn't its protocol, so it was stopped.",
     "sandbox": "The script ended without finishing (out of memory, processes or CPU time, or its sandbox failed).",
+    "output": f"The script printed or sent more than {MAX_RUN_BYTES // (1024 * 1024)} MB and was stopped.",
     "offPlan": "The script made a change that isn't in the plan the user allowed, so it was stopped.",
 }
 CHANGE_OUTCOMES = ("made", "failed", "refused", "stillRunning")
@@ -338,7 +347,9 @@ class ScriptRun:
         self.changes: list[dict] = []
         self._in_gate = False
         self.mode = cx.profile.scriptWrites if cx.profile.auth == "approval" else None  # as it was when the run started
-        self.kinds: set[str] = set()  # kind mode: tools the user allowed for the rest of the run
+        # Kind mode: what the user allowed for the rest of the run, as (tool, level, engine). A run_container
+        # with a host folder, or an edit that recreates, is another kind than one without.
+        self.kinds: set[tuple[str, str, str]] = set()
         # The planning run's changes: {key, line, needs, tool, engine}, and for a change naming a container
         # also `container` (its id then, None if none had that name) and `ref` (the name as given);
         # `newName` for a rename.
@@ -354,6 +365,7 @@ class ScriptRun:
         self._creating: tuple[str, tuple[str, str]] | None = None
         self._off_plan = False
         self.plan_size = 0
+        self.contents_left = mcp_question.PLAN_CONTENT_CHARS  # of the files' contents the plan's question may still show
         self.note = ""
 
     # -- the connection, looked up again before every call --
@@ -391,9 +403,8 @@ class ScriptRun:
 
     def _may_ask(self) -> bool:
         """Could a change this script can make need the user's approval? If not, planning is pointless.
-        run_container and edit_container count at their highest level (destructive with a host folder or
-        a recreate, see call_level)."""
-        return any(needs_confirm(self.profile, "destroy" if t.name in ("run_container", "edit_container") else t.level) for t in allowed_tools(self.profile) if t.name not in NOT_IN_SCRIPTS)
+        Tools whose level depends on their arguments (call_level) count at their highest."""
+        return any(needs_confirm(self.profile, "destroy" if t.name in ("run_container", "edit_container", "compose_up", "control_container", "control_project") else t.level) for t in allowed_tools(self.profile) if t.name not in NOT_IN_SCRIPTS)
 
     async def _container(self, engine: str, ref) -> str | None:
         """The id of the shared container `ref` names on that engine now (as the tools resolve it), or None."""
@@ -453,13 +464,19 @@ class ScriptRun:
                 if missing:
                     raise ToolError(f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} required")
                 entry = {"key": _key(name, args, engine), "line": _plan_line(name, args, target), "needs": p.auth == "approval" and needs_confirm(p, level), "tool": name, "engine": engine}
+                entry["content"] = mcp_question.content(args, self.contents_left)
+                entry["hidden"] = shown(args, target).hidden
+                if entry["content"]:
+                    self.contents_left -= entry["content"]["chars"] - entry["content"]["omitted"]
                 if "container" in args:
                     # Which container the user approves is the one the name means now (the script
                     # learns nothing from it: the answer is PLANNED either way).
                     if engine not in self.seen:
                         self.seen[engine] = await _all_ids(engine)
                     entry["ref"] = _ref(args["container"])
-                    entry["container"] = await self._container(engine, args["container"])
+                    was = await meant(Ctx(p, engine, await clients.get(engine), self.session), args["container"])
+                    entry["container"] = was.id
+                    entry["note"] = "; ".join(x for x in (f"this is {was.name}" if was.name else "", was.warning) if x)
                     if name == "rename_container":
                         entry["newName"] = _ref(args.get("new_name"))
                     elif name == "edit_container" and _ref(args.get("name")):
@@ -473,6 +490,10 @@ class ScriptRun:
                 key = _key(name, args, engine)
                 now = await self._container(engine, args["container"]) if "container" in args else None
                 match = next((e for e in self.left if e["key"] == key and self._same_container(e, now)), None)
+                if match is not None and not match["needs"] and p.auth == "approval" and needs_confirm(p, level):
+                    # The user changed the connection's setting after the plan: it was listed, not asked about.
+                    self._off_plan = True
+                    return "The user wants to be asked about such a change since they changed the connection, so it wasn't made, and the script was stopped. Send the script again."
                 if match is not None:
                     self.left.remove(match)  # each allowed change once
                     if now is not None:
@@ -489,13 +510,19 @@ class ScriptRun:
                 return "This change isn't in the plan the user allowed, so it wasn't made, and the script was stopped."
             if p.auth != "approval" or not needs_confirm(p, level):
                 return None
-            if self.mode == "kind" and name in self.kinds:
+            if self.mode == "kind" and (name, level, engine) in self.kinds:
                 return None
-            answer = await self._ask("call", row, tool=name, target=target, detail=call_detail(args), via=self.label, kind_option=self.mode == "kind")
+            question = shown(args, target)
+            cx = was = None
+            if "container" in args:
+                cx = Ctx(p, engine, await clients.get(engine), self.session)
+                was = await meant(cx, args["container"])
+            answer = await self._ask("call", row, tool=name, target=target, detail="", asked=question, meant=was, via=self.label, kind_option=self.mode == "kind")
             if answer == "allow_kind" and self.mode == "kind":
-                self.kinds.add(name)
-                return None
-            if answer == "allow":
+                self.kinds.add((name, level, engine))
+            if answer in ("allow", "allow_kind"):
+                if was is not None:
+                    await bind(cx, args, was)
                 return None
             if answer == "timeout":
                 return f"The user didn't answer within {APPROVAL_WAIT_S} seconds; nothing was done."
@@ -506,7 +533,7 @@ class ScriptRun:
     # -- one call --
 
     def _change(self, name: str, args: dict, outcome: str, message: str = "") -> None:
-        entry = {"tool": name, "target": _target(args), "outcome": outcome}
+        entry = {"tool": name, "target": short_target(_target(args)), "outcome": outcome}
         if message:
             entry["message"] = message[:500]
         self.changes.append(entry)
@@ -631,6 +658,7 @@ class ScriptRun:
                 await self._send(stream, first)
                 buf = bytearray()
                 expected = 1
+                received = printed = 0
                 while True:
                     item = await self._next(frames)
                     if item is None:
@@ -639,6 +667,9 @@ class ScriptRun:
                     if kind == 2:
                         self.other = (self.other + data.decode("utf-8", "replace"))[-OTHER_OUTPUT_CHARS:]
                         continue
+                    received += len(data)
+                    if received > MAX_RUN_BYTES:
+                        raise _Stop("output")
                     buf += data
                     while True:
                         end = buf.find(b"\n")
@@ -648,15 +679,21 @@ class ScriptRun:
                             break
                         line = bytes(buf[:end])
                         del buf[: end + 1]
-                        if len(line) > MAX_LINE_BYTES:
+                        calling = line.startswith(CALL_START)
+                        if len(line) > (MAX_LINE_BYTES if calling else MAX_OTHER_LINE_BYTES):
                             raise _Stop("protocol")
                         try:
-                            msg = _utf8(json.loads(line))
+                            # A big one in a thread; the short pause lets everything else go on in between.
+                            msg = await asyncio.to_thread(_read_line, line) if len(line) > 64 * 1024 else _read_line(line)
                         except (ValueError, RecursionError):
                             raise _Stop("protocol")
-                        if not isinstance(msg, dict):
+                        await asyncio.sleep(0)
+                        if not isinstance(msg, dict) or calling != (msg.get("t") == "call"):
                             raise _Stop("protocol")
                         t = msg.get("t")
+                        printed += t == "print"
+                        if printed > MAX_PRINT_LINES:
+                            raise _Stop("output")
                         if t == "print":
                             self._printed(msg.get("text"))
                         elif t == "done":
@@ -750,7 +787,9 @@ class ScriptRun:
             self.planning = False
             return self._result()
         asked = [e for e in self.plan if e["needs"]]
-        also = [e["line"] for e in self.plan if not e["needs"]]
+        rest = [e for e in self.plan if not e["needs"]]
+        also = [_noted_line(e) for e in rest]
+        contents = {"items": [e["content"] for e in asked], "also": [e["content"] for e in rest], "hidden": any(e["hidden"] for e in self.plan)}
         if len(asked) > MAX_PLAN:
             raise ToolError(f"The script would make {len(asked)} changes that need the user's approval; at most {MAX_PLAN} in one plan. Nothing was changed; split the work.")
         long = next((e["line"] for e in self.plan if len(e["line"]) > PLAN_LINE_CHARS), None)
@@ -759,7 +798,7 @@ class ScriptRun:
         if asked:
             # The second run keeps its whole limit: the answer may take what is left beyond it.
             wait = min(APPROVAL_WAIT_S, self.wall_end - time.monotonic() - self.run_s - REMOVE_WAIT_S)
-            answer = await self._ask("plan", self.cx.row, limit=wait, tool="run_script", target=self.label, detail="", items=[e["line"] for e in asked], also=also, script=self.code, via=self.label)
+            answer = await self._ask("plan", self.cx.row, limit=wait, tool="run_script", target=self.label, detail="", items=[_noted_line(e) for e in asked], also=also, contents=contents, script=self.code, via=self.label)
             if answer == "timeout":
                 raise ToolError(f"The user didn't answer within {max(0, round(wait))} seconds; nothing was changed. Ask them to look at Pierside (AI access), then send the script again.")
             if answer != "allow":
@@ -831,7 +870,17 @@ def _utf8(value):
 
 def _key(name: str, args: dict, engine: str) -> str:
     """A change as the plan knows it: tool, engine and exact arguments."""
-    return json.dumps([name, engine, args], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(json.dumps([name, engine, args], sort_keys=True).encode()).hexdigest()  # a digest: args can be megabytes
+
+
+def _read_line(line: bytes):
+    return _utf8(json.loads(line))
+
+
+def _noted_line(entry: dict) -> str:
+    """A planned change as the user reads it, with what they should know about its container. The
+    assistant gets the line alone (`unused`)."""
+    return entry["line"] + (f" [{entry['note']}]" if entry.get("note") else "")
 
 
 def _ref(value) -> str:
@@ -846,9 +895,11 @@ async def _all_ids(engine: str) -> set[str]:
 
 
 def _plan_line(name: str, args: dict, target: str) -> str:
-    """A planned change as the user reads it (content by its length only, as in a call's question)."""
-    detail = "; ".join(call_detail(args).splitlines())
-    return " ".join(x for x in (name.replace("_", " "), target, f"({detail})" if detail else "") if x)
+    """A planned change as the user reads it (a file's content is shown under it)."""
+    try:
+        return mcp_question.plan_line(name, args, target)
+    except mcp_question.TooLong as e:
+        raise ToolError(str(e)) from None
 
 
 def _bound_output(data: dict, text: str, omitted_before: int) -> None:

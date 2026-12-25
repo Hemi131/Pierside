@@ -153,7 +153,7 @@ async def _scan_locked(docker: aiodocker.Docker, engine_id: str, image_id: str, 
         phase("scanning")
         output, java, why = await scan(info)
     phase("saving")
-    parsed = scanner.parse_report(output.report)
+    parsed, named = await scanner.read_report(output.report, ref)
     result = {
         "imageId": image_id,
         "ref": ref,
@@ -169,7 +169,7 @@ async def _scan_locked(docker: aiodocker.Docker, engine_id: str, image_id: str, 
         "method": "image-mount" if mount else "image-save",
         **parsed,
     }
-    await asyncio.to_thread(scanstore.save, image_id, result, scanner.name_report(output.report, ref))
+    await asyncio.to_thread(scanstore.save, image_id, result, named)
     _announce(image_id)
     return result
 

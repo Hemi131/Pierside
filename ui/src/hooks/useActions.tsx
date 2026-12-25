@@ -6,7 +6,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { api, ApiError } from "../api/ddclient";
 import type { Container } from "../api/types";
-import { copyText } from "../utils/format";
+import { copyText, onWindows } from "../utils/format";
 import { isExtensionProject } from "../utils/extension";
 import { RANCHER_WARNING, useFeedback } from "../components/Feedback";
 
@@ -173,26 +173,28 @@ export function useActions() {
   );
 
   const deleteProject = useCallback(
-    async (name: string, count: number) => {
+    async (name: string, all: Container[], shown: Container[] = all) => {
+      const count = all.length;
+      const hidden = all.filter((c) => !shown.some((s) => s.id === c.id)).map((c) => c.name);
       const ok = await confirm({
         title: "Delete compose project?",
-        message: `All ${count} container${count > 1 ? "s" : ""} of "${name}" and its networks will be removed. Volumes are kept.`,
+        message: `All ${count} container${count > 1 ? "s" : ""} of "${name}" and its networks will be removed. Volumes are kept.${hidden.length ? ` That includes ${hidden.length} the list doesn't show now: ${hidden.slice(0, 5).join(", ")}${hidden.length > 5 ? ", …" : ""}.` : ""}`,
         warning: isExtensionProject(name) ? RANCHER_WARNING.extension : undefined,
         confirmLabel: "Delete forever",
         destructive: true,
       });
       if (!ok) return false;
-      return run(projectKey(name), "delete", () => api.del(`/projects/${encodeURIComponent(name)}`), `Project ${name} deleted`);
+      return run(projectKey(name), "delete", () => api.del(`/projects/${encodeURIComponent(name)}?${all.map((c) => `seen=${c.id.slice(0, 12)}`).join("&")}`), `Project ${name} deleted`);
     },
     [confirm, run],
   );
 
   const copyRunCommand = useCallback(
-    async (c: Container) => {
+    async (c: Container, shell: "sh" | "powershell" = onWindows ? "powershell" : "sh") => {
       try {
-        const { command } = await api.get<{ command: string }>(`/containers/${c.id}/run-command`);
+        const { command } = await api.get<{ command: string }>(`/containers/${c.id}/run-command?shell=${shell}`);
         await copyText(command);
-        toast("success", "docker run command copied to clipboard", { keep: false });
+        toast("success", `docker run command copied, for ${shell === "powershell" ? "PowerShell" : "a Linux or macOS shell"}`, { keep: false });
       } catch (e) {
         toast("error", (e as Error).message);
       }

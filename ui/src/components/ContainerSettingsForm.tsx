@@ -24,6 +24,7 @@ import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import AddIcon from "@mui/icons-material/Add";
 import RemoveCircleOutlineIcon from "@mui/icons-material/RemoveCircleOutline";
 import { useResource } from "../hooks/useResource";
+import { LineBreakField } from "./LineBreakField";
 import {
   argsText,
   ContainerSettings,
@@ -106,14 +107,14 @@ function ParsedField<T>({ value, format, parse, invalid, ...rest }: {
   }, [value]);
   const error = invalid?.(parse(text)) ?? null;
   return (
-    <TextField
+    <LineBreakField
       {...field}
       value={text}
       error={!!error}
       helperText={error ?? helperText}
-      onChange={(e) => {
-        setText(e.target.value);
-        onValue(parse(e.target.value));
+      onText={(t) => {
+        setText(t);
+        onValue(parse(t));
       }}
       InputProps={inputMono ? { sx: { fontFamily: "monospace", fontSize: 13 } } : undefined}
     />
@@ -133,7 +134,7 @@ function KeyValueRows({ rows, onChange, keyLabel, what, canRemoveFromImage = fal
       {rows.map((r, i) => (
         <Stack key={i} direction="row" spacing={1} alignItems="center">
           <TextField label={keyLabel} value={r.key} disabled={r.fromImage} onChange={(e) => set(i, { key: e.target.value })} sx={{ flex: 1 }} />
-          <TextField label="Value" value={r.value} onChange={(e) => set(i, { value: e.target.value })} sx={{ flex: 1 }} />
+          <LineBreakField label="Value" value={r.value} onText={(t) => set(i, { value: t })} sx={{ flex: 1 }} />
           {r.fromImage && <FromImage />}
           <RemoveButton
             label={what}
@@ -173,6 +174,7 @@ export function ContainerSettingsForm({ value, onChange, mode, facts, imageField
   const networksEditable = facts ? facts.networksEditable : true;
   const imageCmd = facts?.imageCmd ?? null;
   const imageEntrypoint = facts?.imageEntrypoint ?? null;
+  const noEntrypoint = value.entrypoint?.length === 0;
   const live = mode === "edit" ? "Changes here apply without restarting the container." : undefined;
 
   return (
@@ -241,6 +243,8 @@ export function ContainerSettingsForm({ value, onChange, mode, facts, imageField
                 label="Host path / volume"
                 value={v.kind === "tmpfs" ? "tmpfs (in memory)" : v.kind === "anonymous" ? "anonymous volume, kept" : v.source}
                 disabled={special}
+                placeholder={v.fixed ? "anonymous volume" : undefined}
+                InputLabelProps={v.fixed ? { shrink: true } : undefined}
                 title={v.kind === "anonymous" ? v.source : undefined}
                 onChange={(e) => set("volumes", value.volumes.map((x, j) => (j === i ? { ...x, source: e.target.value } : x)))}
                 sx={{ flex: 1 }}
@@ -248,7 +252,8 @@ export function ContainerSettingsForm({ value, onChange, mode, facts, imageField
               <TextField
                 label="Container path"
                 value={v.target}
-                disabled={special}
+                disabled={special || v.fixed}
+                helperText={v.options || undefined}
                 onChange={(e) => set("volumes", value.volumes.map((x, j) => (j === i ? { ...x, target: e.target.value } : x)))}
                 sx={{ flex: 1 }}
               />
@@ -259,7 +264,7 @@ export function ContainerSettingsForm({ value, onChange, mode, facts, imageField
               <RemoveButton
                 label="volume"
                 onClick={() => set("volumes", value.volumes.filter((_, j) => j !== i))}
-                hint={v.kind === "anonymous" ? "Without it the container gets a new, empty anonymous volume there (the old one stays on the engine)" : undefined}
+                hint={v.fixed ? "The image declares this volume: without the row Docker still makes an anonymous one" : v.kind === "anonymous" ? "Without it the container gets a new, empty anonymous volume there (the old one stays on the engine)" : undefined}
               />
             </Stack>
           );
@@ -346,9 +351,16 @@ export function ContainerSettingsForm({ value, onChange, mode, facts, imageField
               format={argsText}
               parse={textArgs}
               onValue={(v) => set("entrypoint", v)}
-              placeholder={imageEntrypoint ? argsText(imageEntrypoint) : "the image's (none)"}
+              disabled={noEntrypoint}
+              placeholder={noEntrypoint ? "none" : imageEntrypoint ? argsText(imageEntrypoint) : "the image's (none)"}
               helperText={value.entrypoint === null ? "Empty: the image's entrypoint" : undefined}
             />
+            {(imageEntrypoint || noEntrypoint) && (
+              <FormControlLabel
+                control={<Checkbox size="small" checked={noEntrypoint} onChange={(e) => set("entrypoint", e.target.checked ? [] : null)} />}
+                label="No entrypoint: run the command directly, not through the image's"
+              />
+            )}
           </Stack>
 
           {networksEditable ? (
@@ -407,7 +419,8 @@ export function settingsProblem(v: ContainerSettings, mode: "run" | "edit"): str
   if (Number.isNaN(v.cpus) || v.cpus < 0) return "CPUs must be a number";
   if (v.ports.some((p) => p.container.trim() && !/^\d+(\/(tcp|udp|sctp))?$/.test(p.container.trim()))) return "A container port is a number, e.g. 80 or 53/udp";
   if (v.volumes.some((x) => x.target.trim() && !x.target.trim().startsWith("/"))) return "A container path starts with /";
-  if (v.volumes.some((x) => x.target.trim() && !x.source.trim() && x.kind !== "anonymous" && x.kind !== "tmpfs")) return "A volume needs a host path or volume name";
+  if (v.volumes.some((x) => x.target.trim() && !x.source.trim() && x.kind !== "anonymous" && x.kind !== "tmpfs" && !(mode === "run" && x.fixed))) return "A volume needs a host path or volume name";
+  if (v.entrypoint?.length === 0 && !v.cmd) return "Without an entrypoint the container needs a command";
   if (v.env.some((e) => e.key.includes("="))) return "A variable name can't contain =";
   if (v.networks.some((n) => !n.name.trim())) return "Choose a network or remove the empty row";
   return null;

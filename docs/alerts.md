@@ -44,7 +44,7 @@ On the Containers page, a container that is restarting or unhealthy also shows i
 
 ## Swarm services
 
-A failing Swarm task is replaced by a new one each time, possibly on another node, so Pierside looks at the service's tasks instead of at single containers, twice a minute. It reports a service when the same task slot (for a global service: the same node) failed or was rejected three times within five minutes, and gives Swarm's reason, for example a non-zero exit code or an image that can't be found. Several replicas of a service each finishing once is not reported. When several of a service's tasks keep failing, as with an image that doesn't exist, it is one alert for the service. The same Swarm added as more than one engine (several managers) is reported once. This needs the active engine to be a Swarm manager.
+A failing Swarm task is replaced by a new one each time, possibly on another node, so Pierside looks at the service's tasks instead of at single containers, twice a minute. It reports a service when the same task slot (for a global service: the same node) failed or was rejected three times within five minutes, and gives Swarm's reason, for example a non-zero exit code or an image that can't be found. Several replicas of a service each finishing once is not reported. When several of a service's tasks keep failing, as with an image that doesn't exist, it is one alert for the service. A task that runs out of memory or turns unhealthy is reported for its service too, once, not for each container Swarm starts for it. The same Swarm added as more than one engine (several managers) is reported once. This needs the active engine to be a Swarm manager.
 
 ## Server alerts
 

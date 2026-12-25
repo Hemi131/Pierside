@@ -60,7 +60,7 @@ def _copied_labels(labels: dict | None) -> dict:
 async def _run(job: dict) -> None:
     same = job["source"] == job["target"]
     src = src_tunnel = dst = dst_tunnel = None
-    created = False
+    created = complete = False
     try:
         src, src_tunnel = await open_engine(job["source"], f"vcopy-src-{job['id']}")
         if same:
@@ -78,25 +78,36 @@ async def _run(job: dict) -> None:
         if existing is None:
             created = True  # first: a create cut short by a cancel may still have made it
             await volumexfer.create_volume(dst, job["name"], _copied_labels(v.get("Labels")))
+        # Containers running on the target volume would have it changed under them.
+        users = await volumexfer.running_users(dst, job["name"]) if existing is not None else []
+        if users and not job["stopTarget"]:
+            job["inUse"] = users
+            names = ", ".join(u["name"] for u in users)
+            raise XferError(f"{names} on {job['targetName']} {'uses' if len(users) == 1 else 'use'} the volume {job['name']} right now. Nothing was changed.", 409)
+        target_ids = [u["id"] for u in users]
         ids = [u["id"] for u in await volumexfer.running_users(src, job["volume"])] if job["stop"] else []
-        if ids:
+        if same:
+            ids = [i for i in ids if i not in target_ids]  # one that uses both is stopped once
+        if ids or target_ids:
             job["phase"] = "stopping"
-        async with volumexfer.stopped(src, ids):
+        async with volumexfer.stopped(dst, target_ids, job["target"]), volumexfer.stopped(src, ids, job["source"]):
             async with volumexfer.helper(src, job["volume"], False) as rcid, volumexfer.helper(dst, job["name"], True) as wcid:
-                if not created and not await volumexfer.is_empty(dst, wcid):
-                    if not job["replace"]:
-                        raise XferError(f"A volume named {job['name']} already exists on {job['targetName']} and has data in it", 409)
-                    job["phase"] = "emptying"
-                    await volumexfer.clear(dst, wcid)
+                if not created and not job["replace"] and not await volumexfer.is_empty(dst, wcid):
+                    raise XferError(f"A volume named {job['name']} already exists on {job['targetName']} and has data in it", 409)
                 job["phase"] = "transferring"
                 root = volumexfer.RootEntry()
-                await volumexfer.write_tar(dst, wcid, volumexfer.counted(root.watch(volumexfer.read_tar(src, rcid)), job))
-                await volumexfer.set_root(dst, wcid, root)
-            if ids:
+                chunks = volumexfer.counted(root.watch(volumexfer.read_tar(src, rcid)), job)
+                if created:
+                    await volumexfer.write_tar(dst, wcid, chunks)
+                    await volumexfer.set_root(dst, wcid, root)
+                else:  # its old data goes only once the whole copy is there
+                    await volumexfer.replace_contents(dst, wcid, chunks, root, on_swap=lambda: job.update(phase="replacing"))
+                complete = True
+            if ids or target_ids:
                 job["phase"] = "starting"
         job["state"] = "done"
     except asyncio.CancelledError:
-        job["state"] = "cancelled"
+        job["state"] = "done" if complete else "cancelled"  # too late: everything is there, only helpers were left to remove
         raise
     except XferError as e:
         job["state"] = "error"
@@ -140,7 +151,7 @@ def _record(job: dict) -> None:
         )
 
 
-async def start_copy(volume: str, target: str, name: str, stop: bool, replace: bool, size: int | None) -> dict:
+async def start_copy(volume: str, target: str, name: str, stop: bool, replace: bool, size: int | None, stop_target: bool = False) -> dict:
     source = engines.active_id
     if target != LOCAL_ID and target not in engines.registry.engines:
         raise EngineError("Unknown target engine")
@@ -161,6 +172,8 @@ async def start_copy(volume: str, target: str, name: str, stop: bool, replace: b
         "name": name,
         "stop": stop,
         "replace": replace,
+        "stopTarget": stop_target,  # stop the running containers that use the target volume meanwhile
+        "inUse": [],  # with an error: those containers (volumexfer.running_users)
         "state": "running",
         "phase": "connecting",
         "bytes": 0,

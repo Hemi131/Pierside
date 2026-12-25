@@ -2,9 +2,9 @@
 # Usage: ./make.ps1 <target> [-Suite <part of a test file name>] [-Full] [-Serial] [-DdContext <context>] [-Version X.Y.Z]
 #   Rancher Desktop:  build | install | uninstall | reinstall | dev | logs | test
 #   Docker Desktop:   dd-build | dd-install | dd-uninstall | dd-reinstall | dd-dev | dd-logs
-#   Desktop app:      app-dev | app-build | app-build-docker | engine-rootfs | engine-cli | engine-notices
+#   Desktop app:      app-dev | app-build | app-build-docker | engine-rootfs | engine-test | engine-cli | engine-notices
 param(
-    [Parameter(Position = 0)][ValidateSet("build", "install", "uninstall", "reinstall", "dev", "logs", "test", "app-dev", "app-build", "app-build-docker", "engine-rootfs", "engine-cli", "engine-notices", "dd-build", "dd-install", "dd-reinstall", "dd-uninstall", "dd-dev", "dd-logs")]
+    [Parameter(Position = 0)][ValidateSet("build", "install", "uninstall", "reinstall", "dev", "logs", "test", "app-dev", "app-build", "app-build-docker", "engine-rootfs", "engine-test", "engine-cli", "engine-notices", "dd-build", "dd-install", "dd-reinstall", "dd-uninstall", "dd-dev", "dd-logs")]
     [string]$Target = "build",
     [string]$Image = "pierside/extension",
     [string]$Tag = "dev",
@@ -80,7 +80,7 @@ function Find-DdBackend {
 function Start-DevUi([string[]]$Docker, [string]$Id) {
     if ($Id) {
         $hostPort = (& docker @Docker port $Id 8080/tcp | Select-Object -First 1) -replace '.*:', ''
-        $env:VITE_PIERSIDE_BACKEND = "http://localhost:$hostPort"
+        $env:VITE_PIERSIDE_BACKEND = "http://127.0.0.1:$hostPort"
         # Every request needs the session token, the dev UI's too.
         $env:VITE_PIERSIDE_TOKEN = (& docker @Docker exec $Id cat /run/pierside-token)
         Write-Host "Backend: $env:VITE_PIERSIDE_BACKEND"
@@ -262,6 +262,8 @@ switch ($Target) {
         Invoke-Checked docker @("buildx", "build", "--target", "out", "--build-arg", "VERSION=$v", "--output", "type=local,dest=app/engine/out", "app/engine")
         Get-ChildItem app/engine/out -Filter "pierside-engine-$v-*" | ForEach-Object { Write-Host "Engine: $($_.FullName)" }
     }
+    # Its firewall rules and updates, in privileged throwaway containers (dev/tests/engine/run.sh).
+    "engine-test" { Invoke-Checked (Join-Path $env:ProgramFiles "Git\bin\bash.exe") @("dev/tests/engine/run.sh") }
     # The docker CLI for Windows terminals that the app downloads on demand (cli_download.rs), cross-built from
     # the engine's own docker sources (sources/, from engine-notices) with the engine's version, into
     # app/engine/out/pierside-docker-cli-<v>-windows-x86_64.tar.gz (+ .sha256, cli-licenses.txt).

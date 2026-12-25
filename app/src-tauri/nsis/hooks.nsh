@@ -28,7 +28,16 @@
       nsExec::Exec '"$SYSDIR\wsl.exe" --unregister pierside-engine'
       Pop $R9
       ${EnableX64FSRedirection}
-      RMDir /r "$LOCALAPPDATA\${BUNDLEID}\engine"
+      ; Unregistering deletes the disk. One still there means that failed: WSL would be left with a distro
+      ; whose disk is gone, so nothing of the engine is deleted (nor the folder around it).
+      ${If} ${FileExists} "$LOCALAPPDATA\${BUNDLEID}\engine\distro\ext4.vhdx"
+        StrCpy $DeleteAppDataCheckboxState 0
+        ${IfNot} ${Silent}
+          MessageBox MB_OK|MB_ICONEXCLAMATION "Windows couldn't remove Pierside's engine (wsl --unregister, code $R9), so it was left as it is, with its containers and volumes.$\r$\n$\r$\nTo remove it later, run in a terminal: wsl --unregister pierside-engine"
+        ${EndIf}
+      ${Else}
+        RMDir /r "$LOCALAPPDATA\${BUNDLEID}\engine"
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 !macroend

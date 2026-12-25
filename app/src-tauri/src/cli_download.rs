@@ -206,8 +206,19 @@ fn unpack(archive: &Path, base: &Path, target: &Path) -> Result<(), String> {
             return Err(format!("The docker CLI is in use (a terminal running docker?), so it is updated at the next start: {e}"));
         }
     }
-    std::fs::rename(&fresh, target).map_err(|e| format!("{}: {e}", target.display()))?;
-    let _ = std::fs::remove_dir_all(&old);
+    put_in_place(&fresh, target, &old)
+}
+
+/// `fresh` becomes `target`; when that fails, the one there before (moved to `old`) comes back.
+fn put_in_place(fresh: &Path, target: &Path, old: &Path) -> Result<(), String> {
+    if let Err(e) = std::fs::rename(fresh, target) {
+        if old.exists() {
+            let _ = std::fs::rename(old, target);
+        }
+        let _ = std::fs::remove_dir_all(fresh);
+        return Err(format!("{}: {e}", target.display()));
+    }
+    let _ = std::fs::remove_dir_all(old);
     Ok(())
 }
 
@@ -303,19 +314,47 @@ fn write_config(file: &Path, text: &str) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let tmp = file.with_extension("json.pierside-part");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, file).map_err(|e| e.to_string())
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, file)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+/// config.json's bytes; None only when there is no such file. Any other failure (another program has it
+/// open, a network home that hiccups) is an error: taken as "missing", the whole file (logins, contexts)
+/// would be replaced by one with our folder alone.
+fn read_config(file: &Path) -> Result<Option<Vec<u8>>, String> {
+    let read = || match std::fs::read(file) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} can't be read, so it stays as it is: {e}", file.display())),
+    };
+    // Empty: most likely another program is writing it anew right now.
+    for _ in 0..5 {
+        match read()? {
+            Some(b) if b.iter().all(u8::is_ascii_whitespace) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            other => return Ok(other),
+        }
+    }
+    read()
+}
+
+/// config.json (or another JSON file of the CLI) changed by `f` (None: unchanged). Changed by someone else meanwhile: done again on that.
+pub(crate) fn change_config(file: &Path, f: impl Fn(Option<&[u8]>) -> Result<Option<String>, String>) -> Result<(), String> {
+    for _ in 0..5 {
+        let text = read_config(file)?;
+        let Some(next) = f(text.as_deref())? else { return Ok(()) };
+        if read_config(file)? == text {
+            return write_config(file, &next);
+        }
+    }
+    Err(format!("{} keeps changing, so it stays as it is", file.display()))
 }
 
 /// Our plugin folder in config.json while no other compose plugin is there, out of it once there is.
 fn sync_plugins_dir(ours: &Path) -> Result<(), String> {
     let Some(file) = crate::cli_context::config_dir().map(|d| d.join("config.json")) else { return Ok(()) };
-    let text = std::fs::read(&file).ok();
-    let add = !other_compose(text.as_deref(), ours);
-    if let Some(next) = config_with_plugins_dir(text.as_deref(), &ours.to_string_lossy(), add)? {
-        write_config(&file, &next)?;
-    }
-    Ok(())
+    change_config(&file, |text| config_with_plugins_dir(text, &ours.to_string_lossy(), !other_compose(text, ours)))
 }
 
 /// The installed CLI on the user's PATH and its plugins found (failures only logged).
@@ -344,9 +383,8 @@ pub fn uninstall_cleanup() {
         eprintln!("PATH: {e}");
     }
     if let Some(file) = crate::cli_context::config_dir().map(|d| d.join("config.json")) {
-        let text = std::fs::read(&file).ok();
-        if let Ok(Some(next)) = config_with_plugins_dir(text.as_deref(), &dir.join("cli-plugins").to_string_lossy(), false) {
-            let _ = write_config(&file, &next);
+        if let Err(e) = change_config(&file, |text| config_with_plugins_dir(text, &dir.join("cli-plugins").to_string_lossy(), false)) {
+            eprintln!("docker config.json: {e}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -370,15 +408,22 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect()
     }
 
+    /// The user's Path as read from the registry: its text and type. Only a value that isn't there counts as
+    /// empty; one that can't be read, or isn't text, must not be replaced by our folder alone.
+    pub fn path_value(read: std::io::Result<RegValue>) -> Result<(String, RegType), String> {
+        match read {
+            Ok(v) if matches!(v.vtype, RegType::REG_SZ | RegType::REG_EXPAND_SZ) => Ok((decode(&v.bytes), v.vtype)),
+            Ok(v) => Err(format!("the user's Path isn't text ({:?}), so it stays as it is", v.vtype)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), RegType::REG_EXPAND_SZ)),
+            Err(e) => Err(format!("the user's Path can't be read, so it stays as it is: {e}")),
+        }
+    }
+
     /// HKCU\Environment\Path changed by `f` (None: unchanged), its type kept (REG_EXPAND_SZ for a new
     /// one), then running programs told (Explorer, so new terminals get it).
     pub fn change_path(f: impl Fn(&str) -> Option<String>) -> Result<(), String> {
         let env = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE).map_err(|e| e.to_string())?;
-        let (current, vtype) = match env.get_raw_value("Path") {
-            Ok(v) => (decode(&v.bytes), v.vtype),
-            Err(_) => (String::new(), RegType::REG_EXPAND_SZ),
-        };
-        let vtype = if matches!(vtype, RegType::REG_SZ | RegType::REG_EXPAND_SZ) { vtype } else { RegType::REG_EXPAND_SZ };
+        let (current, vtype) = path_value(env.get_raw_value("Path"))?;
         let Some(next) = f(&current) else { return Ok(()) };
         env.set_raw_value("Path", &RegValue { bytes: encode(&next).into(), vtype }).map_err(|e| e.to_string())?;
         broadcast();
@@ -400,6 +445,28 @@ mod tests {
     use super::*;
 
     const DIR: &str = r"C:\Users\u\AppData\Local\dev.pierside.desktop\docker-cli";
+
+    #[test]
+    fn a_failed_swap_puts_the_old_cli_back() {
+        let base = std::env::temp_dir().join(format!("pierside-swap-{}", std::process::id()));
+        let (fresh, target, old) = (base.join("new"), base.join("cli"), base.join("old"));
+        for (d, v) in [(&fresh, "2"), (&old, "1")] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("docker.exe"), v).unwrap();
+        }
+        // The new one can't be moved (here: it is gone): the one before works on.
+        std::fs::remove_dir_all(&fresh).unwrap();
+        assert!(put_in_place(&fresh, &target, &old).is_err());
+        assert_eq!(std::fs::read_to_string(target.join("docker.exe")).unwrap(), "1");
+        // And a swap that works.
+        std::fs::rename(&target, &old).unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("docker.exe"), "2").unwrap();
+        put_in_place(&fresh, &target, &old).unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("docker.exe")).unwrap(), "2");
+        assert!(!old.exists() && !fresh.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn path_append_and_remove() {
@@ -434,6 +501,68 @@ mod tests {
         assert_eq!(config_with_plugins_dir(Some(b"  "), plugins, false).unwrap(), None, "empty file, nothing to take out");
         assert!(config_with_plugins_dir(Some(b"[1]"), plugins, true).is_err());
         assert!(config_with_plugins_dir(Some(br#"{"cliPluginsExtraDirs":"x"}"#), plugins, true).is_err());
+    }
+
+    #[test]
+    fn config_that_cannot_be_read_stays() {
+        let d = std::env::temp_dir().join(format!("pierside-config-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("config.json");
+        let add = |t: Option<&[u8]>| config_with_plugins_dir(t, r"C:\P\cli-plugins", true);
+        // Not there: a new one.
+        change_config(&file, add).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("cli-plugins"));
+        // A read that fails for another reason (here: a folder of that name) is no missing file.
+        let odd = d.join("odd.json");
+        std::fs::create_dir(&odd).unwrap();
+        assert!(change_config(&odd, add).unwrap_err().contains("stays as it is"));
+        let full = r#"{"auths":{"r.example":{"auth":"eDp5"}},"credsStore":"wincred"}"#;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::write(&file, full).unwrap();
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap(); // as a backup tool may
+            assert!(change_config(&file, add).unwrap_err().contains("stays as it is"));
+            drop(held);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), full);
+        }
+        // Empty while another program writes it anew: waited for.
+        std::fs::write(&file, "").unwrap();
+        let (f, t) = (file.clone(), full.to_string());
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::fs::write(f, t).unwrap();
+        });
+        change_config(&file, add).unwrap();
+        writer.join().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!((v["credsStore"].as_str(), v["cliPluginsExtraDirs"].as_array().map(Vec::len)), (Some("wincred"), Some(1)));
+        // Changed by another program between the read and the write: both changes are there.
+        std::fs::write(&file, full).unwrap();
+        let first = std::cell::Cell::new(true);
+        change_config(&file, |t| {
+            if first.replace(false) {
+                std::fs::write(&file, r#"{"currentContext":"new"}"#).unwrap();
+            }
+            add(t)
+        })
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!((v["currentContext"].as_str(), v.get("auths")), (Some("new"), None));
+        assert!(!d.join("config.json.pierside-part").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_that_cannot_be_read_stays() {
+        use std::io::{Error, ErrorKind};
+        use winreg::{enums::RegType, RegValue};
+        assert_eq!(imp::path_value(Err(Error::from(ErrorKind::NotFound))).unwrap().0, "");
+        assert!(imp::path_value(Err(Error::from(ErrorKind::PermissionDenied))).is_err());
+        assert!(imp::path_value(Ok(RegValue { bytes: vec![1u8, 0, 0, 0].into(), vtype: RegType::REG_DWORD })).is_err());
+        let text = RegValue { bytes: vec![b'C', 0, b':', 0, 0, 0].into(), vtype: RegType::REG_SZ };
+        assert_eq!(imp::path_value(Ok(text)).unwrap(), ("C:".to_string(), RegType::REG_SZ));
     }
 
     /// Live, Windows: the archive from make.ps1 engine-cli unpacked into a temp LOCALAPPDATA, twice (the

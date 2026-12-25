@@ -41,6 +41,7 @@ fn main() {
                 "app_licenses",
                 "update_check",
                 "update_install",
+                "update_take_error",
                 "autostart_get",
                 "autostart_set",
                 "close_behavior_get",

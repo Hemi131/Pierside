@@ -15,14 +15,13 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Question, View } from '../types'
 import { findServers, parsePort, type PiersideServer } from './config'
-import { anchorOf, answersFor, codesIn, isOurs, keyOf, type Answer, type Call } from './match'
+import { anchorOf, answersFor, codesIn, isOurs, keyOf, tooLong, type Answer, type Call } from './match'
 import { dueNotifications, headlineOf, notificationText, statusText } from './notify'
+import { ARM_MS, BAND, Shown, shownKey } from './timing'
 
 const EMPTY: View = { questions: [], armed: [], note: null, anchors: {}, placed: [] }
 const view = atom({ plugin: 'pierside', key: 'view' } as const, EMPTY)
 
-/** Allowing buttons appear only after a question has been shown this long (as in Pierside's prompt). */
-const ARM_MS = 700
 const POLL_MS = 1000
 /** Session and access questions stay open in Pierside for ten minutes after the call that asked returned. */
 const LINGER_MS = 600_000
@@ -37,7 +36,9 @@ let notifications = true
 const conns = new Map<string, Conn>()
 const codes = new Set<string>()
 const inFlight = new Map<string, Call[]>()
+/** When a question first came from Pierside (for the notification, not for the buttons: see `shown`). */
 const seenAt = new Map<string, number>()
+const shown = new Shown()
 const answered = new Set<string>()
 /** Question keys a system notification went out for. */
 const notified = new Set<string>()
@@ -188,7 +189,7 @@ async function tick($: EngineInterface): Promise<void> {
     }
     const running = runningIds()
     for (const id of [...placedNow]) if (!running.has(id)) placedNow.delete(id)
-    const armed = questions.map(keyOf).filter((k) => now - (seenAt.get(k) ?? now) >= ARM_MS)
+    const armed = shown.armed(now)
     const note = questions.length === 0 && unreachable ? `Pierside (${unreachable}) can't be reached from here: answer in Pierside's window.` : null
     const next: View = { questions, armed, note, anchors, placed: [...placedNow].sort() }
     if (JSON.stringify(next) !== JSON.stringify(current)) await update($, view, () => next)
@@ -214,10 +215,19 @@ async function syncPlaced($: EngineInterface): Promise<void> {
   await update($, view, (v) => (JSON.stringify(v.placed) === JSON.stringify(placed) ? v : { ...v, placed }))
 }
 
-async function answer($: EngineInterface, q: Question, a: Answer): Promise<void> {
+/** `place` is drawing this question (null: none); its buttons work once it has been there a moment. */
+async function markDrawn($: EngineInterface, place: string, q: Question | null): Promise<void> {
+  if (!q) shown.clear(place)
+  else if (shown.draw(place, keyOf(q), await $.clock.now())) $.clock.after(ARM_MS, () => void tick($).catch(() => undefined)) // the next poll draws them if this fails
+}
+
+async function answer($: EngineInterface, q: Question, a: Answer, place: string): Promise<void> {
   const k = keyOf(q)
-  // The press itself is the check: an allowing answer needs the question to have been on screen.
-  if (a.allows && (await $.clock.now()) - (seenAt.get(k) ?? Infinity) < ARM_MS) return
+  // The press itself is the check: an allowing answer needs the question to have been on screen, and no
+  // answer a moment ago (the second half of a double click).
+  const now = await $.clock.now()
+  if (a.allows && !shown.ready(place, k, now)) return
+  shown.answer(now)
   const s = servers.find((x) => x.profileId === q.profileId)
   if (!s) return
   const r = await call($, s, `/mcp-access/requests/${encodeURIComponent(q.id)}`, { decision: a.decision, createdAt: q.createdAt, answeredIn: 'Claude Code' })
@@ -247,11 +257,11 @@ function serverOfTool(tool: string): PiersideServer | undefined {
 
 /**
  * One question: who asks, the code to compare, what is asked, and the answers this place may give.
- * `more` counts the other questions waiting at the same place.
+ * `more` counts the other questions waiting at the same place (the call's id, or BAND).
  */
-function questionBox($: EngineInterface, e: ResolveArg, q: Question, v: View, more: number, framed: boolean) {
+function questionBox($: EngineInterface, e: ResolveArg, q: Question, v: View, more: number, framed: boolean, place: string) {
   const { Box, Text, Button } = $.ui.resolve(e)
-  const isArmed = v.armed.includes(keyOf(q))
+  const isArmed = v.armed.includes(shownKey(place, keyOf(q)))
   const answers = answersFor(q)
   const elsewhere =
     q.kind === 'session'
@@ -260,7 +270,9 @@ function questionBox($: EngineInterface, e: ResolveArg, q: Question, v: View, mo
         ? 'To add it to the connection for good, answer in Pierside.'
         : q.kind === 'script' || q.kind === 'plan'
           ? "Review it and answer in Pierside's window."
-          : null
+          : tooLong(q)
+            ? 'Too long to show here: read it and answer in Pierside.'
+            : null
   const frame = framed ? { borderStyle: 'round', borderColor: 'permission', paddingX: 1 } : { paddingX: 1 }
   return (
     <Box key={`q-${keyOf(q)}`} flexDirection="column" {...frame}>
@@ -276,13 +288,19 @@ function questionBox($: EngineInterface, e: ResolveArg, q: Question, v: View, mo
           <Text weight="bold">{q.code}</Text>
         </Text>
       </Box>
-      <Text>{headlineOf(q)}</Text>
-      {q.kind === 'call' && q.detail ? (
-        <Text dimColor wrap="truncate-end">
-          {q.detail}
+      <Text wrap="wrap">{headlineOf(q)}</Text>
+      {q.kind === 'call' && q.about ? (
+        <Text dimColor wrap="wrap">
+          {q.about}
         </Text>
       ) : null}
-      {q.kind === 'access' ? (q.items ?? []).map((item, i) => <Text key={`item-${i}`}>  • {item}</Text>) : null}
+      {q.kind === 'call' && q.warning ? (
+        <Text color="warning" wrap="wrap">
+          This container {q.warning}. An assistant renamed it.
+        </Text>
+      ) : null}
+      {q.kind === 'call' && q.detail ? <Text wrap="wrap">{q.detail}</Text> : null}
+      {q.kind === 'access' ? (q.items ?? []).map((item, i) => <Text key={`item-${i}`} wrap="wrap">  • {item}</Text>) : null}
       <Box flexDirection="row" justifyContent="space-between">
         <Box flexDirection="row" gap={1}>
           {answers.map((a, i) =>
@@ -292,7 +310,7 @@ function questionBox($: EngineInterface, e: ResolveArg, q: Question, v: View, mo
                 label={a.label}
                 variant={a.allows ? 'primary' : 'secondary'}
                 {...(i === 0 ? { autoFocus: true as const } : {})}
-                onPress={() => answer($, q, a)}
+                onPress={() => answer($, q, a, place)}
               />
             ) : (
               <Text key={a.decision} dimColor>
@@ -354,13 +372,14 @@ export const register: Register = (on, options) => {
     const v = await read($, view)
     const mine = questionsOf(v, p.tool_use_id)
     markPlaced($, p.tool_use_id, mine.length > 0 && p.onScreen !== null, v)
+    await markDrawn($, p.tool_use_id, p.onScreen !== null ? (mine[0] ?? null) : null)
     if (mine.length === 0) return next(e)
     const row = await next(e)
     const { Box } = $.ui.resolve(e)
     return (
       <Box flexDirection="column" borderStyle="round" borderColor="permission">
         {row}
-        {questionBox($, e, mine[0]!, v, mine.length - 1, false)}
+        {questionBox($, e, mine[0]!, v, mine.length - 1, false, p.tool_use_id)}
       </Box>
     )
   })
@@ -376,12 +395,13 @@ export const register: Register = (on, options) => {
     const mine = ids.flatMap((id) => questionsOf(v, id))
     for (const id of ids) markPlaced($, id, questionsOf(v, id).length > 0, v)
     if (mine.length === 0) return next(e)
+    await markDrawn($, `group ${ids[0]}`, mine[0]!)
     const group = await next(e)
     const { Box } = $.ui.resolve(e)
     return (
       <Box flexDirection="column" borderStyle="round" borderColor="permission">
         {group}
-        {questionBox($, e, mine[0]!, v, mine.length - 1, false)}
+        {questionBox($, e, mine[0]!, v, mine.length - 1, false, `group ${ids[0]}`)}
       </Box>
     )
   })
@@ -395,6 +415,7 @@ export const register: Register = (on, options) => {
       return !anchor || !v.placed.includes(anchor)
     })
     const q = rest[0]
+    await markDrawn($, BAND, e.props.hasSurvey ? null : (q ?? null))
     if (e.props.hasSurvey || (!q && !v.note)) return next(e)
     const { Box, Text } = $.ui.resolve(e)
     if (!q) {
@@ -407,7 +428,7 @@ export const register: Register = (on, options) => {
     // marginY keeps it apart from other mods' rows in the band (e.g. a usage row above or below).
     return (
       <Box flexDirection="column" marginY={1}>
-        {questionBox($, e, q, v, rest.length - 1, true)}
+        {questionBox($, e, q, v, rest.length - 1, true, BAND)}
       </Box>
     )
   })

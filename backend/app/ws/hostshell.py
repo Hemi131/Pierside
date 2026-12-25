@@ -11,6 +11,7 @@ does itself (the Docker console).
 """
 
 import asyncio
+import itertools
 import json
 import logging
 
@@ -26,7 +27,14 @@ from app.ws.common import accept_authorized
 router = APIRouter()
 log = logging.getLogger("pierside.hostshell")
 
-ROOT_HELPER_MAX_S = 7 * 24 * 3600  # if the backend ever dies with a session open, the helper ends by itself
+ROOT_HELPER_MAX_S = 7 * 24 * 3600
+# The helper ends by itself, and with it root's shell and what it started, when nobody has renewed it for
+# this long: the backend died, or the connection to the server is gone and doesn't come back.
+ROOT_KEEP_S = 15 * 60
+ROOT_RENEW_S = 4 * 60
+ROOT_WAIT = f"touch /keep; n=0; while [ -e /keep ] && [ $n -lt {ROOT_HELPER_MAX_S // ROOT_KEEP_S} ]; do rm /keep; n=$((n+1)); sleep {ROOT_KEEP_S} & wait $!; done"
+REMOVE_RETRY_S = (2, 5, 15, 30, 60)  # then every minute, until the helper has ended by itself anyway
+_removing: set[asyncio.Task] = set()
 ROOT_NOTICE = "\x1b[33mEverything started here ends when this terminal closes or loses its connection, tmux and nohup too.\r\nFor long jobs like upgrades use systemd-run.\x1b[0m\r\n"
 # Runs on the server, in its namespaces: root's own shell as a login shell, with a clean environment
 # (not the helper's). Not `su`: its PAM rules vary, and an account without a shell would fail it.
@@ -88,6 +96,35 @@ class _RootShell:
         self.helper = helper
         self.exe = None
         self.stream = None
+        self.renewing: asyncio.Task | None = None
+
+    async def _renew(self) -> None:
+        while True:
+            await asyncio.sleep(ROOT_RENEW_S)
+            try:
+                exe = await self.docker.containers.container(self.helper).exec(["touch", "/keep"], user="0")
+                async with exe.start(detach=False) as stream:
+                    await stream.read_out()
+            except Exception as e:
+                log.debug("root terminal: can't renew its helper: %s", e)  # tried again; else it ends
+
+    async def _remove(self) -> None:
+        """Until it is gone: closing after a lost connection finds the server unreachable at first."""
+        end = asyncio.get_running_loop().time() + ROOT_KEEP_S + 60
+        for n in itertools.count():
+            try:
+                await asyncio.wait_for(self.docker.containers.container(self.helper).delete(force=True), 20)
+                return
+            except aiodocker.DockerError as e:
+                if e.status in (404, 409):  # gone, or already being removed
+                    return
+                problem: Exception = e
+            except Exception as e:
+                problem = e
+            if self.docker.session.closed or asyncio.get_running_loop().time() > end:
+                log.warning("root terminal: couldn't remove its helper %s (%s); it ends by itself", self.helper[:12], problem)
+                return
+            await asyncio.sleep(REMOVE_RETRY_S[min(n, len(REMOVE_RETRY_S) - 1)])
 
     @classmethod
     async def open(cls, cols: int, rows: int) -> "_RootShell":
@@ -96,7 +133,7 @@ class _RootShell:
         c = await docker.containers.create(
             {
                 "Image": HELPER_IMAGE,
-                "Cmd": ["sleep", str(ROOT_HELPER_MAX_S)],
+                "Cmd": ["sh", "-c", ROOT_WAIT],
                 "Labels": helper_labels(**{f"{HELPER_LABEL}.rootshell": "true"}),
                 "NetworkDisabled": True,
                 "HostConfig": {"Privileged": True, "PidMode": "host", "NetworkMode": "none", "AutoRemove": True},
@@ -108,6 +145,7 @@ class _RootShell:
             self.exe = await c.exec(["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "/bin/sh", "-c", ROOT_LAUNCH], stdin=True, tty=True)
             self.stream = self.exe.start(detach=False)
             await self.stream.__aenter__()
+            self.renewing = asyncio.create_task(self._renew())
             try:
                 await self.exe.resize(h=rows, w=cols)
             except aiodocker.DockerError:
@@ -137,15 +175,18 @@ class _RootShell:
             return None
 
     async def close(self) -> None:
+        if self.renewing is not None:
+            self.renewing.cancel()
+        # The removal ends the shell; it goes on by itself when the first try fails.
+        task = asyncio.create_task(self._remove(), name="root-terminal-remove")
+        _removing.add(task)
+        task.add_done_callback(_removing.discard)
         if self.stream is not None:
             try:
-                await self.stream.close()
+                await asyncio.wait_for(self.stream.close(), 5)
             except Exception:
                 pass
-        try:
-            await self.docker.containers.container(self.helper).delete(force=True)
-        except Exception:
-            pass
+        await asyncio.wait({task}, timeout=5)
 
 
 async def _open(ws: WebSocket, cols: int, rows: int):

@@ -43,7 +43,7 @@ import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import KeyOutlinedIcon from "@mui/icons-material/KeyOutlined";
 import TerminalIcon from "@mui/icons-material/Terminal";
 import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
-import { api } from "../../api/ddclient";
+import { api, ApiError } from "../../api/ddclient";
 import { host } from "../../host";
 import { addToAssistant, Assistant, ASSISTANT_LABEL, canSetUp, installedAssistants, removeFromAssistants } from "../../api/assistants";
 import { useResource } from "../../hooks/useResource";
@@ -141,6 +141,15 @@ interface Activity {
   via?: string | null;
 }
 
+export interface ShownContent {
+  value: string;
+  chars?: number;
+  omitted?: number;
+}
+export interface ShownField extends ShownContent {
+  name: string;
+}
+
 export interface AccessRequest {
   id: string;
   /** session: may this assistant session use the connection; call: may this call run; access: may the
@@ -155,6 +164,16 @@ export interface AccessRequest {
   tool: string;
   target: string;
   detail: string;
+  /** For "call": every argument, short ones first; `omitted` characters of a file's new content aren't shown. */
+  fields?: ShownField[] | null;
+  /** For "plan": the file content each line of `items` / `also` writes, or null. */
+  itemContents?: (ShownContent | null)[];
+  alsoContents?: (ShownContent | null)[];
+  /** The container the call names: its id, image and age; and a name an assistant changed lately. */
+  about?: string;
+  warning?: string;
+  /** Characters that can't be seen were written out (\u202e, [600 spaces]). */
+  hidden?: boolean;
   /** For "script" and "plan": the script's code. */
   script?: string;
   /** A call or plan of a script: which one ("script 3fa2"). */
@@ -250,9 +269,10 @@ const ACTION_GROUPS: { title: string; note?: string; actions: ActionInfo[] }[] =
 ];
 const ACTIONS = ACTION_GROUPS.flatMap((g) => g.actions);
 
+// Only at line breaks: a stored "a,b" split here would become two patterns the user never allowed.
 const lines = (text: string) =>
   text
-    .split(/[\n,]/)
+    .split("\n")
     .map((s) => s.trim())
     .filter(Boolean);
 
@@ -353,12 +373,19 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
   const full = [
     ...prefix,
     ...(shown.token
-      ? ["exec", "-i", "-e", `PIERSIDE_MCP_TOKEN=${shown.token}`, backend, "python", "-m", "app.mcp_stdio"]
+      ? ["exec", "-i", "-e", "PIERSIDE_MCP_TOKEN", backend, "python", "-m", "app.mcp_stdio"]
       : ["exec", "-i", backend, "python", "-m", "app.mcp_stdio", "--profile", shown.profile.id]),
   ];
   const [command, ...args] = full;
-  const claude = `claude mcp add ${everywhere ? "--scope user " : ""}${name} -- ${full.join(" ")}`;
-  const devin = `devin mcp add ${everywhere ? "-s user " : ""}${name} -- ${full.join(" ")}`;
+  // The token goes into the assistant's own settings and from there into docker's environment, never into
+  // the command: every user of the computer can read a running program's arguments. WSLENV hands it on
+  // into the distro.
+  const env: Record<string, string> | null = shown.token
+    ? { PIERSIDE_MCP_TOKEN: shown.token, ...(prefix[0] === "wsl.exe" ? { WSLENV: "PIERSIDE_MCP_TOKEN/u" } : {}) }
+    : null;
+  const envArgs = Object.entries(env ?? {}).map(([k, v]) => ` -e ${k}=${v}`).join("");
+  const claude = `claude mcp add ${everywhere ? "--scope user " : ""}${name}${envArgs} -- ${full.join(" ")}`;
+  const devin = `devin mcp add ${everywhere ? "-s user" : ""}${envArgs} ${name} -- ${full.join(" ")}`.replace(/ {2,}/g, " ");
   const cli = tab === 0 ? { app: "Claude Code", command: claude } : { app: "Devin CLI", command: devin };
   const assistant: Assistant = tab === 0 ? "claude" : "devin";
   // Whether Pierside can add it itself (inside Rancher Desktop, with the assistant installed).
@@ -366,7 +393,7 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
   const addNow = async () => {
     setAdding(true);
     try {
-      await addToAssistant(assistant, name, full, here || undefined);
+      await addToAssistant(assistant, name, full, env, here || undefined);
       setUsed(true);
       setAdded({ assistant, ok: true, text: `Added to ${ASSISTANT_LABEL[assistant]} as ${name}, ${here ? `for ${here}` : "for all your projects"}.` });
     } catch (e) {
@@ -375,7 +402,7 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
       setAdding(false);
     }
   };
-  const json = JSON.stringify({ mcpServers: { [name]: { command, args } } }, null, 2);
+  const json = JSON.stringify({ mcpServers: { [name]: { command, args, ...(env ? { env } : {}) } } }, null, 2);
   return (
     <Dialog open onClose={() => void close()} maxWidth="md" fullWidth>
       <DialogTitle>Connect "{shown.profile.name}"</DialogTitle>
@@ -547,6 +574,61 @@ const TRUST_LABELS: { value: Trust; label: string }[] = [
   { value: "always", label: "Always trust (never ask)" },
 ];
 
+function formOf(p: Profile): Form {
+  return {
+    name: p.name,
+    god: p.god,
+    hostMounts: !!p.hostMounts,
+    uncheckedWrites: !!p.uncheckedWrites,
+    mayAsk: p.mayAsk !== false,
+    allEngines: p.allEngines,
+    engines: p.engines,
+    allContainers: p.allContainers,
+    pickedProjects: [],
+    pickedContainers: [],
+    projects: p.projects.join("\n"),
+    containers: p.containers.join("\n"),
+    actions: p.actions,
+    filePaths: p.filePaths.join("\n"),
+    showEnv: p.showEnv,
+    maxLogLines: String(p.maxLogLines),
+    auth: p.auth,
+    trust: p.trustAlways ? "always" : p.trustedUntil && p.trustedUntil * 1000 > Date.now() ? "month" : "none",
+    confirm: p.confirm,
+    scriptConfirm: p.scriptConfirm !== false,
+    scriptWrites: p.scriptWrites ?? "plan",
+  };
+}
+
+/** The permissions "show the values" matters for; without any of them it is neither shown nor saved. */
+const SHOWS_VALUES: Action[] = ["inspect", "manage", "images", "volumes", "compose", "swarmctl"];
+
+/** What a form saves. Trust is apart: it is only sent when the user changes it. */
+function bodyOf(f: Form) {
+  return {
+    name: f.name.trim(),
+    god: f.god,
+    hostMounts: f.god && f.hostMounts,
+    uncheckedWrites: (f.god || f.actions.includes("filewrite")) && f.uncheckedWrites,
+    mayAsk: f.mayAsk,
+    allEngines: f.allEngines,
+    engines: f.engines,
+    allContainers: f.allContainers,
+    projects: [...new Set([...f.pickedProjects, ...lines(f.projects)])],
+    containers: [...new Set([...f.pickedContainers, ...lines(f.containers)])],
+    actions: f.actions,
+    filePaths: lines(f.filePaths),
+    showEnv: f.showEnv && (f.god || SHOWS_VALUES.some((a) => f.actions.includes(a))),
+    maxLogLines: Number(f.maxLogLines) || 500,
+    auth: f.auth,
+    confirm: f.confirm,
+    scriptConfirm: f.scriptConfirm,
+    scriptWrites: f.scriptWrites,
+  };
+}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(Array.isArray(a) ? [...a].sort() : a) === JSON.stringify(Array.isArray(b) ? [...b].sort() : b);
+
 function EditDialog({
   open,
   editing,
@@ -554,6 +636,7 @@ function EditDialog({
   maxLogLines,
   onClose,
   onSaved,
+  onChanged,
 }: {
   open: boolean;
   editing: Profile | null;
@@ -561,42 +644,23 @@ function EditDialog({
   maxLogLines: number;
   onClose: () => void;
   onSaved: (connect: { profile: Profile; token: string | null } | null) => void;
+  /** The connection isn't any more what the dialog opened with: load it again. */
+  onChanged: (id: string) => Promise<void>;
 }) {
   const { toast } = useFeedback();
   const [f, setF] = useState<Form>(emptyForm);
   // Trust is only sent when the user changes it, so saving other edits doesn't restart a running period.
   const [trustTouched, setTrustTouched] = useState(false);
   const [busy, setBusy] = useState(false);
+  const content = useRef<HTMLDivElement>(null);
+  const [reloaded, setReloaded] = useState(false); // the values are newer than what the user typed (see onChanged)
+  useEffect(() => {
+    if (open) setReloaded(false);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
-    setF(
-      editing
-        ? {
-            name: editing.name,
-            god: editing.god,
-            hostMounts: !!editing.hostMounts,
-            uncheckedWrites: !!editing.uncheckedWrites,
-            mayAsk: editing.mayAsk !== false,
-            allEngines: editing.allEngines,
-            engines: editing.engines,
-            allContainers: editing.allContainers,
-            pickedProjects: [],
-            pickedContainers: [],
-            projects: editing.projects.join("\n"),
-            containers: editing.containers.join("\n"),
-            actions: editing.actions,
-            filePaths: editing.filePaths.join("\n"),
-            showEnv: editing.showEnv,
-            maxLogLines: String(editing.maxLogLines),
-            auth: editing.auth,
-            trust: editing.trustAlways ? "always" : editing.trustedUntil && editing.trustedUntil * 1000 > Date.now() ? "month" : "none",
-            confirm: editing.confirm,
-            scriptConfirm: editing.scriptConfirm !== false,
-            scriptWrites: editing.scriptWrites ?? "plan",
-          }
-        : emptyForm,
-    );
+    setF(editing ? formOf(editing) : emptyForm);
     setTrustTouched(false);
   }, [open, editing]);
 
@@ -642,7 +706,7 @@ function EditDialog({
     return () => {
       stale = true;
     };
-  }, [open, f.god, f.allContainers, engineIds]);
+  }, [open, editing, f.god, f.allContainers, engineIds]);
   useEffect(() => {
     if (open) sorted.current = false;
   }, [open, editing]);
@@ -667,29 +731,19 @@ function EditDialog({
   const save = async () => {
     setBusy(true);
     const body = {
-      name: f.name.trim(),
-      god: f.god,
-      hostMounts: f.god && f.hostMounts,
-      uncheckedWrites: (f.god || f.actions.includes("filewrite")) && f.uncheckedWrites,
-      mayAsk: f.mayAsk,
-      allEngines: f.allEngines,
-      engines: f.engines,
-      allContainers: f.allContainers,
-      projects: [...new Set([...f.pickedProjects, ...lines(f.projects)])],
-      containers: [...new Set([...f.pickedContainers, ...lines(f.containers)])],
-      actions: f.actions,
-      filePaths: lines(f.filePaths),
-      showEnv: f.showEnv,
-      maxLogLines: Number(f.maxLogLines) || 500,
-      auth: f.auth,
-      confirm: f.confirm,
-      scriptConfirm: f.scriptConfirm,
-      scriptWrites: f.scriptWrites,
+      ...bodyOf(f),
       ...(f.auth === "approval" && (trustTouched || !editing) ? { trust: f.trust } : {}),
     };
     try {
       if (editing) {
-        const r = await api.put<{ profile: Profile; token: string | null; withdrawnSessionGrants?: number }>(`/mcp-access/${editing.id}`, body);
+        // Only what was changed here, with the value it had when the dialog opened: an edit of something else
+        // mustn't undo what was allowed or taken away meanwhile (backend: ProfileStore.update).
+        // The switches bodyOf leaves out when they are not on show: as they are stored, so one that was left on
+        // unseen goes off with the next edit.
+        const before: Record<string, unknown> = { ...bodyOf(formOf(editing)), showEnv: editing.showEnv, hostMounts: editing.hostMounts, uncheckedWrites: editing.uncheckedWrites };
+        const changed = Object.entries(body).filter(([k, v]) => !same(v, before[k]));
+        const was = Object.fromEntries(changed.filter(([k]) => k !== "trust").map(([k]) => [k, editing[k as keyof Profile] ?? before[k]]));
+        const r = await api.put<{ profile: Profile; token: string | null; withdrawnSessionGrants?: number }>(`/mcp-access/${editing.id}`, { ...Object.fromEntries(changed), was });
         // An edit ends what was allowed for single sessions only (backend: Approvals.forget_grants).
         const n = r.withdrawnSessionGrants ?? 0;
         toast(
@@ -705,7 +759,11 @@ function EditDialog({
       }
       onClose();
     } catch (e) {
-      toast("error", (e as Error).message);
+      if (editing && e instanceof ApiError && e.status === 409) {
+        await onChanged(editing.id);
+        setReloaded(true);
+        content.current?.scrollTo({ top: 0 });
+      } else toast("error", (e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -714,8 +772,13 @@ function EditDialog({
   return (
     <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
       <DialogTitle>{editing ? "Edit connection" : "New connection"}</DialogTitle>
-      <DialogContent>
+      <DialogContent ref={content}>
         <Stack spacing={2} sx={{ mt: 1 }}>
+          {reloaded && (
+            <Alert severity="warning">
+              This connection was changed while you were editing it, so your changes weren&apos;t saved. It is shown here as it is now; make them again.
+            </Alert>
+          )}
           <TextField label="Name" placeholder="e.g. webshop logs" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} autoFocus fullWidth inputProps={{ maxLength: 60 }} />
 
           <Box sx={{ p: 1.5, border: 1, borderColor: f.god ? "error.main" : "divider", borderRadius: 1 }}>
@@ -929,13 +992,6 @@ function EditDialog({
                     sx={{ ml: 4, mt: 1, width: 220 }}
                   />
                 )}
-                {a.key === "inspect" && has("inspect") && (
-                  <FormControlLabel
-                    sx={{ ml: 3, display: "flex" }}
-                    control={<Checkbox size="small" checked={f.showEnv} onChange={(e) => setF({ ...f, showEnv: e.target.checked })} />}
-                    label="Also show the values of environment variables (they often hold passwords)"
-                  />
-                )}
                 {a.key === "filewrite" && has("filewrite") && noShellWrites({ ml: 3 })}
                 {a.key === "files" && (has("files") || has("filewrite")) && (
                   <TextField
@@ -956,6 +1012,22 @@ function EditDialog({
                 ))}
               </Box>
             ))}
+            {SHOWS_VALUES.some(has) && (
+              <Box sx={{ mt: 1.5 }}>
+                <FormControlLabel
+                  sx={{ alignItems: "flex-start" }}
+                  control={<Checkbox size="small" checked={f.showEnv} onChange={(e) => setF({ ...f, showEnv: e.target.checked })} sx={{ pt: 0.5 }} />}
+                  label={
+                    <>
+                      <Typography component="span">Show the values of environment variables</Typography>
+                      <Typography variant="body2" color={f.showEnv ? "warning.main" : "text.secondary"}>
+                        They often hold passwords. Also in images, Compose files and volume options. Without it the assistant sees only their names.
+                      </Typography>
+                    </>
+                  }
+                />
+              </Box>
+            )}
           </Box>
           )}
           <Box>
@@ -1393,6 +1465,12 @@ export function AccessView() {
       <EditDialog
         open={formOpen}
         editing={editing}
+        onChanged={async (id) => {
+          const now = (await api.get<{ profiles: Profile[] }>("/mcp-access")).profiles.find((p) => p.id === id);
+          void reload();
+          if (now) setEditing(now);
+          else setFormOpen(false); // removed meanwhile
+        }}
         engines={engines.data}
         maxLogLines={data?.maxLogLines ?? 5000}
         onClose={() => setFormOpen(false)}

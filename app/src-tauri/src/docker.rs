@@ -137,7 +137,47 @@ pub enum Choice {
 
 static CHOICE: Mutex<Choice> = Mutex::new(Choice::Context(None));
 
+/// The context the running start resolved for `Choice::Context(None)` (backend::ensure): every later
+/// command of this run stays on it, also when `docker context use` (or Docker Desktop, which makes its own
+/// current when it starts) changes it while the window is open. The next start follows the change.
+static PINNED: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn pin_context(name: Option<String>) {
+    *PINNED.lock().unwrap() = name;
+}
+
+/// DOCKER_CONTEXT for a native command: the chosen context, else the pinned one; none under DOCKER_HOST.
+fn context_env(choice: &Choice, pinned: Option<String>, docker_host: bool) -> Option<String> {
+    match choice {
+        Choice::Context(c) if !docker_host => c.clone().or(pinned),
+        _ => None,
+    }
+}
+
+/// A choice made while a start is running: it is used from the next start on. The running one goes on
+/// writing (create, remove, start of the backend) until it notices the cancel, and must stay on its engine.
+static NEXT: Mutex<Option<Choice>> = Mutex::new(None);
+
+/// The engine picked by the user: now, or with the next start while one is `starting`.
+pub fn choose(c: Choice, starting: bool) {
+    if starting {
+        *NEXT.lock().unwrap() = Some(c);
+    } else {
+        set_choice(c);
+    }
+}
+
+/// At the beginning of a start: the choice that waited for it.
+pub fn apply_next() {
+    let next = NEXT.lock().unwrap().take();
+    if let Some(c) = next {
+        set_choice(c);
+    }
+}
+
 pub fn set_choice(c: Choice) {
+    *NEXT.lock().unwrap() = None;
+    pin_context(None);
     *CHOICE.lock().unwrap() = c;
 }
 
@@ -191,7 +231,7 @@ fn build(docker: &Cli, args: &[&str], cwd: Option<&str>, tracked: bool) -> Comma
     match docker {
         Cli::Native(p) => {
             let mut c = cli_default_command(p, args);
-            if let (Some(name), None) = (context(), docker_host()) {
+            if let Some(name) = context_env(&choice(), PINNED.lock().unwrap().clone(), docker_host().is_some()) {
                 c.env("DOCKER_CONTEXT", name);
             }
             if let Some(dir) = cwd.filter(|d| Path::new(d).is_dir()) {
@@ -262,19 +302,35 @@ pub fn run(docker: &Cli, args: &[&str], timeout: Duration) -> Output {
 /// slow engine). Only for reads: a write cut in the middle may have half happened. A cancelled run
 /// looks like a timeout (code None).
 pub fn run_c(docker: &Cli, args: &[&str], timeout: Duration, cancel: &dyn Fn() -> bool) -> Output {
-    let started = Instant::now();
-    let out = run_untimed(command(docker, args), &docker.display(), timeout, cancel);
-    // PIERSIDE_TIMING=1 (development): how long each call of the start took.
-    if std::env::var_os("PIERSIDE_TIMING").is_some() {
-        eprintln!("{:>6} ms  docker {}", started.elapsed().as_millis(), shown_args(args));
-    }
-    out
+    run_timed(command(docker, args), docker, args, timeout, cancel)
 }
 
-/// The arguments as the timing lines show them: never the backend's session token (`docker run -e`).
-pub fn shown_args(args: &[&str]) -> String {
-    let secret = format!("{}=", crate::backend::TOKEN_ENV);
-    args.iter().map(|a| if a.starts_with(&secret) { format!("{secret}***") } else { a.to_string() }).collect::<Vec<_>>().join(" ")
+/// `run` with a secret in the CLI's environment (`docker run -e NAME`), never in its arguments, which
+/// every user of the computer can read (/proc/<pid>/cmdline).
+pub fn run_with_env(docker: &Cli, args: &[&str], name: &str, value: &str, timeout: Duration) -> Output {
+    run_timed(command_with_env(docker, args, name, value), docker, args, timeout, &|| false)
+}
+
+fn command_with_env(docker: &Cli, args: &[&str], name: &str, value: &str) -> Command {
+    let mut c = command(docker, args);
+    c.env(name, value);
+    if docker.wsl_distro().is_some() {
+        // Windows' variables reach the distro only when WSLENV names them (/u: only in that direction).
+        let mine = format!("{name}/u");
+        let all = std::env::var("WSLENV").ok().filter(|v| !v.is_empty()).map_or(mine.clone(), |v| format!("{v}:{mine}"));
+        c.env("WSLENV", all);
+    }
+    c
+}
+
+fn run_timed(cmd: Command, docker: &Cli, args: &[&str], timeout: Duration, cancel: &dyn Fn() -> bool) -> Output {
+    let started = Instant::now();
+    let out = run_untimed(cmd, &docker.display(), timeout, cancel);
+    // PIERSIDE_TIMING=1 (development): how long each call of the start took.
+    if std::env::var_os("PIERSIDE_TIMING").is_some() {
+        eprintln!("{:>6} ms  docker {}", started.elapsed().as_millis(), args.join(" "));
+    }
+    out
 }
 
 /// `run` without the app's chosen context: the CLI as the user's terminal has it.
@@ -436,6 +492,46 @@ mod tests {
 
     fn failed(stderr: &str) -> Output {
         Output { code: Some(1), stdout: String::new(), stderr: stderr.into() }
+    }
+
+    #[test]
+    fn a_choice_made_during_a_start_waits_for_the_next_one() {
+        // The only test (besides the live ones) that touches the process-wide choice.
+        set_choice(Choice::Context(Some("a".into())));
+        choose(Choice::Context(Some("b".into())), true);
+        assert_eq!(context().as_deref(), Some("a"), "the running start stays on its engine");
+        choose(Choice::Wsl("c".into()), true);
+        apply_next();
+        assert_eq!(choice(), Choice::Wsl("c".into()), "the last one counts");
+        apply_next();
+        assert_eq!(choice(), Choice::Wsl("c".into()));
+        choose(Choice::Context(Some("d".into())), false);
+        assert_eq!(context().as_deref(), Some("d"), "no start is running: at once");
+        choose(Choice::Wsl("e".into()), true);
+        set_choice(Choice::Context(None)); // e.g. the engine was removed: nothing waits any more
+        apply_next();
+        assert_eq!(choice(), Choice::Context(None));
+    }
+
+    #[test]
+    fn stays_on_the_context_the_start_resolved() {
+        let pin = || Some("work".to_string());
+        assert_eq!(context_env(&Choice::Context(None), pin(), false).as_deref(), Some("work"));
+        assert_eq!(context_env(&Choice::Context(None), None, false), None);
+        assert_eq!(context_env(&Choice::Context(Some("x".into())), pin(), false).as_deref(), Some("x"), "the app's own choice wins");
+        assert_eq!(context_env(&Choice::Context(None), pin(), true), None, "DOCKER_HOST wins");
+        assert_eq!(context_env(&Choice::Wsl("Ubuntu".into()), pin(), false), None);
+    }
+
+    #[test]
+    fn a_secret_goes_through_the_environment() {
+        for cli in [Cli::Native("docker".into()), Cli::Wsl { wsl: "wsl.exe".into(), distro: "d".into() }] {
+            let c = command_with_env(&cli, &["run", "-e", "PIERSIDE_WS_TOKEN", "img"], "PIERSIDE_WS_TOKEN", "s3cret");
+            assert!(c.get_args().all(|a| !a.to_string_lossy().contains("s3cret")));
+            let env = |n: &str| c.get_envs().find(|(k, _)| *k == n).and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
+            assert_eq!(env("PIERSIDE_WS_TOKEN").as_deref(), Some("s3cret"));
+            assert_eq!(env("WSLENV").is_some_and(|v| v.ends_with("PIERSIDE_WS_TOKEN/u")), cli.wsl_distro().is_some());
+        }
     }
 
     #[test]

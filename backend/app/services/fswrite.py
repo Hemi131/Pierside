@@ -16,7 +16,11 @@ there, so an upload that breaks off never replaces a file with part of another.
 Writes run as root, as through the archive API. Root denied (a container started with --cap-drop ALL
 has no DAC_OVERRIDE) → the same again as the container's own user. New files and folders get `owner`
 (volumes: the owner of the folder they're created in), otherwise the container's own user, as the
-archive API's copyUIDGID does; an edited file keeps its owner and mode (written in place).
+archive API's copyUIDGID does; an edited or replaced file keeps its owner and mode.
+
+The scripts give owner and mode through an open file (/proc/self/fd/N), never by the part's name:
+whoever may write in the folder could swap that name for a link, and root's chown or chmod would follow
+it. A new folder, which can't be held open like that, is given with `chown -h`.
 """
 
 import posixpath
@@ -28,7 +32,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 import aiodocker
 
 from app.services.docker_client import STREAM_TIMEOUT, get_docker
-from app.services.fsbrowse import PREVIEW_LIMIT, FsError, confine, run_in, run_script
+from app.services.fsbrowse import _MISSING_OR_DENIED, PREVIEW_LIMIT, FsError, confine, read_preview, run_in, run_script, version_of
 
 MAX_UPLOAD = 4 * 1024**3
 MAX_EDIT = PREVIEW_LIMIT  # what the preview shows is what can be edited
@@ -103,23 +107,59 @@ async def _as_root_then_user(change: Callable[[str], Awaitable], owner: Owner):
 
 # ---- uploads ----------------------------------------------------------------------------------------
 
-# In folder "$1", create the empty file "$2" (never an existing one).
-_PROBE = 'cd -- "$1" || exit 1; ( set -C; : > "$2" ) || exit 1'
-
-# In folder "$1": part "$2" must have "$3" bytes; give it owner "$5" (if any; best effort, as root
-# without CAP_CHOWN can't), then move it onto "$4" unless that is a folder (`mv` would move it into it).
-# The part is removed whenever it isn't moved.
-_PLACE = (
-    'cd -- "$1" || exit 1; '
-    'if [ "$(wc -c < "$2")" -ne "$3" ]; then rm -f -- "$2"; echo "The upload didn\'t arrive whole" >&2; exit 1; fi; '
-    'if [ -d "$4" ]; then rm -f -- "$2"; echo "$4 is a folder" >&2; exit 1; fi; '
-    'if [ -n "$5" ]; then chown -- "$5" "$2" 2>/dev/null; fi; '
-    'mv -f -- "$2" "$4" || { rm -f -- "$2"; exit 1; }'
+# Existing file "$F" gets the contents of "$P" in place (owner, mode, hard links and a link to it kept).
+# A disk that fills up meanwhile would leave it cut short, so its old contents are kept as "$B" (a new file)
+# first and put back when that happens; without room for them nothing is changed. If even that fails, "$B"
+# stays and the message names it. Signals wait until the file is whole again. Also hostfs's.
+OVERWRITE = (
+    '( : >> "$F" ) || exit 1; trap "" HUP INT TERM; umask 077; set -C; { set +C; '
+    'cat -- "$F" >&8 || { rm -f -- "$B"; echo "Its old contents couldn\'t be kept meanwhile, so $F wasn\'t changed" >&2; exit 1; }; '
+    'if ! cat -- "$P" > "$F"; then '
+    'if cat /proc/self/fd/8 > "$F"; then rm -f -- "$B"; echo "$F has its old contents again" >&2; '
+    'else echo "The old contents of $F couldn\'t be put back; they are in $B" >&2; fi; exit 1; fi; '
+    'rm -f -- "$B"; } 8> "$B" || exit 1; set +C; '
 )
 
-# The same, with the part's "$3" bytes read from the input first. umask: an exec starts with 0, the archive
-# API gives new files 644 and folders 755 (also in _SAVE, _MKDIR).
-_RECEIVE = 'umask 022; cd -- "$1" || exit 1; if ! ( set -C; head -c "$3" > "$2" ); then rm -f -- "$2"; exit 1; fi; ' + _PLACE
+# Whether the open part "$P" could be given owner and mode of the existing file "$F". Also hostfs's.
+LIKE_OLD = (
+    'O=$(stat -c %u:%g -- "$F") && M=$(stat -c %a -- "$F") && '
+    '{ [ "$O" = "$(stat -L -c %u:%g -- "$P")" ] || chown -- "$O" "$P" 2>/dev/null; } && chmod -- "$M" "$P" 2>/dev/null'
+)
+
+# Only a regular file is replaced. A link would become a file, or be followed to somewhere else (in a
+# volume's helper an absolute link leads out of the volume).
+_REPLACEABLE = (
+    'if [ -L "$F" ]; then echo "$F is a link to $(readlink -- "$F"): upload to that path, or delete the link first" >&2; exit 1; '
+    'elif [ -d "$F" ]; then echo "$F is a folder" >&2; exit 1; '
+    'elif [ -e "$F" ] && [ ! -f "$F" ]; then echo "$F is not a regular file" >&2; exit 1; fi; '
+)
+
+# In folder "$1", create the empty file "$2" (never an existing one), if an upload to "$3" can go there.
+# Prints "old" when "$3" exists.
+_PROBE = 'cd -- "$1" || exit 1; F="$3"; ' + _REPLACEABLE + '( set -C; : > "$2" ) || exit 1; if [ -e "$F" ]; then echo old; fi'
+
+# Part "$2" (open as fd 9) must have "$3" bytes, then becomes "$4": a new file gets owner "$5" (if any;
+# best effort, as root without CAP_CHOWN can't), an existing one's owner and mode are taken over; where
+# they can't be, it is written in place. The part is always gone afterwards.
+_PUT = (
+    'P=/proc/self/fd/9; F="$4"; '
+    'if [ "$(wc -c < "$P")" -ne "$3" ]; then echo "The upload didn\'t arrive whole" >&2; exit 1; fi; '
+    + _REPLACEABLE
+    + 'if [ ! -e "$F" ]; then if [ -n "$5" ]; then chown -- "$5" "$P" 2>/dev/null; fi; mv -f -- "$2" "$F" || exit 1; '
+    'elif ' + LIKE_OLD + '; then mv -f -- "$2" "$F" || exit 1; '
+    'else B="${2%.part}.old"; ' + OVERWRITE + 'fi; '
+)
+_PART = 'cd -- "$1" || exit 1; trap \'rm -f -- "$2"\' EXIT; '
+
+# The part came through the archive API: opened by name, so it must still be that file, not a link.
+_PLACE = (
+    _PART + '{ D=$(pwd -P); if [ "$(readlink /proc/self/fd/9)" != "${D%/}/$2" ]; then echo "The upload was replaced meanwhile" >&2; exit 1; fi; '
+    + _PUT + '} 9< "$2" || exit 1'
+)
+
+# The part's "$3" bytes come from the input. umask: an exec starts with 0, the archive API gives new files
+# 644 and folders 755 (also in _SAVE, _MKDIR); what replaces a file may be private until it has its mode.
+_RECEIVE = _PART + 'if [ -e "$4" ]; then umask 077; else umask 022; fi; set -C; { set +C; head -c "$3" >&9 || exit 1; ' + _PUT + '} 9> "$2" || exit 1'
 
 
 async def upload(cid: str, directory: str, name: str, size: int, body: AsyncIterator[bytes], root: str = "/", owner: Owner = None) -> str:
@@ -129,12 +169,14 @@ async def upload(cid: str, directory: str, name: str, size: int, body: AsyncIter
     name = _check_name(name)
     target = posixpath.join(directory, name)
     owner = owner or await default_owner(cid)
-    user, fast = await _as_root_then_user(lambda user: _probe(cid, directory, user), owner)
+    user, fast, old = await _as_root_then_user(lambda user: _probe(cid, directory, name, user), owner)
     part = _temp_name("part")
     chunks = _Body(body, size)
     if fast:
         info = _new_entry(part, owner)
         info.size = size
+        if old:
+            info.mode = 0o600  # until it has the old file's
         try:
             await _put_archive(cid, directory, _tar(info, chunks), keep_owner=owner is not None)
         except Exception as e:
@@ -149,14 +191,15 @@ async def upload(cid: str, directory: str, name: str, size: int, body: AsyncIter
     return target
 
 
-async def _probe(cid: str, directory: str, user: str) -> tuple[str, bool]:
-    """(user, whether the archive API sees `directory` as the container does). Asked with a new empty file
+async def _probe(cid: str, directory: str, name: str, user: str) -> tuple[str, bool, bool]:
+    """(user, whether the archive API sees `directory` as the container does, whether `name` exists there).
+    Refused here, before the body is read, when `name` is no file to replace. Asked with a new empty file
     created there through exec, as `user`; if the archive API finds that same file, it writes where the
     container looks. The probe is always removed."""
     probe = _temp_name("probe")
-    await run_script(_runner(cid, user), _PROBE, directory, probe, path=directory, what="Preparing the upload")
+    out = await run_script(_runner(cid, user), _PROBE, directory, probe, name, path=directory, what="Preparing the upload")
     try:
-        return user, await _archive_has(cid, posixpath.join(directory, probe))
+        return user, await _archive_has(cid, posixpath.join(directory, probe)), out.strip() == b"old"
     finally:
         await _remove(cid, posixpath.join(directory, probe), user)
 
@@ -264,27 +307,57 @@ _KIND = (
     'elif [ -f "$F" ]; then echo file; wc -c < "$F"; else echo other; fi'
 )
 
-# In folder "$1": the "$4" bytes of the input into part "$3" first, so file "$2" is changed only once all
-# of it is there. An existing file is written in place (keeps owner, mode and hard links); a new one is
-# the part moved into place, given owner "$5" (if any; best effort). Prints "created" or "changed".
+# In folder "$1": the "$4" bytes of the input into part "$3" first (fd 9), so file "$2" is changed only once
+# all of it is there. An existing file is written in place (OVERWRITE); a new one is the part moved into
+# place, given owner "$5" (if any; best effort). Prints "created" or "changed".
 _SAVE = (
-    'umask 022; cd -- "$1" || exit 1; F="$2"; T="$3"; '
-    'if ! ( set -C; head -c "$4" > "$T" ); then rm -f -- "$T"; exit 1; fi; '
-    'if [ "$(wc -c < "$T")" -ne "$4" ]; then rm -f -- "$T"; echo "The edit didn\'t arrive whole" >&2; exit 1; fi; '
-    'if [ -L "$F" ]; then rm -f -- "$T"; echo "$F was replaced by a link meanwhile" >&2; exit 1; fi; '
-    'if [ -e "$F" ]; then cat -- "$T" > "$F" || { rm -f -- "$T"; exit 1; }; rm -f -- "$T"; echo changed; '
-    'else if [ -n "$5" ]; then chown -- "$5" "$T" 2>/dev/null; fi; mv -f -- "$T" "$F" || { rm -f -- "$T"; exit 1; }; echo created; fi'
+    'cd -- "$1" || exit 1; F="$2"; T="$3"; P=/proc/self/fd/9; trap \'rm -f -- "$T"\' EXIT; '
+    'if [ -e "$F" ]; then umask 077; else umask 022; fi; set -C; { set +C; head -c "$4" >&9 || exit 1; '
+    'if [ "$(wc -c < "$P")" -ne "$4" ]; then echo "The edit didn\'t arrive whole" >&2; exit 1; fi; '
+    'if [ -L "$F" ]; then echo "$F was replaced by a link meanwhile" >&2; exit 1; fi; '
+    'if [ -e "$F" ]; then B="${T%.part}.old"; ' + OVERWRITE + 'echo changed; '
+    'else if [ -n "$5" ]; then chown -- "$5" "$P" 2>/dev/null; fi; mv -f -- "$T" "$F" || exit 1; echo created; fi; } 9> "$T" || exit 1'
 )
 
 
-async def save_text(cid: str, path: str, content: str, root: str = "/", owner: Owner = None) -> dict:
-    """Overwrite (or create) a text file, keeping owner and mode of an existing one."""
+NEW = "new"  # as a version: the file isn't there yet
+
+
+class Changed(FsError):
+    """The file isn't as it was when it was opened."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, 409)
+        self.detail = {"message": message, "changed": True}
+
+
+async def check_version(version: str | None, read) -> None:
+    """Refuse a save (Changed) when the file isn't what the editor opened: `version` as read_preview gave
+    it, or NEW. None: not checked (the user said to overwrite it)."""
+    if version is None:
+        return
+    try:
+        now = (await read())["version"]
+    except FsError as e:
+        if e.status != 404:
+            raise
+        now = NEW
+    if now == version:
+        return
+    if version == NEW:
+        raise Changed("A file with this name is there by now.")
+    raise Changed("The file was deleted after you opened it." if now == NEW else "The file was changed after you opened it.")
+
+
+async def save_text(cid: str, path: str, content: str, root: str = "/", owner: Owner = None, version: str | None = None) -> dict:
+    """Overwrite (or create) a text file, keeping owner and mode of an existing one. `version`: check_version."""
     full = confine(root, path)
     if full == root:
         raise FsError("Choose a file")
     raw = content.encode("utf-8")
     if len(raw) > MAX_EDIT:
         raise FsError("Edited files are limited to 1 MB", 413)
+    await check_version(version, lambda: read_preview(cid, root, path))
     folder, name = posixpath.split(full)
     owner = owner or await default_owner(cid)
 
@@ -304,10 +377,10 @@ async def save_text(cid: str, path: str, content: str, root: str = "/", owner: O
         return out.strip().endswith(b"created")
 
     created = await _as_root_then_user(save, owner)
-    return {"path": full, "size": len(raw), "created": created}
+    return {"path": full, "size": len(raw), "created": created, "version": version_of(raw)}
 
 
-_MKDIR = 'umask 022; cd -- "$1" || exit 1; mkdir -- "$2" || exit 1; if [ -n "$3" ]; then chown -- "$3" "$2" 2>/dev/null; fi; true'
+_MKDIR = 'umask 022; cd -- "$1" || exit 1; mkdir -- "$2" || exit 1; if [ -n "$3" ]; then chown -h -- "$3" "$2" 2>/dev/null; fi; true'
 
 
 async def make_dir(cid: str, path: str, root: str = "/", owner: Owner = None) -> dict:
@@ -329,12 +402,17 @@ async def make_dir(cid: str, path: str, root: str = "/", owner: Owner = None) ->
 # As the container's own user, as before: root may lack the rights it has (--cap-drop ALL).
 
 
+# `rm -rf` says nothing about a path that isn't there; deleting it is an error (also hostfs's).
+NOT_THERE = "No such file or folder"
+DELETE = 'P="$1"; [ -e "$P" ] || [ -L "$P" ] || ' + _MISSING_OR_DENIED + '; rm -rf -- "$P"'
+
+
 async def delete(cid: str, path: str, root: str = "/") -> dict:
     """Delete a file or a folder with everything in it (never the root itself)."""
     full = confine(root, path)
     if full == root:
         raise FsError("The top folder can't be deleted")
-    await run_script(lambda cmd: run_in(cid, cmd), 'rm -rf -- "$1"', full, path=path, what="Deleting")
+    await run_script(lambda cmd: run_in(cid, cmd), DELETE, full, "", NOT_THERE, path=path, missing=NOT_THERE, what="Deleting")
     return {"path": full}
 
 

@@ -36,7 +36,11 @@ _running: set = set()  # SSH processes measuring right now
 _generation = 0  # raised by cancel(): measurements queued before it give up
 
 
-DF_COMMAND = "df -P -k -T 2>/dev/null || df -P -k"
+# A dead network mount keeps df waiting for ever: ended after 15 s where the server has `timeout`.
+DF_COMMAND = (
+    'to=; if timeout 8 true 2>/dev/null; then to="timeout -s KILL 15"; elif timeout -t 8 true 2>/dev/null; then to="timeout -s KILL -t 15"; fi; '
+    "$to df -P -k -T 2>/dev/null || $to df -P -k"
+)
 
 
 async def filesystems() -> list[dict]:

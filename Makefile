@@ -10,7 +10,7 @@ DD_CONTEXT ?= desktop-linux
 # Rancher names the compose project rd-extension-<sanitised image id>.
 BACKEND_FILTER = label=com.docker.compose.service=pierside
 
-.PHONY: build install uninstall reinstall dev logs test dd-build dd-install dd-reinstall dd-uninstall dd-dev dd-logs app-sidecar app-dev app-build app-build-docker engine-rootfs engine-cli engine-notices
+.PHONY: build install uninstall reinstall dev logs test dd-build dd-install dd-reinstall dd-uninstall dd-dev dd-logs app-sidecar app-dev app-build app-build-docker engine-rootfs engine-test engine-cli engine-notices
 
 build:
 	docker build $(if $(VERSION),--build-arg VERSION=$(VERSION)) -t $(REF) .
@@ -28,7 +28,7 @@ reinstall: build uninstall
 # The backend's TCP port is picked by Docker; hand it and the session token to the dev UI.
 dev:
 	id=$$(docker ps -q --filter label=com.pierside.backend=true | head -n1); \
-	cd ui && VITE_PIERSIDE_BACKEND=http://localhost:$$(docker port $$id 8080/tcp | head -n1 | sed 's/.*://') \
+	cd ui && VITE_PIERSIDE_BACKEND=http://127.0.0.1:$$(docker port $$id 8080/tcp | head -n1 | sed 's/.*://') \
 	VITE_PIERSIDE_TOKEN=$$(docker exec $$id cat /run/pierside-token) npm run dev
 
 # Every suite in dev/tests (see make.ps1's Test-All): the Python ones in the image, with the working copy's
@@ -74,7 +74,7 @@ DD_HIDDEN = echo "Pierside's backend is not visible: make dd-install, then turn 
 
 dd-dev:
 	id=$$($(DD_BACKEND)); [ -n "$$id" ] || { $(DD_HIDDEN); }; \
-	cd ui && VITE_PIERSIDE_BACKEND=http://localhost:$$(docker --context $(DD_CONTEXT) port $$id 8080/tcp | head -n1 | sed 's/.*://') \
+	cd ui && VITE_PIERSIDE_BACKEND=http://127.0.0.1:$$(docker --context $(DD_CONTEXT) port $$id 8080/tcp | head -n1 | sed 's/.*://') \
 	VITE_PIERSIDE_TOKEN=$$(docker --context $(DD_CONTEXT) exec $$id cat /run/pierside-token) npm run dev
 
 dd-logs:
@@ -150,6 +150,10 @@ ENGINE_VERSION = $(or $(shell git rev-parse --short=12 HEAD:app/engine 2>/dev/nu
 engine-rootfs:
 	DOCKER_BUILDKIT=1 docker buildx build --target out --build-arg VERSION=$(ENGINE_VERSION) \
 	  --output type=local,dest=app/engine/out app/engine
+
+# Its firewall rules and updates, in privileged throwaway containers.
+engine-test:
+	bash dev/tests/engine/run.sh
 
 # After a package change: the packages' licence files and texts (committed), sources/ (gitignored).
 # --no-cache: apk add takes Alpine's newest revisions now, as CI does (a cached layer keeps old ones).

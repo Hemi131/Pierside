@@ -5,6 +5,7 @@ import {
   Box,
   Breadcrumbs,
   Button,
+  Chip,
   CircularProgress,
   Dialog,
   DialogActions,
@@ -40,7 +41,7 @@ import ArrowUpwardIcon from "@mui/icons-material/ArrowUpward";
 import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
 import CloseIcon from "@mui/icons-material/Close";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
-import { api } from "../api/ddclient";
+import { api, ApiError } from "../api/ddclient";
 import { downloadFromBackend, uploadToBackend } from "../api/download";
 import { copyText, formatBytes, relativeTime } from "../utils/format";
 import { MONO } from "../theme";
@@ -59,6 +60,9 @@ import EditOffOutlinedIcon from "@mui/icons-material/EditOffOutlined";
 import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
 import CheckIcon from "@mui/icons-material/Check";
 import { useElementWidth } from "../hooks/useElementWidth";
+import { useHoldPage } from "../hooks/useHoldPage";
+import { parseHash } from "../hooks/useRoute";
+import { addEdit } from "../api/unsaved";
 
 export interface FsEntry {
   name: string;
@@ -69,7 +73,16 @@ export interface FsEntry {
   mode: string;
   owner: string;
   linkToDir: boolean;
+  /** Its name isn't UTF-8 (shown escaped), so no request can name it: listed only. */
+  unusable?: boolean;
 }
+
+const UNUSABLE = "This name isn't UTF-8 text, so Pierside can only list it. Rename it in a terminal to open or change it.";
+/** A name as shown: control characters and those that turn the reading direction are written out, or
+ *  `report⏎x` would look like another file. */
+const visible = (name: string) =>
+  // eslint-disable-next-line no-control-regex
+  name.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, (c) => (c === "\n" ? "\\n" : c === "\t" ? "\\t" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
 
 /** What a search below a folder found. Entries carry their full path. */
 interface SearchResult {
@@ -87,6 +100,8 @@ interface Preview {
   truncated: boolean;
   binary: boolean;
   content: string | null;
+  /** What a save says it expects there still (backend: fswrite.check_version). */
+  version?: string | null;
 }
 
 export interface FileBrowserApi {
@@ -103,8 +118,6 @@ export interface FileBrowserApi {
     remove: string; // vm.service URL, POST {path}: a file, or a folder with its contents
     chmod: string; // vm.service URL, POST {path, mode, recursive}
   };
-  /** Changes this filesystem can't make, with the reason shown (a stopped container: no delete). */
-  cannot?: { delete?: string; chmodRecursive?: string };
   /** Sees every answer (server files: to show whether it went over SSH or through Docker). */
   onResult?: (result: unknown) => void;
   /** A failed request: resolve true to send it once more (e.g. after the user allowed something). */
@@ -194,8 +207,14 @@ function NameDialog({ title, dir, onClose }: { title: string | null; dir: string
   );
 }
 
-export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false }: {
+export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, start = "/", toolbar, goTo = false }: {
   fs: FileBrowserApi;
+  /** Changes this filesystem can't make now, with the reason shown (a stopped container: no delete). */
+  cannot?: { delete?: string; chmodRecursive?: string };
+  /** Another value reads the folder shown again (the container restarted). An open edit stays. */
+  version?: string;
+  /** Whether a file is open with unsaved changes. */
+  onEditing?: (editing: boolean) => void;
   emptyHint?: string;
   /** The folder shown first. */
   start?: string;
@@ -384,6 +403,23 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
     window.addEventListener("mouseup", onUp);
   };
 
+  useHoldPage(dirty || saving || !!uploading);
+  useEffect(() => (dirty && selected ? addEdit(visible(selected.split("/").pop() ?? ""), parseHash()) : undefined), [dirty, selected]);
+  useEffect(() => onEditing?.(dirty), [dirty, onEditing]);
+  useEffect(() => () => onEditing?.(false), [onEditing]);
+  // The latest text, for a save whose answer arrives while the user types on.
+  const typed = useRef({ draft, eol });
+  typed.current = { draft, eol };
+
+  const versionShown = useRef(version);
+  useEffect(() => {
+    if (versionShown.current === version) return;
+    versionShown.current = version;
+    load(wantPath.current);
+    if (selected && draft === null) loadPreview(selected);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [version]);
+
   /** Leaving the editor with unsaved changes asks first. */
   const leaveEditor = async () => {
     if (!dirty) return true;
@@ -409,6 +445,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
   const rowPath = (e: FsEntry) => (found ? e.path : join(path, e.name));
 
   const open = async (e: FsEntry) => {
+    if (e.unusable) return;
     if (!(await leaveEditor())) return;
     setDraft(null);
     setIsNew(false);
@@ -474,8 +511,8 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
     const p = join(path, e.name);
     const isDir = e.type === "dir";
     const ok = await confirm({
-      title: `Delete ${e.name}${isDir ? "/" : ""}?`,
-      message: isDir ? `The folder ${p} and everything in it will be permanently deleted.` : `${p} will be permanently deleted.`,
+      title: `Delete ${visible(e.name)}${isDir ? "/" : ""}?`,
+      message: isDir ? `The folder ${visible(p)} and everything in it will be permanently deleted.` : `${visible(p)} will be permanently deleted.`,
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -540,28 +577,42 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
     setDraft("");
   };
 
-  const save = async () => {
+  const save = async (overwrite = false) => {
     if (!fs.write || !selected || draft === null) return;
     setSaving(true);
     const seq = previewSeq.current; // opening another file meanwhile changes it
+    let again = false;
     try {
       const content = eol === "\r\n" ? draft.replace(/\r?\n/g, "\r\n") : draft.replace(/\r\n/g, "\n");
       const saveUrl = fs.write.save;
-      await call(() => api.put(saveUrl, { path: selected, content }));
+      const version = overwrite ? undefined : isNew ? "new" : (preview?.version ?? undefined);
+      const saved = await call(() => api.put<{ version?: string }>(saveUrl, { path: selected, content, version }));
       toast("success", `${selected.split("/").pop()} ${isNew ? "created" : "saved"}`);
       if (previewSeq.current === seq) {
         // Still on this file: show what was saved. (Otherwise another file is open now; leave it alone.)
         previewSeq.current++;
-        setPreview({ path: selected, size: new Blob([content]).size, truncated: false, binary: false, content });
-        setDraft(null);
+        setPreview({ path: selected, size: new Blob([content]).size, truncated: false, binary: false, content, version: saved.version });
         setIsNew(false);
+        // Typed on meanwhile: that stays, as an edit of what was just saved.
+        if (typed.current.draft === draft && typed.current.eol === eol) setDraft(null);
       }
       refreshIfStill(path);
     } catch (e) {
-      toast("error", (e as Error).message);
+      const changed = e instanceof ApiError && (e.detail as { changed?: boolean } | undefined)?.changed;
+      if (!changed) toast("error", (e as Error).message);
+      else if (
+        await confirm({
+          title: "Overwrite the file?",
+          message: `${(e as Error).message} Saving replaces it with what you have here. Cancel keeps your text in the editor, so you can compare or copy it first.`,
+          confirmLabel: "Overwrite",
+          destructive: true,
+        })
+      )
+        again = previewSeq.current === seq;
     } finally {
       setSaving(false);
     }
+    if (again) await save(true);
   };
 
   const download = (p: string) => {
@@ -857,13 +908,24 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
                   // A search result is shown with where it is, below the folder searched.
                   const label = found ? (found.path === "/" ? p.slice(1) : p.slice(found.path.length + 1)) : e.name;
                   return (
-                    <TableRow key={p} hover selected={selected === p} onClick={() => void open(e)} sx={{ cursor: e.type === "other" ? "default" : "pointer" }}>
+                    <TableRow
+                      key={e.unusable ? `unusable:${p}` : p}
+                      hover
+                      selected={selected === p && !e.unusable}
+                      onClick={() => void open(e)}
+                      sx={{ cursor: e.type === "other" || e.unusable ? "default" : "pointer" }}
+                    >
                       <TableCell sx={{ pr: 0 }}>
                         <EntryIcon e={e} />
                       </TableCell>
                       <TableCell sx={{ fontFamily: MONO, fontSize: 12.5, overflowWrap: "anywhere" }}>
-                        {label}
+                        {visible(label)}
                         {e.type === "dir" || e.linkToDir ? "/" : ""}
+                        {e.unusable && (
+                          <Tooltip title={UNUSABLE}>
+                            <Chip size="small" variant="outlined" label="Name not readable" sx={{ ml: 1, height: 18, fontFamily: "inherit", fontSize: 11 }} />
+                          </Tooltip>
+                        )}
                       </TableCell>
                       <TableCell align="right">{e.type === "file" ? formatBytes(e.size) : ""}</TableCell>
                       <TableCell>
@@ -872,7 +934,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
                         </Tooltip>
                       </TableCell>
                       <TableCell sx={{ fontFamily: MONO, fontSize: 12 }} onClick={fs.write && (e.type === "file" || e.type === "dir") ? (ev) => ev.stopPropagation() : undefined}>
-                        {fs.write && (e.type === "file" || e.type === "dir") ? (
+                        {fs.write && !e.unusable && (e.type === "file" || e.type === "dir") ? (
                           <Tooltip disableInteractive title={`${e.owner} · click to change permissions`}>
                             <Link
                               component="button"
@@ -893,7 +955,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
                       </TableCell>
                       <TableCell sx={{ py: 0, whiteSpace: "nowrap" }} onClick={(ev) => ev.stopPropagation()}>
                         {/* The Mode column made way: its permissions dialog moves here. */}
-                        {hideMode && fs.write && (e.type === "file" || e.type === "dir") && (
+                        {hideMode && fs.write && !e.unusable && (e.type === "file" || e.type === "dir") && (
                           <Tooltip title={`Permissions: ${e.mode} · ${e.owner}`}>
                             <IconButton
                               onClick={() => setPermissions({ path: p, mode: e.mode, owner: e.owner, isDir: e.type === "dir" })}
@@ -903,17 +965,17 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
                             </IconButton>
                           </Tooltip>
                         )}
-                        {e.type === "file" && (
+                        {e.type === "file" && !e.unusable && (
                           <Tooltip title="Download">
                             <IconButton onClick={() => download(p)} aria-label={`Download ${e.name}`}>
                               <FileDownloadOutlinedIcon fontSize="small" />
                             </IconButton>
                           </Tooltip>
                         )}
-                        {fs.write && !found && (
-                          <Tooltip title={fs.cannot?.delete ?? (e.type === "dir" ? "Delete folder" : "Delete")}>
+                        {fs.write && !found && !e.unusable && (
+                          <Tooltip title={cannot?.delete ?? (e.type === "dir" ? "Delete folder" : "Delete")}>
                             <span>
-                              <IconButton onClick={() => void remove(e)} aria-label={`Delete ${e.name}`} disabled={!!fs.cannot?.delete}>
+                              <IconButton onClick={() => void remove(e)} aria-label={`Delete ${e.name}`} disabled={!!cannot?.delete}>
                                 <DeleteOutlineIcon fontSize="small" />
                               </IconButton>
                             </span>
@@ -1204,7 +1266,7 @@ export function FileBrowser({ fs, emptyHint, start = "/", toolbar, goTo = false 
           </MenuItem>
         )}
       </Menu>
-      <PermissionsDialog target={permissions} onClose={(c) => void applyPermissions(c)} noRecursive={fs.cannot?.chmodRecursive} />
+      <PermissionsDialog target={permissions} onClose={(c) => void applyPermissions(c)} noRecursive={cannot?.chmodRecursive} />
       <NameDialog title={naming === "folder" ? "New folder" : naming === "file" ? "New file" : null} dir={path} onClose={(n) => void create(n)} />
     </Box>
   );

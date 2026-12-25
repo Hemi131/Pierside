@@ -33,6 +33,7 @@ KILL_MEMORY_S = 120  # how long a `kill` explains the `die` that follows (stop t
 QUIET_S = 15 * 60  # a reported problem is over after this long without a failure…
 REMIND_S = 2 * 3600  # …and while it goes on, it is reported again only this often
 SWARM_SERVICE_LABEL = "com.docker.swarm.service.name"
+SWARM_SERVICE_ID = "com.docker.swarm.service.id"
 
 
 class Alerts:
@@ -85,6 +86,8 @@ class Alerts:
         name = attrs.get("name") or cid[:12]
         if not cid or any(k.startswith("com.pierside.") for k in attrs):
             return None  # Pierside's own helpers come and go
+        if action in ("oom", "health_status") and attrs.get(SWARM_SERVICE_ID):
+            return self._service_task(attrs, action, detail, now)
         if action == "kill":
             # Stopped, restarted or killed on purpose: whoever did it is dealing with the container, so
             # its problem ends here and is counted afresh. A loop that comes back after their fix is
@@ -131,6 +134,21 @@ class Alerts:
                 # look at the container (State.OOMKilled) and call out_of_memory().
                 return {"kind": "check-oom", "containerId": cid, "name": name}
         return None
+
+    def _service_task(self, attrs: dict, action: str, detail: str, now: float) -> dict | None:
+        """A Swarm service's container ran out of memory or is unhealthy: Swarm replaces it by a new one, with
+        a new id and name, so the problem is the service's (as in swarm_alerts, one of them tells)."""
+        if action == "health_status" and detail != "unhealthy":
+            return None
+        service_id, service = attrs[SWARM_SERVICE_ID], attrs.get(SWARM_SERVICE_LABEL) or attrs[SWARM_SERVICE_ID][:12]
+        more = self.report(f"service:{service_id}", now)
+        if more is None:
+            return None
+        if action == "oom":
+            alert = _alert("oom", "error", service, "", f'Swarm service "{service}": a task ran out of memory and was killed (OOM). Raise the service\'s memory limit or check for a leak.{more}')
+        else:
+            alert = _alert("unhealthy", "warning", service, "", f'Swarm service "{service}": a task is unhealthy, its health check is failing. Swarm replaces it by a new one.{more}')
+        return {**alert, "serviceId": service_id}
 
     def out_of_memory(self, cid: str, name: str, now: float | None = None) -> dict | None:
         """The container was found killed for running out of memory (not announced by an `oom` event)."""

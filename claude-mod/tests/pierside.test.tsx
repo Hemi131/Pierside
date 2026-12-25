@@ -2,8 +2,9 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import type { Question, View } from '../types'
 import { findServers, parsePort, parseServer } from '../hooks/config'
-import { anchorOf, answersFor, codesIn, isOurs, type Call } from '../hooks/match'
+import { anchorOf, answersFor, codesIn, isOurs, tooLong, type Call } from '../hooks/match'
 import { dueNotifications, notificationText, statusText } from '../hooks/notify'
+import { ARM_MS, Shown, shownKey } from '../hooks/timing'
 
 const bridge = (container: string, profile: string) => ['exec', '-i', container, 'python', '-m', 'app.mcp_stdio', '--profile', profile]
 
@@ -31,7 +32,7 @@ describe('config', () => {
   })
 
   test('skips token connections and other servers', async () => {
-    const token = ['exec', '-i', '-e', 'PIERSIDE_MCP_TOKEN=pmcp_x', 'pierside-app', 'python', '-m', 'app.mcp_stdio']
+    const token = ['exec', '-i', '-e', 'PIERSIDE_MCP_TOKEN', 'pierside-app', 'python', '-m', 'app.mcp_stdio']
     expect(parseServer('t', { command: 'docker', args: token })).toBeNull()
     expect(parseServer('n', { command: 'npx', args: ['some-server'] })).toBeNull()
     expect(parseServer('h', { type: 'http', command: 'docker', args: bridge('c', 'p') })).toBeNull()
@@ -120,6 +121,46 @@ describe('matching', () => {
   })
 })
 
+describe('long questions', () => {
+  test('what cannot be read whole here is allowed in Pierside only', async () => {
+    const only = (over: Partial<Question>) => answersFor(q({ kindOption: true, ...over })).map((a) => a.decision)
+    expect(only({ detail: 'command: id' })).toEqual(['deny', 'allow', 'allow_kind'])
+    expect(only({ detail: 'a\nb\nc\nd' })).toEqual(['deny', 'allow', 'allow_kind'])
+    expect(only({ detail: 'a\nb\nc\nd\ne' })).toEqual(['deny'])
+    expect(only({ detail: 'short', long: true })).toEqual(['deny'])
+    expect(only({ detail: 'x'.repeat(500) })).toEqual(['deny']) // an older Pierside cuts there without a word
+    expect(tooLong(q({ kind: 'access', detail: 'x'.repeat(900) }))).toBe(false)
+  })
+})
+
+describe('when a button works', () => {
+  test('counted from the drawing, per place', async () => {
+    const s = new Shown()
+    expect(s.ready('band', 'q1', 5000)).toBe(false)
+    expect(s.draw('band', 'q1', 1000)).toBe(true)
+    expect(s.draw('band', 'q1', 1500)).toBe(false) // drawn again: still since 1000
+    expect(s.ready('band', 'q1', 1000 + ARM_MS - 1)).toBe(false)
+    expect(s.ready('band', 'q1', 1000 + ARM_MS)).toBe(true)
+    expect(s.ready('t1', 'q1', 9000)).toBe(false)
+    expect(s.armed(1000 + ARM_MS)).toEqual(['band|q1'])
+    s.clear('band')
+    expect(s.ready('band', 'q1', 9000)).toBe(false)
+  })
+
+  test('the second click of a double click never allows the next question', async () => {
+    const s = new Shown()
+    s.draw('band', 'q1', 0)
+    s.draw('t2', 'q2', 0) // on screen elsewhere just as long
+    expect(s.ready('band', 'q1', 5000)).toBe(true)
+    s.answer(5000)
+    s.draw('band', 'q3', 5050) // waited behind q1 for 5 s
+    expect(s.ready('band', 'q3', 5200)).toBe(false)
+    expect(s.ready('t2', 'q2', 5200)).toBe(false)
+    expect(s.armed(5200)).toEqual([])
+    expect(s.armed(5750)).toEqual(['band|q3', 't2|q2'])
+  })
+})
+
 describe('anchoring', () => {
   const running = calls(
     ['late', 'delete_image', 20],
@@ -184,9 +225,16 @@ const engineBand = (on: any) =>
     return <Box key="engine" />
   })
 
+// Drawing a question notes the time (see timing.ts).
+const clock = (on: any) => {
+  on('clock.now', () => ({ value: 1000 }))
+  on('clock.after', () => ({ value: undefined }))
+}
+
 describe('band', () => {
   for (const surface of ['terminal', 'vscode'] as const) {
     test(`${surface}: allowing buttons only once armed`, async ($, on) => {
+    clock(on)
       const question = q({})
       let current = view({ questions: [question] })
       on('state.get', () => ({ value: { value: current, version: 1 } }))
@@ -195,7 +243,7 @@ describe('band', () => {
       expect(await ui.find({ key: 'allow', type: 'Button' })).toBeUndefined()
       await ui.unmount()
 
-      current = view({ questions: [question], armed: [`${question.id}@${question.createdAt}`] })
+      current = view({ questions: [question], armed: [shownKey('band', `${question.id}@${question.createdAt}`)] })
       ui = await $.ui.mount({ ...BAND, surface } as never)
       expect(await ui.find({ key: 'allow', type: 'Button' })).toBeDefined()
       await ui.unmount()
@@ -203,6 +251,7 @@ describe('band', () => {
   }
 
   test('a question shown under its call on screen stays out of the band', async ($, on) => {
+    clock(on)
     seed(on, view({ questions: [q({})], anchors: { 'call:1@1': 't1' }, placed: ['t1'] }))
     engineBand(on)
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
@@ -211,6 +260,7 @@ describe('band', () => {
   })
 
   test('its call scrolled away or not drawn: the band shows it', async ($, on) => {
+    clock(on)
     seed(on, view({ questions: [q({})], anchors: { 'call:1@1': 't1' }, placed: [] }))
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
     expect(await ui.find({ key: 'deny' })).toBeDefined()
@@ -218,13 +268,25 @@ describe('band', () => {
   })
 
   test('a script is answered in Pierside only', async ($, on) => {
-    seed(on, view({ questions: [q({ kind: 'script' })], armed: ['call:1@1'] }))
+    clock(on)
+    seed(on, view({ questions: [q({ kind: 'script' })], armed: ['band|call:1@1'] }))
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
     expect(await ui.find({ type: 'Button' })).toBeUndefined()
     await ui.unmount()
   })
 
+  test('a long call: its start, the warning, and only Deny', async ($, on) => {
+    clock(on)
+    const long = q({ tool: 'run_command', detail: 'command: x\n… 900 more characters: read it in Pierside', long: true, warning: 'was named shop-prod until 2 min ago' })
+    seed(on, view({ questions: [long], armed: ['band|call:1@1'] }))
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+    expect(await ui.find({ key: 'deny' })).toBeDefined()
+    expect(await ui.find({ key: 'allow' })).toBeUndefined()
+    await ui.unmount()
+  })
+
   test('nothing to show passes the band on', async ($, on) => {
+    clock(on)
     seed(on, view({}))
     engineBand(on)
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)

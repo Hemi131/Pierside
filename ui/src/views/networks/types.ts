@@ -25,5 +25,7 @@ export interface Network {
   project: string | null;
   /** bridge / host / none (and swarm's): created by the engine, can't be removed */
   builtin: boolean;
+  /** Pierside's own, an extension's or Kubernetes': kept by prune. */
+  protected: boolean;
   containers: NetworkMember[];
 }

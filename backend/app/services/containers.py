@@ -4,13 +4,11 @@ import asyncio
 import re
 from typing import Any
 
-from app.services import hostenv
+from app.services import composelabels, hostenv
+from app.services.composelabels import CONFIG_FILES_LABEL, PROJECT_LABEL, WORKDIR_LABEL  # noqa: F401 (also imported from here)
 from app.services.docker_client import query_json
 
-PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
-WORKDIR_LABEL = "com.docker.compose.project.working_dir"
-CONFIG_FILES_LABEL = "com.docker.compose.project.config_files"
 NUMBER_LABEL = "com.docker.compose.container-number"
 
 # id -> subset of inspect data that list/json doesn't provide (StartedAt etc.).
@@ -127,11 +125,12 @@ def _normalise(c: dict, extra: dict) -> dict:
 async def list_containers(all: bool = True) -> list[dict]:
     raw = await query_json("containers/json", params={"all": "1" if all else "0"})
     extras = await asyncio.gather(*(_inspect_extra(c["Id"]) for c in raw))
+    locations = await asyncio.gather(*(composelabels.location(query_json, c) for c in raw))
     live_ids = {c["Id"] for c in raw}
     for cid in list(_inspect_cache):
         if cid not in live_ids:
             _inspect_cache.pop(cid, None)
-    return [_normalise(c, e) for c, e in zip(raw, extras)]
+    return [{**_normalise(c, e), "projectLocation": loc} for c, e, loc in zip(raw, extras, locations)]
 
 
 async def project_containers(project: str) -> list[dict]:

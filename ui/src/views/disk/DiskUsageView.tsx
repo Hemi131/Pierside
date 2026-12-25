@@ -52,7 +52,7 @@ const CATEGORIES: {
     cleanLabel: "Remove unused images",
     get confirm() {
       const { engineLabel } = hostInfo();
-      return `Every image not used by a container will be deleted. That includes ${engineLabel ? `${engineLabel}'s` : "the engine's"} own images that aren't in use right now; they are downloaded again when needed.`;
+      return `Every image not used by a container will be deleted. The images of ${engineLabel || "the engine"}, extensions and Kubernetes are kept.`;
     },
     link: (i) => href("images", i.name.includes("<none>") ? i.id : i.name),
   },
@@ -63,7 +63,7 @@ const CATEGORIES: {
     icon: <ViewInArOutlinedIcon />,
     activeLabel: "running",
     cleanLabel: "Remove stopped containers",
-    confirm: "Every stopped container will be removed, with the files it wrote (its writable layer). Volumes are kept.",
+    confirm: "Every stopped container will be removed, with the files it wrote (its writable layer). Volumes are kept, and so are the containers of Pierside, extensions and Kubernetes.",
     link: (i) => href("containers", i.id),
   },
   {

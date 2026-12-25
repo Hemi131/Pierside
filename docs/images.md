@@ -46,7 +46,7 @@ Names used by Rancher Desktop's and Kubernetes' own images can't be given to ano
 - **Not logged in,** or the account may not push to that repository: with the `docker login` command to run (with **Copy**), on your computer or on the server.
 - **A Docker Hub name without your account** (`nginx:mine` means Docker's official `library/nginx`, which only Docker can push to): enter your **Docker Hub account** and **Tag as account/… and push** tags it under your account and pushes that.
 - **The tag is gone:** the image was untagged in the meantime. Tag it again.
-- **A registry that speaks plain HTTP:** the engine has to allow it as an insecure registry (`"insecure-registries"` in its `daemon.json`).
+- **A registry that speaks plain HTTP:** the engine has to allow it as an insecure registry (`"insecure-registries"` in its `daemon.json`). Pierside too sends your login over plain HTTP only to such a registry or to one on `localhost`.
 - **A certificate the engine doesn't trust:** add the registry's CA to the engine (`certs.d`), or allow it as an insecure registry.
 - **A registry, or the engine, that can't be reached.**
 - **No docker CLI** on your computer or on the server.

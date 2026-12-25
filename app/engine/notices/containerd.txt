@@ -1,5 +1,5 @@
-containerd 2.4.3-r0
-source: https://github.com/containerd/containerd/archive/v2.4.3.tar.gz
+containerd 2.4.4-r0
+source: https://github.com/containerd/containerd/archive/v2.4.4.tar.gz
 
 --- vendor/github.com/cilium/ebpf/LICENSE
 
@@ -811,6 +811,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 --- LICENSE
+--- vendor/github.com/containerd/callscreen/LICENSE
 --- vendor/github.com/containerd/console/LICENSE
 --- vendor/github.com/containerd/containerd/api/LICENSE
 --- vendor/github.com/containerd/continuity/LICENSE

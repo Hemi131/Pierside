@@ -32,9 +32,9 @@ import aiodocker
 import aiohttp
 
 from app import mcp_stdio
-from app.services import hostenv, mcp_tools
+from app.services import hostenv, mcp_question, mcp_tools
 from app.services.engines import EngineError, NeedsSignIn, engines
-from app.services.mcp_access import APPROVAL_WAIT_S, Profile, UnsafePath, approvals, begin, clients, record, session_code, waiting
+from app.services.mcp_access import APPROVAL_WAIT_S, Profile, UnsafePath, approvals, begin, clients, record, session_code, short_target, waiting
 
 log = logging.getLogger("pierside.mcp")
 
@@ -92,17 +92,19 @@ def needs_confirm(profile: Profile, level: str) -> bool:
     return (profile.confirm == "all" and level != "read") or (profile.confirm == "destructive" and level == "destroy")
 
 
-def call_detail(args: dict) -> str:
-    """A call's arguments as the user reads them in a question (content by its length only)."""
-    detail = "\n".join(f"{k}: {v}" for k, v in args.items() if k not in ("container", "content") and v not in (None, ""))
-    if "content" in args:
-        detail += f"\ncontent: {len(str(args['content']))} characters"
-    return detail
+def shown(args: dict, target: str) -> mcp_question.Asked:
+    """A call's arguments as the user reads them in its question; ToolError when they couldn't be shown whole."""
+    try:
+        return mcp_question.asked(args, target)
+    except mcp_question.TooLong as e:
+        raise mcp_tools.ToolError(str(e)) from None
 
 
-async def _approved(profile: Profile, session: str, name: str, args: dict, target: str, row: dict, deadline: float) -> str | None:
+async def _approved(profile: Profile, session: str, name: str, args: dict, target: str, row: dict, deadline: float, engine: str) -> str | None:
     """Approval-mode profiles: ask the user where needed. Returns why not, or None to go ahead.
-    The questions leave the tool TOOL_MIN_S of the call's time."""
+    The questions leave the tool TOOL_MIN_S of the call's time. On Allow, `args["container"]` becomes the
+    id of the container the question showed. It is looked up only once the session is allowed: a session
+    that isn't learns nothing, not even from an error."""
 
     def wait() -> float:
         return deadline - time.monotonic() - TOOL_MIN_S
@@ -121,13 +123,20 @@ async def _approved(profile: Profile, session: str, name: str, args: dict, targe
                 "Then call the tool again; that call waits up to a minute for their answer."
             )
     if needs_confirm(profile, mcp_tools.call_level(name, args)):
+        question = shown(args, target)
+        cx = was = None
+        if "container" in args:
+            cx = mcp_tools.Ctx(profile, engine, await clients.get(engine), session)
+            was = await mcp_tools.meant(cx, args["container"])
         waiting(row, True)
-        answer = await approvals.ask(profile, session, "call", name, target, call_detail(args), wait=wait())
+        answer = await approvals.ask(profile, session, "call", name, target, "", asked=question, meant=was, wait=wait())
         waiting(row, False)
         if answer == "deny":
             return "The user refused this action."
         if answer == "timeout":
             return f"The user didn't answer within {APPROVAL_WAIT_S} seconds. Ask them to open {where}, then call the tool again; they are asked each time."
+        if was is not None:
+            await mcp_tools.bind(cx, args, was)
     return None
 
 
@@ -140,6 +149,9 @@ def _not_allowed(profile: Profile, session: str) -> str:
     return "the user hasn't allowed this for the connection." + (" Ask for it with request_access if the task needs it." if profile.can_ask() else " They can change that in Pierside under AI access.")
 
 
+MAX_TARGET = 10_000  # longer than any name or path can be: such a call fails anyway
+
+
 def _target(args) -> str:
     """What the call is about, for the activity list and the user's prompt."""
     if not isinstance(args, dict):
@@ -150,7 +162,9 @@ def _target(args) -> str:
             target = str(args[key])
     if args.get("path"):
         target += f":{args['path']}"
-    return target
+    if len(target) > MAX_TARGET:
+        target = target[:MAX_TARGET] + "…"
+    return mcp_question.one_line(target)[0]
 
 
 async def invoke(profile: Profile, session: str, name, args, via: Via | None = None) -> Called:
@@ -183,7 +197,8 @@ async def invoke(profile: Profile, session: str, name, args, via: Via | None = N
             accepted = ", ".join(sorted(entry.schema["properties"]) + ([] if name in mcp_tools.NO_ENGINE else ["engine"]))
             raise mcp_tools.ToolError(f"Unknown argument{'s' if len(unknown) > 1 else ''} {', '.join(unknown)}. {name} accepts: {accepted}")
         if len(profile.engine_ids()) > 1 and name not in mcp_tools.NO_ENGINE:
-            target = row["target"] = f"[{mcp_tools.engine_name(engine_id)}] {target}".strip()
+            target = f"[{mcp_tools.engine_name(engine_id)}] {target}".strip()
+            row["target"] = short_target(target)
         if via is not None:
             decision = await via.gate(name, args, mcp_tools.call_level(name, args), target, row, engine_id)
             if decision is PLANNED:
@@ -193,7 +208,7 @@ async def invoke(profile: Profile, session: str, name, args, via: Via | None = N
                 record(row, "denied", str(decision))
                 return Called("refused", str(decision))
         elif profile.auth == "approval":
-            refusal = await _approved(profile, session, name, args, target, row, deadline)
+            refusal = await _approved(profile, session, name, args, target, row, deadline, engine_id)
             if refusal:
                 record(row, "denied", refusal)
                 return Called("refused", refusal)

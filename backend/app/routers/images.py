@@ -323,7 +323,7 @@ async def run_image(body: RunBody):
         "HostConfig": host_config,
     }
     if body.entrypoint is not None:
-        config["Entrypoint"] = body.entrypoint
+        config["Entrypoint"] = body.entrypoint or [""]  # none at all (--entrypoint ""): [] would mean the image's
     if body.cmd is not None:
         config["Cmd"] = body.cmd
     networks = [n for n in body.networks if n.name.strip()]

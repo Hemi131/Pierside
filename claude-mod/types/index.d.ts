@@ -8,6 +8,11 @@ export type Question = {
   tool: string
   target: string
   detail: string
+  /** Pierside has more to show than `detail` holds (absent before Pierside 2.8). */
+  long?: boolean
+  /** The container the call names: id, image, age; and a name an assistant changed lately. */
+  about?: string
+  warning?: string
   items?: string[]
   via?: string | null
   kindOption?: boolean
@@ -17,7 +22,7 @@ export type Question = {
 /** What the band draws. */
 export type View = {
   questions: Question[]
-  /** Keys (`id@createdAt`) whose allowing buttons are pressable: shown for at least ARM_MS. */
+  /** `<place>|<id@createdAt>` whose allowing buttons are pressable: drawn there for at least ARM_MS (timing.ts). */
   armed: string[]
   /** A quiet one-line note while a call waits and Pierside can't be reached. */
   note: string | null

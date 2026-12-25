@@ -174,12 +174,14 @@ function Row({
   activeId,
   engineColor,
   onOpen,
+  onMark,
 }: {
   n: Notification;
   now: number;
   activeId: string | undefined;
   engineColor?: string;
   onOpen: (n: Notification) => void;
+  onMark: (n: Notification) => void;
 }) {
   const { toast } = useFeedback();
   const [expanded, setExpanded] = useState(false);
@@ -202,7 +204,8 @@ function Row({
       tabIndex={0}
       onClick={() => (canOpen ? onOpen(n) : setExpanded((x) => !x))}
       onKeyDown={(e) => {
-        if (e.key === "Enter") canOpen ? onOpen(n) : setExpanded((x) => !x);
+        // Not Enter on one of its buttons, which bubbles up here.
+        if (e.key === "Enter" && e.target === e.currentTarget) canOpen ? onOpen(n) : setExpanded((x) => !x);
       }}
       sx={{
         position: "relative",
@@ -276,7 +279,7 @@ function Row({
           <Box sx={{ flex: 1 }} />
           <Stack direction="row" className="row-actions" sx={{ opacity: 0, transition: "opacity 120ms" }} onClick={stop}>
             <Tooltip title={n.read ? "Mark as unread" : "Mark as read"}>
-              <IconButton size="small" aria-label={n.read ? "Mark as unread" : "Mark as read"} onClick={() => markNotifications([n.id], !n.read)}>
+              <IconButton size="small" aria-label={n.read ? "Mark as unread" : "Mark as read"} onClick={() => onMark(n)}>
                 {n.read ? <MarkEmailUnreadOutlinedIcon sx={{ fontSize: 16 }} /> : <DoneAllIcon sx={{ fontSize: 16 }} />}
               </IconButton>
             </Tooltip>
@@ -335,11 +338,14 @@ export function NotificationPanel({ anchor, onClose }: { anchor: HTMLElement | n
   const [now, setNow] = useState(Date.now());
   // Unread when the panel opened (or came in while it was open): marked read when it closes.
   const seen = useRef(new Set<string>());
+  // Marked unread by the user in this opening: they stay unread when it closes.
+  const kept = useRef(new Set<string>());
 
   useEffect(() => {
     if (!open) return;
     setNow(Date.now());
     seen.current = new Set();
+    kept.current = new Set();
     api
       .get<EngineList>("/engines")
       .then(setEngines)
@@ -349,7 +355,7 @@ export function NotificationPanel({ anchor, onClose }: { anchor: HTMLElement | n
   }, [open]);
 
   const shown = useMemo(() => items.filter((n) => matches(n, filter, engineFilter)), [items, filter, engineFilter]);
-  if (open) shown.forEach((n) => !n.read && seen.current.add(n.id));
+  if (open) shown.forEach((n) => !n.read && !kept.current.has(n.id) && seen.current.add(n.id));
 
   const close = () => {
     const ids = [...seen.current];
@@ -366,6 +372,13 @@ export function NotificationPanel({ anchor, onClose }: { anchor: HTMLElement | n
   const engineIds = [...new Set(items.map((n) => n.engineId).filter((x): x is string => !!x))];
   const engineName = (id: string) => engines?.engines.find((e) => e.id === id)?.name ?? items.find((n) => n.engineId === id)?.engineName ?? id;
 
+  const onMark = (n: Notification) => {
+    if (n.read) {
+      kept.current.add(n.id);
+      seen.current.delete(n.id);
+    }
+    markNotifications([n.id], !n.read);
+  };
   const onOpen = (n: Notification) => {
     if (!n.read) markNotifications([n.id]);
     if (openEntry(n, activeId, containerIds, (m) => toast("error", m))) close();
@@ -473,7 +486,7 @@ export function NotificationPanel({ anchor, onClose }: { anchor: HTMLElement | n
             return (
               <Box key={n.id}>
                 {header}
-                <Row n={n} now={now} activeId={activeId} engineColor={colorOf(n.engineId)} onOpen={onOpen} />
+                <Row n={n} now={now} activeId={activeId} engineColor={colorOf(n.engineId)} onOpen={onOpen} onMark={onMark} />
               </Box>
             );
           })

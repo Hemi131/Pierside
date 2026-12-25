@@ -31,9 +31,10 @@ from fnmatch import fnmatchcase
 
 import aiodocker
 
+from app.services import mcp_question
 from app.services.docker_client import CLIENT_TIMEOUT
 from app.services.engines import DATA_DIR, LOCAL_ID, LOCAL_URL, SOCK_DIR, EngineError, Tunnel, engines
-from app.services.store import write_json
+from app.services.store import keep_unreadable, write_json
 
 log = logging.getLogger("pierside.mcp")
 
@@ -209,6 +210,36 @@ def _clean_list(values) -> list[str]:
     return [v.strip() for v in values or [] if isinstance(v, str) and v.strip()]
 
 
+SHORT_TARGET = 300  # a longer one (a path can be any length) is read in Pierside, not in the add-on
+ENTRY_CHARS = 200  # one container, project or path of a connection
+
+
+def bad_entry(key: str, value: str) -> str | None:
+    """Why this can't be an entry of a connection's `containers`, `projects` or `filePaths`, or None. The user
+    reads each as one thing: two in one entry, or a character that can't be seen, would mislead them."""
+    if mcp_question.one_line(value)[1]:
+        return f"{mcp_question.one_line(value)[0]!r} has characters that can't be seen (line breaks, control characters)"
+    if len(value) > ENTRY_CHARS:
+        return f"{value[:40]!r}… is longer than {ENTRY_CHARS} characters"
+    if key == "filePaths":
+        return f"{value!r} looks like two paths; give each its own line" if _TWO_PATHS.search(value) else None
+    return f"{value!r} has a comma, which no name has; give each its own line" if "," in value else None
+
+
+_TWO_PATHS = re.compile(r",\s*/")
+
+
+def _entries(key: str, values) -> list[str]:
+    out = _clean_list(values)
+    if why := next(filter(None, (bad_entry(key, x) for x in out)), None):
+        raise ValueError(why)
+    return out
+
+
+class ChangedMeanwhile(ValueError):
+    """The connection was changed after the user opened it for editing."""
+
+
 def path_allowed(path: str, patterns: list[str]) -> bool:
     """Glob match for absolute paths: `*` and `?` stay inside one folder, `**` crosses folders."""
     return any(_path_regex(p).fullmatch(path) for p in patterns)
@@ -326,8 +357,8 @@ class ProfileStore:
                     self.profiles[p.id] = p
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, TypeError) as e:
-            log.error("can't read %s: %s", STORE, e)
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            keep_unreadable(STORE, e)
 
     def _save(self) -> None:
         write_json(STORE, {"version": STORE_VERSION, "profiles": [asdict(p) for p in self.profiles.values()]}, mode=0o600, indent=1)
@@ -360,9 +391,9 @@ class ProfileStore:
         if "allContainers" in data:
             p.allContainers = bool(data["allContainers"])
         if "projects" in data:
-            p.projects = _clean_list(data["projects"])
+            p.projects = _entries("projects", data["projects"])
         if "containers" in data:
-            p.containers = _clean_list(data["containers"])
+            p.containers = _entries("containers", data["containers"])
         if "actions" in data:
             p.actions = [a for a in ACTIONS if a in (data["actions"] or [])]
         if "filePaths" in data:
@@ -370,7 +401,7 @@ class ProfileStore:
             bad = [x for x in paths if not x.startswith("/")]
             if bad:
                 raise ValueError(f"File paths must be absolute (start with /): {bad[0]}")
-            p.filePaths = paths
+            p.filePaths = _entries("filePaths", paths)
         if "showEnv" in data:
             p.showEnv = bool(data["showEnv"])
         if "maxLogLines" in data:
@@ -421,10 +452,16 @@ class ProfileStore:
         self._save()
         return p, token
 
-    def update(self, pid: str, data: dict) -> tuple[Profile, str | None]:
+    def update(self, pid: str, data: dict, was: dict | None = None) -> tuple[Profile, str | None]:
+        """`was`: the values the user saw when they changed these settings. If one isn't what is stored
+        now (more access granted, or taken away, meanwhile), nothing is saved: ChangedMeanwhile."""
         p = self.get(pid)
         if p is None:
             raise KeyError(pid)
+        for key, seen in (was or {}).items():
+            now = getattr(p, key, None)
+            if sorted(now) != sorted(seen or []) if isinstance(now, list) else now != seen:
+                raise ChangedMeanwhile("This connection was changed after you opened it, so nothing was saved.")
         # Built on a copy: _apply sets one field at a time and may refuse a later one, which must not
         # leave the earlier ones (god, actions, …) in effect. The stored object keeps its identity.
         draft = replace(p)
@@ -680,6 +717,9 @@ class Approvals:
         items: list[str] | None = None,
         *,
         also: list[str] | None = None,
+        asked: mcp_question.Asked | None = None,
+        contents: dict | None = None,
+        meant=None,
         script: str = "",
         via: str | None = None,
         kind_option: bool = False,
@@ -690,6 +730,11 @@ class Approvals:
         session have `grant` on top; `items` describes it for the prompt), script (may this script run;
         `script` is its code), plan (may a script make the changes in `items`; `also`: the changes it
         makes too, which the confirm setting doesn't ask about, each shown whole).
+        asked: a call's arguments (mcp_question). contents: {"items": [...], "also": [...]}, the file content
+        each of those plan lines writes, or None ("hidden": one of the changes has something that can't be
+        seen; their lines come with it written out). Everything the assistant wrote is stored as it can be
+        seen (mcp_question.visible), so no place that draws a question has to think of it.
+        meant: the container the call names (mcp_tools.Meant), for its id, image, age and earlier name.
         A call from a script names it (`via`); `kind_option` offers the answer "allow_kind" (the rest
         of this tool's calls in that run). `wait`: at most this long instead of APPROVAL_WAIT_S.
         A question about one call, script or plan ends with the wait (timed out or cancelled), so a late
@@ -708,8 +753,21 @@ class Approvals:
         if wait is not None:
             limit = max(0.0, min(limit, wait))
         if req is None:
+            unseen = asked.hidden if asked else False
+
+            def seen(text: str, line: bool = True) -> str:
+                nonlocal unseen
+                out, hidden = (mcp_question.one_line if line else mcp_question.visible)(text)
+                unseen = unseen or hidden
+                return out
+
+            short, long = asked.short() if asked else (seen(detail, False), False)
+            contents = contents or {}
+            unseen = unseen or bool(contents.get("hidden"))
             req = {"id": key, "kind": kind, "profileId": profile.id, "profile": profile.name, "session": session, "code": session_code(session),
-                   "tool": tool, "target": target, "detail": detail[:500], "grant": grant, "items": items or [], "also": also or [], "script": script, "via": via,
+                   "tool": tool, "target": seen(target), "detail": short, "long": long or len(target) > SHORT_TARGET, "fields": asked.fields if asked else None, "grant": grant,
+                   "items": [seen(x) for x in items or []], "also": [seen(x) for x in also or []], "itemContents": contents.get("items") or [], "alsoContents": contents.get("also") or [],
+                   "script": seen(script, False), "hidden": unseen, "about": meant.about if meant else "", "warning": meant.warning if meant else "", "via": via,
                    "kindOption": kind_option, "createdAt": time.time(), "decision": None, "event": asyncio.Event()}
             self._pending[key] = req
             _notify("request")  # the prompt appears without waiting for the UI's next check
@@ -926,10 +984,17 @@ clients = EngineClients()
 _activity: deque[dict] = deque(maxlen=1000)  # a script can make hundreds of calls; each is listed
 
 
+TARGET_CHARS = 500  # of what a call was about, in the list: the assistant chooses it
+
+
+def short_target(target: str) -> str:
+    return target if len(target) <= TARGET_CHARS else target[: TARGET_CHARS - 1] + "…"
+
+
 def begin(profile: Profile, tool: str, target: str, via: str | None = None) -> dict:
     """A call has arrived: list it as running. Finish it with record(). Kept in memory only (newest last).
     `via`: the script that made the call ("script 3fa2"), None for a direct call."""
-    row = {"at": time.time(), "profileId": profile.id, "profile": profile.name, "tool": tool, "target": target, "outcome": "running", "detail": "", "via": via}
+    row = {"at": time.time(), "profileId": profile.id, "profile": profile.name, "tool": tool, "target": short_target(target), "outcome": "running", "detail": "", "via": via}
     _activity.append(row)
     # Most calls take a few milliseconds; only tell the UI about one that is still going after a moment.
     asyncio.get_running_loop().call_later(0.4, lambda: row["outcome"] in ("running", "waiting") and _notify("activity"))

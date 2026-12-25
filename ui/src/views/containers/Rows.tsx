@@ -20,7 +20,7 @@ import type { Container, ContainerStats } from "../../api/types";
 import { CopyableId, PortLinks, StatusDot, stateColor } from "../../components/common";
 import { href, navigate } from "../../hooks/useRoute";
 import { projectKey, useActions } from "../../hooks/useActions";
-import { formatPercent, relativeTime } from "../../utils/format";
+import { formatPercent, relativeTime, onWindows } from "../../utils/format";
 import { displayImage, isActive, ProjectGroup, projectStatus, statusLabel } from "./model";
 import type { ComposeProject } from "../../api/compose";
 import { composeMenu, EngineType } from "./ComposeRows";
@@ -209,7 +209,9 @@ export function ContainerRow({ c, stats, nested, selected, onSelect, pending, sh
       disabled: !!cantUpdate,
       hint: cantUpdate ?? (update?.state === "unknown" && update.reason === "auth" ? "Couldn't check for a newer image: a private image, or one its registry doesn't have" : undefined),
     },
-    { label: "Copy docker run", icon: <ContentCopyIcon fontSize="small" />, onClick: () => void copyRunCommand(c) },
+    { label: onWindows ? "Copy docker run (PowerShell)" : "Copy docker run", icon: <ContentCopyIcon fontSize="small" />, onClick: () => void copyRunCommand(c) },
+    // For Git Bash, WSL or a server's shell. Never the default: PowerShell and cmd would run text out of its quotes.
+    ...(onWindows ? [{ label: "Copy docker run (bash)", icon: <ContentCopyIcon fontSize="small" />, onClick: () => void copyRunCommand(c, "sh") }] : []),
     { label: "Forward port…", icon: <CallMadeIcon fontSize="small" />, onClick: () => openForward({ container: c }), disabled: c.state !== "running" },
     { label: "Delete", icon: <DeleteOutlineIcon fontSize="small" />, onClick: () => void deleteContainers([c]), danger: true, divider: true },
   ];
@@ -304,10 +306,10 @@ export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate
   const swarm = g.source === "swarm";
   const isStack = swarm && !!g.containers[0]?.stack;
   const swarmTarget: [string, string, string] = isStack ? ["swarm", "stacks", g.name] : ["swarm", "services", g.containers[0]?.swarmServiceId ?? g.name];
-  const anyActive = g.containers.some((c) => isActive(c.state));
+  const anyActive = g.all.some((c) => isActive(c.state));
   // What the project's start action starts (see backend routers/projects.py).
-  const stopped = g.containers.filter((c) => c.state === "created" || c.state === "exited" || c.state === "dead").length;
-  const allPaused = g.containers.every((c) => c.state === "paused" || !isActive(c.state)) && g.containers.some((c) => c.state === "paused");
+  const stopped = g.all.filter((c) => c.state === "created" || c.state === "exited" || c.state === "dead").length;
+  const allPaused = g.all.every((c) => c.state === "paused" || !isActive(c.state)) && g.all.some((c) => c.state === "paused");
   const open = (tab?: string) => (swarm ? navigate(...swarmTarget, ...(tab ? [tab] : [])) : navigate("projects", g.name, ...(tab ? [tab] : [])));
   const removeSwarm = () => {
     if (isStack) void swarmActions.removeStack(g.name);
@@ -326,7 +328,7 @@ export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate
     });
     if (ok) openCompose({ project: compose, engine: engineType, mode: "pull", direct: true });
   };
-  const lastStarted = g.containers.reduce<string | null>((m, c) => (c.startedAt && (!m || c.startedAt > m) ? c.startedAt : m), null);
+  const lastStarted = g.all.reduce<string | null>((m, c) => (c.startedAt && (!m || c.startedAt > m) ? c.startedAt : m), null);
 
   const menu: MenuEntry[] = swarm
     ? [
@@ -342,7 +344,7 @@ export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate
       : { label: "Pause all", icon: <PauseIcon fontSize="small" />, onClick: () => void projectAction(g.name, "pause"), disabled: g.running === 0, divider: true },
     { label: "Restart", icon: <RestartAltIcon fontSize="small" />, onClick: () => void projectAction(g.name, "restart") },
     ...composeMenu(compose, engineType, anyActive),
-    { label: "Delete", icon: <DeleteOutlineIcon fontSize="small" />, onClick: () => void deleteProject(g.name, g.containers.length), danger: true, divider: true },
+    { label: "Delete", icon: <DeleteOutlineIcon fontSize="small" />, onClick: () => void deleteProject(g.name, g.all, g.containers), danger: true, divider: true },
   ];
 
   return (
@@ -378,7 +380,8 @@ export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate
         </Link>
         <Typography variant="body2" color="text.secondary">
           {swarm ? (isStack ? "Swarm stack · " : "Swarm service · ") : ""}
-          {g.containers.length} container{g.containers.length === 1 ? "" : "s"}
+          {g.containers.length < g.all.length ? `${g.containers.length} of ` : ""}
+          {g.all.length} container{g.all.length === 1 ? "" : "s"}
         </Typography>
       </TableCell>
       <TableCell>
@@ -410,7 +413,7 @@ export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate
           onToggle={() => void projectAction(g.name, anyActive ? "stop" : "start")}
           startRest={!swarm && anyActive && stopped > 0 ? { label: `Start the ${stopped} stopped`, onClick: () => void projectAction(g.name, "start") } : undefined}
           menu={menu}
-          onDelete={() => (swarm ? removeSwarm() : void deleteProject(g.name, g.containers.length))}
+          onDelete={() => (swarm ? removeSwarm() : void deleteProject(g.name, g.all, g.containers))}
           name={g.name}
         />
       </TableCell>

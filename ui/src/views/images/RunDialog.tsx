@@ -40,7 +40,7 @@ export function RunDialog({ image, open, onClose }: { image: string | null; open
         setForm((f) => ({
           ...f,
           ports: d.exposedPorts.map((p) => ({ host: "", container: p, fixed: true })),
-          volumes: d.volumes.map((t) => ({ source: "", target: t, readOnly: false })),
+          volumes: d.volumes.map((t) => ({ source: "", target: t, readOnly: false, fixed: true })),
         }));
         setSeq((s) => s + 1);
       })

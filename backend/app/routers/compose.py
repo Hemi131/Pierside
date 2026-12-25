@@ -9,12 +9,45 @@ SSH connection, as a background job the UI polls for output.
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.services import containers as containers_svc, remotecli
+from app.services import composelabels, containers as containers_svc, mcp_question, remotecli
 from app.services.composereg import registry
 from app.services.engines import engines
 from app.services.notifications import notifications
 
 router = APIRouter(prefix="/compose", tags=["compose"])
+
+
+def _shown(entry: dict) -> dict:
+    """What the user confirms: everything a run would take from the entry, with nothing hidden in it."""
+    options = entry.get("options") or {}
+    up, down = options.get("up") or {}, options.get("down") or {}
+    rows = [("Compose file", f) for f in entry.get("configFiles") or []]
+    rows += [("Project folder", entry.get("workingDir") or "")]
+    rows += [("Env file", f) for f in entry.get("envFiles") or []]
+    rows += [("Env files set in the options", up.get("envFile")), ("Profiles", ", ".join(map(str, up.get("profiles") or [])))]
+    rows += [("Extra arguments for up", up.get("extra")), ("Extra arguments for down", down.get("extra"))]
+    items, hidden = [], False
+    for label, value in rows:
+        if value:
+            text, unseen = mcp_question.one_line(str(value))
+            items.append({"label": label, "value": text})
+            hidden = hidden or unseen
+    return {"items": items, "hidden": hidden}
+
+
+def _public(entry: dict) -> dict:
+    files = entry.get("configFiles") or []
+    needs = composelabels.needs_confirm(entry)
+    return {
+        "configFiles": files,
+        "workingDir": entry.get("workingDir") or "",
+        "envFiles": entry.get("envFiles") or [],
+        "options": entry.get("options") or {},
+        "lastSeen": entry.get("lastSeen"),
+        "needsConfirm": needs,  # the UI shows the location before anything reads it
+        "confirm": _shown(entry) if needs else None,
+        "remote": any(composelabels.is_remote(f) for f in files),
+    }
 
 
 @router.get("/projects")
@@ -32,10 +65,7 @@ async def list_projects():
         out.append(
             {
                 "name": name,
-                "configFiles": entry.get("configFiles", []),
-                "workingDir": entry.get("workingDir", ""),
-                "options": entry.get("options", {}),
-                "lastSeen": entry.get("lastSeen"),
+                **_public(entry),
                 "containers": len(cs),
                 "running": sum(1 for c in cs if c["state"] == "running"),
                 "services": sorted({c["service"] for c in cs if c.get("service")}),
@@ -71,7 +101,24 @@ class ProjectUpdate(BaseModel):
 async def update_project(name: str, body: ProjectUpdate):
     if not name.strip():
         raise HTTPException(400, "A project name is required")
-    return registry.upsert(engines.active_id, name, body.configFiles, body.workingDir, body.options)
+    return _public(registry.upsert(engines.active_id, name, body.configFiles, body.workingDir, body.options))
+
+
+class Location(BaseModel):
+    configFiles: list[str]
+    workingDir: str = ""
+    envFiles: list[str] = []
+
+
+@router.post("/projects/{name}/confirm")
+async def confirm_project(name: str, shown: Location):
+    """The user was shown this location and says it is theirs."""
+    try:
+        return _public(registry.confirm(engines.active_id, name, shown.model_dump()))
+    except KeyError:
+        raise HTTPException(404, "Pierside doesn't remember this project any more")
+    except ValueError as e:
+        raise HTTPException(409, str(e))
 
 
 @router.delete("/projects/{name}")

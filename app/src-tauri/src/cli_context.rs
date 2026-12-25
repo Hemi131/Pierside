@@ -3,6 +3,11 @@
 //! started (settings.json `cliContext`, About → Pierside's engine → Settings), never made the CLI's
 //! current context unless the user presses for it (`use_ours`). A context of that name that points
 //! elsewhere isn't ours: it is never changed or removed.
+//!
+//! It points at the pipe only while Pierside serves it (`follow`). The pipe's name is free the rest of
+//! the time, another user of the computer could take it, and the CLI would send them registry logins and
+//! build contexts. Then it points at a name of its own (`off_endpoint`): random, never served and written
+//! only in the user's own file, so nobody can know it.
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -27,8 +32,59 @@ pub fn enabled() -> bool {
     cfg!(windows) && ENABLED.load(Ordering::SeqCst)
 }
 
+/// What the context points at while the pipe isn't served: this and 32 random hex digits.
+const OFF: &str = "npipe:////./pipe/pierside_engine_off_";
+
+fn off_endpoint() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("the system's random source");
+    format!("{OFF}{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+}
+
+fn is_off(endpoint: &str) -> bool {
+    let e = endpoint.trim().to_ascii_lowercase();
+    e.strip_prefix(OFF).is_some_and(|r| r.len() == 32 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 pub fn is_our_endpoint(endpoint: &str) -> bool {
-    endpoint.trim().eq_ignore_ascii_case(ENDPOINT)
+    endpoint.trim().eq_ignore_ascii_case(ENDPOINT) || is_off(endpoint)
+}
+
+/// The CLI's file of our context: contexts/meta/<sha256 of its name>/meta.json.
+fn meta_file(config: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let id: String = Sha256::digest(NAME.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    config.join("contexts").join("meta").join(id).join("meta.json")
+}
+
+/// The context's file pointing at the pipe (`served`) or at a name nobody has; None: it is that way
+/// already, or the context isn't ours.
+fn pointed(text: &[u8], served: bool) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_slice(text).ok()?;
+    if v.get("Name")?.as_str()? != NAME {
+        return None;
+    }
+    let host = v.get_mut("Endpoints")?.get_mut("docker")?.get_mut("Host")?;
+    let now = host.as_str()?;
+    if !is_our_endpoint(now) || is_off(now) != served {
+        return None;
+    }
+    *host = if served { ENDPOINT.into() } else { off_endpoint().into() };
+    Some(v.to_string())
+}
+
+fn follow_in(config: &Path, served: bool) -> Result<(), String> {
+    crate::cli_download::change_config(&meta_file(config), |text| Ok(text.and_then(|t| pointed(t, served))))
+}
+
+/// The context points at the pipe while Pierside serves it, and nowhere otherwise. Writes the CLI's file
+/// itself (`docker context update` does the same): it also has to work while Windows signs the user out,
+/// when no new program starts.
+pub fn follow(served: bool) {
+    let Some(config) = config_dir() else { return };
+    if let Err(e) = follow_in(&config, served && enabled()) {
+        eprintln!("docker context {NAME}: {e}");
+    }
 }
 
 /// The context of that name, as the CLI has it.
@@ -63,12 +119,17 @@ fn taken(host: &str) -> String {
 /// Make the context unless it is there. Err: someone else's has the name, or the CLI failed.
 pub fn ensure(dk: &Path) -> Result<(), String> {
     match found(dk)? {
-        Found::Ours => Ok(()),
+        Found::Ours => {
+            follow(cli_pipe::state() == cli_pipe::PipeState::Serving);
+            Ok(())
+        }
         Found::Other(host) => Err(taken(&host)),
         Found::Missing => {
-            let host = format!("host={ENDPOINT}");
+            // Pointing nowhere first, then at the pipe if it is (still) served.
+            let host = format!("host={}", off_endpoint());
             let out = docker::run_cli_default(dk, &["context", "create", NAME, "--description", "Pierside's own engine", "--docker", &host], CLI);
             if out.ok() {
+                follow(cli_pipe::state() == cli_pipe::PipeState::Serving);
                 Ok(())
             } else {
                 Err(out.problem())
@@ -209,12 +270,108 @@ mod tests {
 
     #[test]
     fn whose_context() {
-        assert_eq!(found_from(&out(0, "npipe:////./pipe/pierside_engine\n", "")), Ok(Found::Ours));
-        assert_eq!(found_from(&out(0, "NPIPE:////./pipe/Pierside_Engine", "")), Ok(Found::Ours));
+        assert_eq!(found_from(&out(0, &format!("{ENDPOINT}\n"), "")), Ok(Found::Ours));
+        assert_eq!(found_from(&out(0, &ENDPOINT.to_uppercase(), "")), Ok(Found::Ours));
+        let off = off_endpoint();
+        assert_ne!(off, off_endpoint(), "random");
+        assert_eq!(found_from(&out(0, &off, "")), Ok(Found::Ours));
+        for other in ["npipe:////./pipe/pierside_engine_off_", "npipe:////./pipe/pierside_engine_off_0123", "npipe:////./pipe/pierside_engine2", "npipe:////./pipe/docker_engine"] {
+            assert_eq!(found_from(&out(0, other, "")), Ok(Found::Other(other.into())));
+        }
         assert_eq!(found_from(&out(0, "tcp://10.0.0.5:2376\n", "")), Ok(Found::Other("tcp://10.0.0.5:2376".into())));
         assert_eq!(found_from(&out(1, "", "context \"pierside\": context not found: open …: The system cannot find the path specified.")), Ok(Found::Missing));
         assert_eq!(found_from(&out(1, "", "context \"pierside\" does not exist")), Ok(Found::Missing));
         assert!(found_from(&out(1, "", "permission denied")).is_err());
+    }
+
+    #[test]
+    fn points_at_the_pipe_only_while_it_is_served() {
+        let dir = std::env::temp_dir().join(format!("pierside-context-test-{}", std::process::id()));
+        let file = meta_file(&dir);
+        assert!(file.ends_with("9e5ae3220ffc6869e4f0664cbdfbccd02e16d1480975ab543a0e6a09656c36bf/meta.json"), "as the CLI names it");
+        let host = || {
+            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(v["Metadata"]["Description"], "Pierside's own engine");
+            v["Endpoints"]["docker"]["Host"].as_str().unwrap().to_string()
+        };
+        // No context: none is made.
+        follow_in(&dir, true).unwrap();
+        follow_in(&dir, false).unwrap();
+        assert!(!file.exists());
+        // As the CLI (and Pierside up to 2.7.2) wrote it.
+        let write = |host: &str| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, format!(r#"{{"Name":"pierside","Metadata":{{"Description":"Pierside's own engine"}},"Endpoints":{{"docker":{{"Host":"{host}","SkipTLSVerify":false}}}}}}"#)).unwrap();
+        };
+        write(ENDPOINT);
+        follow_in(&dir, false).unwrap();
+        let off = host();
+        assert!(is_off(&off), "{off}");
+        follow_in(&dir, false).unwrap();
+        assert_eq!(host(), off, "left as it is");
+        follow_in(&dir, true).unwrap();
+        assert_eq!(host(), ENDPOINT);
+        // Someone else's context of that name is never changed.
+        write("tcp://10.0.0.5:2376");
+        for served in [true, false] {
+            follow_in(&dir, served).unwrap();
+            assert_eq!(host(), "tcp://10.0.0.5:2376");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Live, Windows: a real docker CLI (the one on PATH) reads what `follow` writes, and the context
+    /// follows the pipe: served, stopped, and taken by another program. Needs no engine; the CLI's
+    /// config is a temp folder. `cargo test live_context_follows_the_pipe -- --ignored`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_context_follows_the_pipe() {
+        let dir = std::env::temp_dir().join(format!("pierside-follow-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("DOCKER_CONFIG", &dir);
+        std::env::remove_var("DOCKER_HOST");
+        std::env::remove_var("DOCKER_CONTEXT");
+        let dk = docker::find().unwrap();
+        let points_at = || docker::run_cli_default(&dk, &["context", "inspect", NAME, "--format", "{{.Endpoints.docker.Host}} {{.Metadata.Description}}"], CLI).stdout.trim().to_string();
+        let becomes = |want: fn(&cli_pipe::PipeState) -> bool| {
+            for _ in 0..50 {
+                if want(&cli_pipe::state()) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("{:?}", cli_pipe::state());
+        };
+        let off = |s: String| assert!(is_off(s.split(' ').next().unwrap()) && s.ends_with(" Pierside's own engine"), "{s}");
+        ensure(&dk).unwrap();
+        off(points_at());
+        for _ in 0..2 {
+            cli_pipe::serve();
+            becomes(|s| *s == cli_pipe::PipeState::Serving);
+            assert_eq!(points_at(), format!("{ENDPOINT} Pierside's own engine"));
+            cli_pipe::stop();
+            off(points_at());
+            becomes(|s| *s == cli_pipe::PipeState::NotServing);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        // Left pointing at the pipe (the app was killed), and another program took the name.
+        let squatter = tauri::async_runtime::block_on(async {
+            tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).create(cli_pipe::PIPE)
+        })
+        .unwrap();
+        follow(true);
+        assert!(points_at().starts_with(ENDPOINT));
+        cli_pipe::serve();
+        becomes(|s| matches!(s, cli_pipe::PipeState::Failed { .. }));
+        off(points_at());
+        ensure(&dk).unwrap();
+        off(points_at());
+        drop(squatter);
+        remove(&dk).unwrap();
+        assert_eq!(found(&dk), Ok(Found::Missing));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { api, ApiError } from "../../api/ddclient";
+import { dropEdits, mayLeave } from "../../api/unsaved";
 
 export interface EngineMeta {
   id: string;
@@ -87,6 +88,9 @@ function setSwitching(id: string | null): void {
   listeners.forEach((l) => l());
 }
 
+/** Whether this window is switching engines itself (it reloads when that is done). */
+export const isSwitching = () => switchingTo !== null;
+
 /** The engine this window is switching to. */
 export function useSwitching(): string | null {
   return useSyncExternalStore(
@@ -127,6 +131,8 @@ const needsCredentials = (e: unknown) => e instanceof ApiError && (e.detail as {
  *  and socket starts clean. Rejects with `SwitchCancelled` after `cancelSwitch()`. */
 export async function activateEngine(id: string, hash = "#/containers"): Promise<void> {
   if (switchingTo) throw new Error("Another engine switch is running: wait for it or cancel it first.");
+  if (!(await mayLeave())) throw new SwitchCancelled("Switch cancelled");
+  if (switchingTo) throw new Error("Another engine switch is running: wait for it or cancel it first.");
   setSwitching(id);
   cancelPressed = false;
   let from: string | undefined;
@@ -153,9 +159,11 @@ export async function activateEngine(id: string, hash = "#/containers"): Promise
     } catch {
       /* it stays on the new engine; the reload below shows which one is active */
     }
+    dropEdits();
     window.location.reload();
     return;
   }
+  dropEdits();
   window.location.hash = hash;
   window.location.reload();
 }

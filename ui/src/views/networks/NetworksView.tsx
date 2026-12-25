@@ -44,7 +44,6 @@ import { MONO } from "../../theme";
 import { relativeTime } from "../../utils/format";
 import { isExtensionName, isExtensionProject } from "../../utils/extension";
 import type { Network } from "./types";
-import { hostInfo } from "../../hooks/useHostInfo";
 
 type Filter = "all" | "used" | "unused";
 type SortKey = "name" | "driver" | "created";
@@ -201,20 +200,20 @@ export function NetworksView() {
     });
   }, [list]);
 
-  const unused = (data ?? []).filter((n) => deletable(n) && !isExtensionNetwork(n));
+  const unused = (data ?? []).filter((n) => deletable(n) && !n.protected && !isExtensionNetwork(n));
   const hiddenExtension = (data ?? []).filter(isExtensionNetwork).length;
   const prune = async () => {
     const ok = await confirm({
       title: "Prune unused networks?",
-      message: `${unused.length} network${unused.length === 1 ? "" : "s"} without containers will be removed. Built-in networks are kept.`,
-      warning: (data ?? []).some((n) => deletable(n) && isExtensionNetwork(n)) ? `This also removes unused networks of ${hostInfo().extensionHost} extensions that aren't running.` : undefined,
+      message: `${unused.length} network${unused.length === 1 ? "" : "s"} without containers, running or stopped, will be removed. Built-in networks and those of extensions and Kubernetes are kept.`,
       confirmLabel: "Prune",
       destructive: true,
     });
     if (!ok) return;
     try {
-      const r = await api.post<{ deleted: string[] }>("/networks/prune");
-      toast("success", `${r.deleted.length} network${r.deleted.length === 1 ? "" : "s"} removed`);
+      const r = await api.post<{ deleted: string[]; kept: string[] }>("/networks/prune");
+      const kept = r.kept.length ? `, ${r.kept.length} kept because Docker says ${r.kept.length === 1 ? "it is" : "they are"} in use: ${r.kept.slice(0, 5).join(", ")}${r.kept.length > 5 ? ", …" : ""}` : "";
+      toast(r.kept.length ? "warning" : "success", `${r.deleted.length} network${r.deleted.length === 1 ? "" : "s"} removed${kept}`);
     } catch (e) {
       toast("error", (e as Error).message);
     }

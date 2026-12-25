@@ -24,7 +24,7 @@ export function toolPrefix(name: string): string {
 
 /**
  * Only the exact shape host/mcpsetup registers (its `pierside()`): `[wsl.exe -d <distro> --exec] docker
- * [--context <name>] exec -i [-e PIERSIDE_MCP_TOKEN=…] <container> python -m app.mcp_stdio --profile <id>`.
+ * [--context <name>] exec -i [-e PIERSIDE_MCP_TOKEN] <container> python -m app.mcp_stdio --profile <id>`.
  * The prefix this add-on runs is built from the checked parts, never taken from the entry, so no other
  * program or docker option can come in through a configuration file.
  */

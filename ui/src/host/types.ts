@@ -57,6 +57,8 @@ export interface OwnEngineStatus {
   rulesRestored: string | null;
   /** Its daemon.json has settings of the user's (null: not running, unknown). */
   configCustom: boolean | null;
+  /** The app brings a newer engine, whose download failed: why (absent: older app). */
+  updateWaits?: string | null;
 }
 
 /** WSL 2's limits as %USERPROFILE%\.wslconfig sets them (null: WSL's default). */
@@ -137,6 +139,8 @@ export interface Host {
   request<T>(method: string, url: string, body?: unknown): Promise<T>;
   /** The session token for ws:// URLs and binary transfers on the backend's TCP port; "" if unknown. */
   token(refresh?: boolean): Promise<string>;
+  /** The events socket closed: before the token is sent again, check that the backend is still ours. */
+  connectionLost?(): void;
   /** Error report to POST /diag (needs no token); never throws. */
   diag(body: unknown): void;
   openExternal(url: string): void;
@@ -161,6 +165,8 @@ export interface Host {
     check(): Promise<{ version: string } | null>;
     /** Downloads, installs and restarts the app; resolves only if that failed to happen. */
     install(onProgress: (downloaded: number, total: number | null) => void): Promise<void>;
+    /** Why the update Pierside was closed for wasn't installed, once (null: nothing to say). */
+    takeError?(): Promise<string | null>;
   };
 
   /** The licence files bundled with Pierside's app itself (its crates, WebView2, the AppImage's libraries). */
@@ -232,4 +238,7 @@ export interface Host {
   canOpenSeparateWindow: boolean;
   /** Ctrl+V never reaches the page as a paste event, so editors read the clipboard themselves. */
   pasteViaClipboardApi: boolean;
+  /** Closing or reloading the page can ask the user first (`beforeunload`). Electron refuses silently instead,
+   *  and the app loads its own pages in the window, which mustn't wait for an answer. */
+  asksBeforeClosing?: boolean;
 }

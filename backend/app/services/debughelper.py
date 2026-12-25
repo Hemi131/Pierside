@@ -35,7 +35,7 @@ import time
 import aiodocker
 
 from app.services.docker_client import get_docker
-from app.services.helper import HELPER_IDLE_S, HELPER_IMAGE, HELPER_LABEL, busy, helper_labels
+from app.services.helper import HELPER_IDLE_S, HELPER_IMAGE, HELPER_LABEL, KEEP_CMD, busy, helper_labels, lease, renew
 
 log = logging.getLogger("pierside.debughelper")
 
@@ -111,6 +111,9 @@ def _busybox_tar(arch: str) -> bytes:
     return _tars[arch]
 
 
+SHELL_SLEEP_S = 24 * 3600  # an interactive shell's helper: at most this long (removed when the shell closes)
+
+
 def refusal(info: dict) -> str | None:
     """Why the helper can't be used for this container (from its inspect), or None."""
     state = info.get("State") or {}
@@ -166,7 +169,7 @@ async def create(docker: aiodocker.Docker, target: str, *, shell: bool = False, 
         host["SecurityOpt"].append("no-new-privileges")
     config = {
         "Image": HELPER_IMAGE,
-        "Cmd": ["sleep", "3600"],  # AutoRemove + this: gone even if the backend dies
+        "Cmd": ["sleep", str(SHELL_SLEEP_S)] if shell else KEEP_CMD,  # AutoRemove + this: gone even if the backend dies
         "Labels": labels if labels is not None else helper_labels(**{f"{HELPER_LABEL}.debug": tid}),
         "HostConfig": host,
     }
@@ -252,7 +255,6 @@ async def route(cid: str) -> None:
 
 
 async def _files_helper(full: str) -> str:
-    _start_reaper()
     lock = _locks.setdefault(full, asyncio.Lock())
     async with lock:
         entry = _files.get(full)
@@ -261,6 +263,7 @@ async def _files_helper(full: str) -> str:
             return entry[0]
         hid, _info = await create(get_docker(), full)
         _files[full] = (hid, time.monotonic())
+        _start_reaper()  # only now: it ends when there is no helper
         return hid
 
 
@@ -271,7 +274,8 @@ async def run_files(cid: str, cmd: list[str], stdin=None) -> tuple[int | None, b
     for attempt in (1, 2):
         hid = await _files_helper(full)
         try:
-            return await run(get_docker(), hid, cmd, stdin)
+            async with lease(hid):  # a long delete isn't an idle helper
+                return await run(get_docker(), hid, cmd, stdin)
         except aiodocker.DockerError as e:
             if attempt == 2 or e.status not in (404, 409):
                 raise
@@ -312,6 +316,7 @@ async def _reap_loop() -> None:
         for full, (hid, last) in list(_files.items()):
             if busy(hid):
                 _files[full] = (hid, now)
+                await renew(get_docker(), hid)
             elif now - last > HELPER_IDLE_S:
                 _files.pop(full, None)
                 await remove(get_docker(), hid)

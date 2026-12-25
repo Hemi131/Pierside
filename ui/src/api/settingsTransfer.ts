@@ -15,6 +15,17 @@ export interface Conflict {
   key: string;
   label: string;
   detail: string;
+  /** AI access: what the file's connection may do that the one here may not. */
+  gains?: string;
+}
+
+/** One thing a section brings, as text to read. */
+export interface PreviewItem {
+  label: string;
+  lines: string[];
+  /** A command as it is typed. */
+  text?: string;
+  warnings?: string[];
 }
 
 export interface SectionPreview {
@@ -24,6 +35,7 @@ export interface SectionPreview {
   count: number;
   conflicts: Conflict[];
   notes: string[];
+  items: PreviewItem[];
 }
 
 export interface EngineMapping {
@@ -32,6 +44,11 @@ export interface EngineMapping {
   how: "local" | "existing" | "new" | "skipped";
   name: string;
   toName: string | null;
+  /** user@host:port and the host key's fingerprint, of an engine the import adds. */
+  address: string;
+  fingerprint: string;
+  /** Nothing in the file proves that address: the user has to check it. */
+  check: boolean;
 }
 
 export interface Preview {
@@ -39,6 +56,12 @@ export interface Preview {
   pierside?: string;
   source: { host?: string; localEngine?: string; localEngineName?: string };
   secrets: "none" | "locked" | "unlocked";
+  /** The readable part isn't as it was exported. */
+  changed: boolean;
+  /** Some of its texts had characters that can't be seen; they are written out. */
+  hidden: boolean;
+  /** Importing the SSH engines needs `addressesChecked`. */
+  checkAddresses: boolean;
   engines: EngineMapping[];
   sections: SectionPreview[];
   notes: string[];
@@ -83,8 +106,8 @@ export const exportSettings = (sections: SectionId[], password: string | null, v
 export const previewSettings = (file: SettingsFile, password: string | null, sections: SectionId[] | null) =>
   api.post<Preview>("/settings-transfer/preview", { file, password, sections });
 
-export const importSettings = (file: SettingsFile, password: string | null, sections: SectionId[], replace: string[]) =>
-  api.post<ImportResult>("/settings-transfer/import", { file, password, sections, replace });
+export const importSettings = (file: SettingsFile, password: string | null, sections: SectionId[], replace: string[], addressesChecked: boolean) =>
+  api.post<ImportResult>("/settings-transfer/import", { file, password, sections, replace, addressesChecked });
 
 export function fileName(): string {
   const d = new Date();

@@ -1,14 +1,16 @@
 import { ApiError, fromDetail } from "./ddclient";
 import { host } from "../host";
-import { getWsInfo } from "./ws";
+import { onPageEngine } from "./pageEngine";
+import { getWsInfo, tcpHost } from "./ws";
 
 /** Fetch a binary endpoint straight from the backend's TCP port (vm.service can't carry binary) and save it. */
-export async function downloadFromBackend(path: string, filename: string): Promise<void> {
+export async function downloadFromBackend(url: string, filename: string): Promise<void> {
+  const path = onPageEngine("GET", url, true); // the file of the engine the page shows; a backup can stop containers
   const info = await getWsInfo();
   const port = info.port;
   const token = (await host.token()) || info.token;
   const sep = path.includes("?") ? "&" : "?";
-  const res = await fetch(`http://localhost:${port}${path}${sep}token=${encodeURIComponent(token)}`);
+  const res = await fetch(`http://${tcpHost()}:${port}${path}${sep}token=${encodeURIComponent(token)}`);
   if (!res.ok) {
     // The same error as any other request (with the backend's structured detail, e.g. needsConsent),
     // so the file browser can react to it (ask, then retry).
@@ -38,7 +40,7 @@ export async function streamDownload(path: string): Promise<void> {
   const frame = document.createElement("iframe");
   frame.id = "pierside-download-frame";
   frame.style.display = "none";
-  frame.src = `http://localhost:${info.port}${path}`;
+  frame.src = `http://${tcpHost()}:${info.port}${path}`;
   document.body.appendChild(frame);
 }
 
@@ -57,13 +59,14 @@ export function saveBlob(blob: Blob, filename: string) {
  * XHR rather than fetch for upload progress. Sent as text/plain so the browser treats it as a simple
  * request (no CORS preflight); the backend reads the body as bytes regardless.
  */
-export async function uploadToBackend(path: string, file: Blob, onProgress?: (sent: number, total: number) => void, signal?: AbortSignal): Promise<unknown> {
+export async function uploadToBackend(url: string, file: Blob, onProgress?: (sent: number, total: number) => void, signal?: AbortSignal): Promise<unknown> {
+  const path = onPageEngine("POST", url);
   const info = await getWsInfo();
   const token = (await host.token()) || info.token;
   const sep = path.includes("?") ? "&" : "?";
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `http://localhost:${info.port}${path}${sep}token=${encodeURIComponent(token)}`);
+    xhr.open("POST", `http://${tcpHost()}:${info.port}${path}${sep}token=${encodeURIComponent(token)}`);
     xhr.setRequestHeader("Content-Type", "text/plain");
     xhr.upload.onprogress = (e) => onProgress?.(e.loaded, e.total);
     xhr.onload = () => {

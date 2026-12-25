@@ -31,6 +31,22 @@ interface VersionInfo {
 
 const RECHECK_MS = 6 * 3600 * 1000; // the backend itself asks GitHub at most once a day
 
+/** Pierside closed for an update whose installer Windows then didn't start, and opened again (Layout). */
+export function UpdateRefused() {
+  const { toast } = useFeedback();
+  useEffect(() => {
+    void host.appUpdate?.takeError?.().then((e) => {
+      if (e)
+        toast(
+          "error",
+          `The update wasn't installed: its installer couldn't be started (${e}). A virus scanner or a policy of this computer may block it. This version still works; the installer is also at github.com/Hemi131/Pierside/releases.`,
+        );
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return null;
+}
+
 /**
  * Pierside's app: no commands to run, a new version of the app brings its backend along. Asked only
  * once the backend's own check (which the user can switch off) found a newer release; the app then
@@ -155,6 +171,11 @@ function OwnEngine({ open }: { open: boolean }) {
           void own.status().then(setState, () => undefined);
         }}
       />
+      {state.updateWaits && (
+        <Alert severity="warning" sx={{ mt: 1 }}>
+          A new version of Pierside's engine couldn't be installed, so the one you have was started. Pierside tries again the next time it starts. {state.updateWaits}
+        </Alert>
+      )}
       {state.rulesRestored && (
         <Alert severity="info" sx={{ mt: 1 }}>
           Something else on this computer removed the engine's network rules (another WSL distro's firewall, for example); Pierside set them again at{" "}

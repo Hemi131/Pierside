@@ -255,6 +255,8 @@ EXTENSION_LABEL = "com.docker.desktop.extension.api.version"
 # The desktop app's data volume (app/src-tauri/src/backend.rs VOLUME). `docker run -v` creates it
 # without labels, so it is known by its name alone.
 APP_VOLUME = "pierside-app-data"
+# Its backend's container (backend.rs CONTAINER).
+APP_CONTAINER = "pierside-app"
 # The vulnerability scanner's database (services/scanner.py CACHE_VOLUME), one per engine.
 SCAN_CACHE_VOLUME = "pierside-scan-cache"
 # Images hidden in the Images list unless "Show system images" (Rancher/k8s plumbing).
@@ -281,9 +283,10 @@ def is_extension_project(project: str | None) -> bool:
 
 def is_extension_name(name: str | None) -> bool:
     """A container, volume or network name (or a pattern starting like one) only an extension's project
-    gives, the desktop app's data volume, or the scanner's database volume."""
+    gives, the desktop app's container and data volume, or the scanner's database volume. The app looks
+    for its container by that name, so nobody else may make one."""
     name = name or ""
-    return name.startswith((EXTENSION_PROJECT_PREFIX, APP_VOLUME, SCAN_CACHE_VOLUME)) or _DD_EXTENSION_NAME.match(name) is not None
+    return name == APP_CONTAINER or name.startswith((EXTENSION_PROJECT_PREFIX, APP_VOLUME, SCAN_CACHE_VOLUME)) or _DD_EXTENSION_NAME.match(name) is not None
 
 
 def is_protected(labels: dict | None, name: str = "") -> bool:

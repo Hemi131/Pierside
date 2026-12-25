@@ -211,7 +211,7 @@ export function ProjectDetail({ name }: { name: string }) {
               <KebabMenu items={composeMenu(composeProject, compose.data!.engine.type, anyActive).map((m, i) => (i ? m : { ...m, divider: false }))} label="Compose actions" />
             </Box>
           )}
-          {btn("Delete", <DeleteOutlineIcon fontSize="small" />, () => void deleteProject(name, cs.length).then((ok) => ok && navigate("containers")), true)}
+          {btn("Delete", <DeleteOutlineIcon fontSize="small" />, () => void deleteProject(name, cs).then((ok) => ok && navigate("containers")), true)}
         </Stack>
       </Stack>
 

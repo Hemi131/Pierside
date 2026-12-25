@@ -21,7 +21,7 @@ router = APIRouter(prefix="/hostfs", tags=["hostfs"], dependencies=[Depends(host
 def _error(e: FsError) -> HTTPException:
     if isinstance(e, hostfs.NeedsConsent):
         return HTTPException(403, {"message": str(e), "needsConsent": True, "path": e.path, "user": hostfs.ssh_user()})
-    return HTTPException(e.status, str(e))
+    return HTTPException(e.status, getattr(e, "detail", str(e)))
 
 
 async def _do(coro):
@@ -101,11 +101,12 @@ async def preview_file(path: str):
 class SaveFile(BaseModel):
     path: str
     content: str
+    version: str | None = None  # as the preview gave it, "new" for a file made here: refused (409 `changed`) if it isn't that any more
 
 
 @router.put("/file")
 async def save_file(body: SaveFile):
-    return await _do(hostfs.save_text(body.path, body.content))
+    return await _do(hostfs.save_text(body.path, body.content, body.version))
 
 
 class PathBody(BaseModel):

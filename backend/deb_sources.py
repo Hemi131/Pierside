@@ -8,15 +8,18 @@ carry them (GPL / LGPL: the source from the same place as the binaries).
       update), then the archive's history for a version the mirror no longer has: snapshot.debian.org
       for Debian, Launchpad for Ubuntu. Fails when any package can't be found.
   python3 deb_sources.py --installed <out dir>
-      The source packages of everything installed on this system (the image's base, run in it), with
-      the ones its packages name in Built-Using (compiled in statically), apart from the compilers.
+      The source packages of everything installed on this system (the image, run in it), with the
+      ones its packages name in Built-Using (compiled in statically), apart from the compilers.
+  python3 deb_sources.py --check <debian.txt> <out dir>
+      Fails unless every source package the image's licence file names (licenses.sh) is in <out dir>.
 
 Used by CI for the image (pierside-image-<version>-sources.tar) and the AppImage's bundled libraries
-(app/licenses.py sources). Standard library only: it runs in the bare base image.
+(app/licenses.py sources). Standard library only: it runs in the image's own Python.
 """
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -50,6 +53,10 @@ def _distro() -> str:
 TOOLCHAINS = ("rustc", "gcc-")
 
 
+# What the other architecture's busybox in the image was built with (Dockerfile): it isn't installed.
+OTHER_BUSYBOX = Path("/opt/pierside/busybox/built-using")
+
+
 def built_using(field: str) -> set[tuple[str, str]]:
     """Source packages compiled statically into a binary package: 'name (= version), ...'."""
     out = set()
@@ -73,6 +80,8 @@ def sources_of(packages: list[str] | None = None) -> list[tuple[str, str]]:
         src, version, built, static = (line.split("\t") + ["", ""])[:4]
         found.add((src, version))
         found |= built_using(built) | built_using(static)
+    if packages is None and OTHER_BUSYBOX.is_file():
+        found |= built_using(OTHER_BUSYBOX.read_text())
     return sorted(found)
 
 
@@ -131,10 +140,26 @@ def download(packages: list[tuple[str, str]], out: Path) -> None:
     print(f"{out}: {len(packages)} source packages")
 
 
+def missing(licences: str, out: Path) -> list[str]:
+    """The source packages debian.txt names ('busybox-static 1:1.37 (source: busybox 1:1.37)', and
+    'Built-Using: ...' lines) whose .dsc isn't in this folder. A file's name has no epoch."""
+    named = set(re.findall(r"^\S+ \S+ \(source: (\S+) (\S+)\)$", licences, re.M))
+    if not named:
+        return ["(no package found in the licence file)"]
+    for field in re.findall(r"^  built using: (.+)$", licences, re.M):
+        named |= built_using(field)
+    return [f"{s} {v}" for s, v in sorted(named) if not (out / f"{s}_{v.split(':', 1)[-1]}.dsc").is_file()]
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if len(args) == 2 and args[0] == "--installed":
         download(sources_of(), Path(args[1]))
+    elif len(args) == 3 and args[0] == "--check":
+        gone = missing(Path(args[1]).read_text(encoding="utf-8"), Path(args[2]))
+        if gone:
+            sys.exit("the image has these, but their source is missing: " + ", ".join(gone))
+        print("every source package the image names is there")
     elif len(args) == 2:
         rows = [line.split() for line in Path(args[0]).read_text().splitlines() if line.strip()]
         download(sorted({(r[0], r[1]) for r in rows}), Path(args[1]))

@@ -1,7 +1,7 @@
 """WS /ws/containers/edit?id=...: apply the Edit dialog to one container on the active engine
 (services/containeredit.py).
 
-client -> {"type": "apply", "wanted": form, "generation": str, "keepOld": bool}   once
+client -> {"type": "apply", "wanted": form, "generation": str, "imageTag": the form's facts.imageTag, "keepOld": bool}   once
 server -> {"type": "progress", "status": str, "layers": {...}}   pulling an image that isn't on the engine
           {"type": "phase", "phase": "applying" | "pulling" | "stopping" | "creating" | "starting" | "finishing"}
           {"type": "done", "id": the container's id now, "kept": old container's name | None, "mode": "none" | "live" | "recreate", "message": str}
@@ -21,7 +21,7 @@ from app.services.docker_client import get_docker
 from app.services.engines import engines
 from app.services.forwards import forwards
 from app.services.notifications import notifications
-from app.services.recreate import RecreateError
+from app.services.recreate import RecreateError, auto_removed, start
 from app.ws.common import accept_authorized
 from app.ws.logs import run_until_disconnect
 from app.ws.pull import PullError, pull_with_progress
@@ -71,6 +71,8 @@ async def ws_edit(ws: WebSocket):
             return await fail(409, why)
         if request.get("generation") != edit.generation(info):
             return await fail(409, "The container was changed since the dialog opened. Close it and open Edit again to see its settings now.")
+        if request.get("imageTag", current["facts"]["imageTag"]) != current["facts"]["imageTag"]:
+            return await fail(409, f"The image behind {current['image']} changed since the dialog opened. Close it and open Edit again.")
         try:
             edit.check_wanted(wanted)
         except edit.EditError as e:
@@ -92,9 +94,12 @@ async def ws_edit(ws: WebSocket):
             _record(engine_id, name, info["Id"], None, text)
             return await send({"type": "done", "id": info["Id"], "kept": None, "mode": "live", "message": text})
 
+        why = auto_removed(info)
+        if why:
+            return await fail(409, why)
         # A recreate: the image first, when the engine doesn't have it.
         ref = wanted["image"].strip()
-        if ref != current["image"] and await edit.image_of(docker, ref) is None:
+        if await edit.image_of(docker, ref) is None:
             await send({"type": "phase", "phase": "pulling"})
             try:
                 await pull_with_progress(ref, ws.send_json, docker=docker, engine_id=engine_id)
@@ -108,34 +113,30 @@ async def ws_edit(ws: WebSocket):
         def phase(name: str) -> None:
             asyncio.ensure_future(send({"type": "phase", "phase": name}))
 
-        async def replace():
+        async def replace(own: aiodocker.Docker):
             from app.routers.images import host_path  # late: the router imports a lot
 
             try:
                 done = await edit.apply_recreate(
-                    docker, info, image, current, wanted, bool(request.get("keepOld")), host_path=host_path, on_phase=phase,
-                    on_created=lambda old, new: forwards.retarget(engine_id, old, new, name),
+                    own, info, image, current, wanted, bool(request.get("keepOld")), host_path=host_path, on_phase=phase, engine=engine_id,
+                    on_created=lambda old, new: forwards.retarget(engine_id, old, new, name if old == info["Id"] else None),
                 )
-            except (edit.EditError, RecreateError, aiodocker.DockerError) as e:
+            except (edit.EditError, RecreateError) as e:
                 _record(engine_id, old_name, info["Id"], edit.message(e))
                 raise
             kept = f" The old container was kept, stopped, as {done.kept}." if done.kept else ""
-            _record(engine_id, name, done.id, None, f"{name} was recreated with the new {_summary(p['changed'])}.{kept}")
+            _record(engine_id, name, done.id, None, f"{name} was recreated with the new {_summary(p['changed'])}.{kept}{done.note()}")
             return done
 
-        # Once started, the replacement goes on to the end even if the dialog is closed.
-        task = asyncio.ensure_future(replace())
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # read even when nobody waits any more
+        # Once started, the replacement goes on to the end, also when the dialog is closed or the engine switched.
         try:
-            done = await asyncio.shield(task)
+            done = await asyncio.shield(start(engine_id, info["Id"], replace))
         except edit.EditError as e:
             return await fail(e.status, str(e))
         except RecreateError as e:
             return await fail(500, str(e))
-        except aiodocker.DockerError as e:
-            return await fail(e.status if e.status >= 400 else 500, f"{edit.message(e)}. Nothing was changed.")
         kept = f" The old container was kept, stopped, as {done.kept}." if done.kept else ""
-        await send({"type": "done", "id": done.id, "kept": done.kept, "mode": "recreate", "message": f"{name} was recreated with the new {_summary(p['changed'])}.{kept}"})
+        await send({"type": "done", "id": done.id, "kept": done.kept, "mode": "recreate", "message": f"{name} was recreated with the new {_summary(p['changed'])}.{kept}{done.note()}"})
         await asyncio.sleep(0.2)
 
     try:

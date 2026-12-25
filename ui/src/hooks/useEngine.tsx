@@ -6,8 +6,10 @@
 import { createContext, ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { api } from "../api/ddclient";
 import { wsUrl } from "../api/ws";
+import { host } from "../host";
 import type { Container, ContainerStats, EngineEvent, EngineStatus, StatsTotals, WsMessage } from "../api/types";
-import type { EngineList } from "../views/engines/engineApi";
+import { isSwitching, type EngineList } from "../views/engines/engineApi";
+import { seenEngine, setMoved } from "../api/pageEngine";
 
 type Listener = (e: EngineEvent) => void;
 
@@ -24,6 +26,14 @@ interface EngineCtx {
 const Ctx = createContext<EngineCtx | null>(null);
 
 const POLL_MS = 3000;
+
+/** Whether the backend is on another engine than the page shows. Then its lists aren't this page's: what the
+ *  page shows stays, until it starts over (components/EngineMoved.tsx). */
+function elsewhere(meta: EngineStatus["engine"]): boolean {
+  const other = seenEngine(meta?.id);
+  if (!isSwitching()) setMoved(other && meta ? { id: meta.id, name: meta.name } : null);
+  return other;
+}
 
 export function EngineProvider({ children }: { children: ReactNode }) {
   const [engine, setEngine] = useState<EngineStatus | null>(null);
@@ -44,7 +54,7 @@ export function EngineProvider({ children }: { children: ReactNode }) {
       try {
         // Engine meta too, so the engine's colour frame shows even without the WebSocket.
         const [list, engines] = await Promise.all([api.get<Container[]>("/containers?all=true"), api.get<EngineList>("/engines")]);
-        if (!disposed) {
+        if (!disposed && !elsewhere(engines.active)) {
           setContainers(list);
           setEngine((e) => ({ ...(e?.ok ? e : { ok: true }), engine: engines.active }));
         }
@@ -62,6 +72,8 @@ export function EngineProvider({ children }: { children: ReactNode }) {
       if (pollTimer !== undefined) window.clearInterval(pollTimer);
       pollTimer = undefined;
     };
+
+    let ignore = false; // the last engine message was another engine's: so is what follows it
 
     const connect = async () => {
       if (disposed) return;
@@ -85,13 +97,15 @@ export function EngineProvider({ children }: { children: ReactNode }) {
         switch (m.type) {
           case "engine": {
             const { type: _t, ...status } = m;
-            setEngine(status);
+            ignore = elsewhere(status.engine);
+            if (!ignore) setEngine(status);
             break;
           }
           case "containers":
-            setContainers(m.containers);
+            if (!ignore) setContainers(m.containers);
             break;
           case "stats":
+            if (ignore) break;
             setStats(m.stats);
             setTotals(m.totals);
             break;
@@ -103,6 +117,7 @@ export function EngineProvider({ children }: { children: ReactNode }) {
       ws.onclose = () => {
         ws = null;
         if (disposed) return;
+        host.connectionLost?.();
         startPolling();
         scheduleReconnect();
       };

@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import deque
 
 import aiodocker
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -24,6 +25,12 @@ log = logging.getLogger("pierside.ws.logs")
 
 FLUSH_S = 0.05
 MAX_PENDING = 20_000
+MAX_PENDING_CHARS = 16_000_000  # …or this much text: a line can have 64 KB
+MESSAGE_LINES, MESSAGE_CHARS = 5000, 1_000_000  # in one message (a single line always fits)
+
+
+def _size(line: LogLine) -> int:
+    return len(line["m"]) + 100
 
 
 class BatchedSender:
@@ -31,17 +38,31 @@ class BatchedSender:
 
     def __init__(self, ws: WebSocket) -> None:
         self.ws = ws
-        self.pending: list[LogLine] = []
+        self.pending: deque[LogLine] = deque()
+        self.chars = 0
         self.dropped = 0
         self.wake = asyncio.Event()
 
     def add(self, lines: list[LogLine]) -> None:
-        self.pending.extend(lines)
-        if len(self.pending) > MAX_PENDING:
-            over = len(self.pending) - MAX_PENDING
-            del self.pending[:over]
-            self.dropped += over
+        for line in lines:
+            self.pending.append(line)
+            self.chars += _size(line)
+        while len(self.pending) > MAX_PENDING or self.chars > MAX_PENDING_CHARS:
+            self.chars -= _size(self.pending.popleft())
+            self.dropped += 1
         self.wake.set()
+
+    def _next(self) -> list[LogLine]:
+        """The next message's lines."""
+        chunk: list[LogLine] = []
+        room = MESSAGE_CHARS
+        while self.pending and len(chunk) < MESSAGE_LINES and (not chunk or _size(self.pending[0]) <= room):
+            line = self.pending.popleft()
+            size = _size(line)
+            self.chars -= size
+            room -= size
+            chunk.append(line)
+        return chunk
 
     async def run(self) -> None:
         while True:
@@ -52,8 +73,7 @@ class BatchedSender:
                 await self.ws.send_json({"type": "dropped", "count": self.dropped})
                 self.dropped = 0
             while self.pending:
-                chunk, self.pending = self.pending[:5000], self.pending[5000:]
-                await self.ws.send_json({"type": "lines", "lines": chunk})
+                await self.ws.send_json({"type": "lines", "lines": self._next()})
 
 
 async def run_until_disconnect(ws: WebSocket, *coros) -> None:
@@ -109,12 +129,26 @@ INITIAL_HOLD_S = 2.0  # at the start, the tails of all streams are held this lon
 PROJECT_POLL_S = 2.0
 
 
+async def _look(ask):
+    """`await ask()`, tried again while the engine can't be reached: the followers survive a dropped
+    connection too, and an error here would end the whole view."""
+    while True:
+        try:
+            return await ask()
+        except Exception as e:
+            if not transient(e):
+                raise
+            log.info("merged logs: %s; looking again", e)
+            await asyncio.sleep(PROJECT_POLL_S)
+
+
 class ReorderBuffer:
     """Holds lines briefly and releases them sorted by engine timestamp (ties: arrival order)."""
 
     def __init__(self, sink: BatchedSender) -> None:
         self.sink = sink
-        self.pending: list[tuple[float, int, LogLine]] = []
+        self.pending: deque[tuple[float, int, LogLine]] = deque()
+        self.chars = 0
         self.seq = 0
         # A slow service's tail can arrive a second after a fast one's newer lines: hold the start longer.
         self.start_until = time.monotonic() + INITIAL_HOLD_S
@@ -123,7 +157,11 @@ class ReorderBuffer:
         now = time.monotonic()
         for line in lines:
             self.pending.append((now, self.seq, line))
+            self.chars += _size(line)
             self.seq += 1
+        while self.chars > MAX_PENDING_CHARS:  # the start's hold, or a flood within the short one
+            self.chars -= _size(self.pending.popleft()[2])
+            self.sink.dropped += 1
 
     async def run(self) -> None:
         while True:
@@ -131,10 +169,12 @@ class ReorderBuffer:
             if not self.pending or time.monotonic() < self.start_until:
                 continue
             cutoff = time.monotonic() - REORDER_HOLD_S
-            ready = [p for p in self.pending if p[0] <= cutoff]
+            ready = []
+            while self.pending and self.pending[0][0] <= cutoff:  # in the order they came
+                ready.append(self.pending.popleft())
+                self.chars -= _size(ready[-1][2])
             if not ready:
                 continue
-            self.pending = [p for p in self.pending if p[0] > cutoff]
             ready.sort(key=lambda p: (p[2]["k"], p[1]))
             self.sink.add([p[2] for p in ready])
 
@@ -179,7 +219,7 @@ async def ws_project_logs(ws: WebSocket, name: str):
         labels: dict[str, str] = {}
         sent: list[str] | None = None
         while True:
-            containers = await project_containers(name)
+            containers = await _look(lambda: project_containers(name))
             labels.clear()
             labels.update(_service_labels(containers))
             for c in containers:
@@ -323,11 +363,11 @@ async def _swarm_logs(ws: WebSocket, service_ids_fn, task_filters: dict) -> None
     async def watch():
         sent = None
         while True:
-            ids = await service_ids_fn()
+            ids = await _look(service_ids_fn)
             for sid in ids:
                 if sid not in followers or followers[sid].done():
                     followers[sid] = asyncio.create_task(_follow_service(sid, tail, reorder.add, labels))
-            await labels.refresh()
+            await _look(labels.refresh)
             names = sorted(labels.active)
             if names != sent:
                 sent = names

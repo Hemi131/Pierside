@@ -1,14 +1,17 @@
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 
+/** Plain text, for search and copying. What is left of an escape character after the sequences are gone goes too:
+ *  taking one out can join the pieces around it into a new one (ESC ESC[0m [201~), and so do the 8-bit ones. */
 export function stripAnsi(s: string): string {
-  return s.replace(ANSI_RE, "");
+  // eslint-disable-next-line no-control-regex
+  return s.replace(ANSI_RE, "").replace(/[\x1b\x80-\x9f]/g, "");
 }
 
-// Control characters other than tab, line feed, carriage return, BEL and ESC (those two end and start
+// Control characters (the 8-bit ones too: xterm reads U+009B as ESC [) other than tab, line feed, carriage return, BEL and ESC (those two end and start
 // escape sequences, so they go only after the escape pass).
 // eslint-disable-next-line no-control-regex
-const CONTROL_RE = /[\x00-\x06\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g;
+const CONTROL_RE = /[\x00-\x06\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f-\x9f]/g;
 // Any escape sequence: CSI (ESC [ … final), OSC (ESC ] … BEL / ST), charset (ESC ( B etc.), or a single ESC x.
 // eslint-disable-next-line no-control-regex
 // An OSC that never ends (at the end of the line) counts as one too, so it goes whole.
@@ -20,7 +23,7 @@ const KEEP_RE = /^(?:\x1b\[[0-9;:]*m|\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\))$/;
 // eslint-disable-next-line no-control-regex
 const LEFTOVER_RE = /[\x07\x1b]/g;
 // eslint-disable-next-line no-control-regex
-const NEEDS_CLEANING = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const NEEDS_CLEANING = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/;
 
 /**
  * A log line as the log view may write it into xterm: colours (SGR, ESC[…m) and OSC 8 links stay;

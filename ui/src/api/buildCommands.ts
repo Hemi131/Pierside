@@ -3,7 +3,7 @@
  * merges builds running in this window, Pierside's kept runs and BuildKit's records. Only import-free
  * modules are imported, so dev/tests/test_build_parse.mjs can load it; api/builds.ts re-exports it.
  */
-import { quoteArg, resolveIn, splitArgs } from "./cliArgs";
+import { commandFor, resolveIn, type Shell, splitArgs } from "./cliArgs";
 import type { BuildProgress, BuildRef, HistoryRecord, RecordStatus } from "./buildParse";
 
 export type EngineType = "local" | "ssh";
@@ -95,8 +95,8 @@ export function commandArgs(kind: BuildKind, r: BuildRecipe, f: CommandFacts): s
 }
 
 /** For display and copying: `docker …` with arguments quoted where needed. */
-export function cliLine(args: string[]): string {
-  return ["docker", ...args].map(quoteArg).join(" ");
+export function cliLine(args: string[], shell: Shell = "sh", cwd = ""): string {
+  return commandFor(shell, args, cwd);
 }
 
 // ---- the list ---------------------------------------------------------------------------------------------
