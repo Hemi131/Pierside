@@ -25,7 +25,9 @@ When a registry asks for a login, Pierside uses your `docker login` for that reg
 
 The login is read only when a registry asks for one, kept in memory for up to 30 minutes, and sent only to that registry (and the login address it names, over HTTPS). It is never written anywhere and never given to AI assistants. **Pull & recreate** and the **Pull** dialog use it too.
 
-When it doesn't work, the ⋮ menu's **Update** entry says why: no login for that registry (with the `docker login` command to run), the registry refused it, the separate window can't read logins, or **About → Use my docker logins for private registries** is off.
+Over plain HTTP, Pierside sends a login only for the local engine, and only to `localhost` or to a registry that engine lists under `insecure-registries` with the same name as in the image's. If your engine lists only an address range, such as `192.168.0.0/16`, add the registry's name too. A server's login never leaves your computer unencrypted, so update checks and tag lists for a server's private HTTP registry don't work. Pulling from it does, since the server does that itself. A login also isn't sent to another address the registry redirects to.
+
+When it doesn't work, the ⋮ menu's **Update** entry says why: no login for that registry (with the `docker login` command to run), the registry refused it, the registry isn't on HTTPS or redirected to another address, the separate window can't read logins, or **About → Use my docker logins for private registries** is off.
 
 ## Updating
 
@@ -33,11 +35,12 @@ When it doesn't work, the ⋮ menu's **Update** entry says why: no login for tha
   - **Volumes are kept,** including anonymous ones.
   - **Files changed inside the container itself are lost,** as with any recreate.
   - **If the new container can't be created or started,** the old one is put back as it was. When Pierside ends or loses the engine in the middle, it does that, or finishes the update, as soon as it reaches the engine again.
-  - **Containers that share its network** (`--network container:<name>`) are named in the question and recreated after it.
+  - **Containers that share its network** (`--network container:<name>`) are named in the question and recreated after it, and so are containers that share the network of one of those. They keep the image they run. The same goes for containers with a `--link` to it.
+  - **A container for another platform** (`--platform`) stays on that platform.
   - **If the pull finds the image unchanged,** nothing is recreated.
   - **What came from the old image** (environment defaults, working directory, command, labels) comes from the new one, unless the container set it itself.
   - **To change a setting while you're at it,** use **⋮ → Edit…** and pick the new tag there: see [Edit and rename containers](edit-containers.md).
-- **A container of a Compose project** is updated through Compose: `docker compose up -d --pull always --no-deps <service>`, so the settings in your Compose file stay in charge. Like the other Compose actions, this runs on your computer for the local engine (not in the separate window) and on the server for an SSH engine. See [Compose projects](compose.md).
+- **A container of a Compose project** is updated through Compose: `docker compose up -d --pull always --no-deps <service>`, so the settings in your Compose file stay in charge. If other services use its network (`network_mode: service:<name>`), Pierside names them in the question and has Compose recreate them too, without updating their images. Containers outside the project that use its network must be made again by hand; the question names them. Of the options you saved for **Up**, an update uses only the env files, profiles and `--scale`. Like the other Compose actions, this runs on your computer for the local engine (not in the separate window) and on the server for an SSH engine. See [Compose projects](compose.md).
 - **A whole Compose project:** click **Update** on its row, or **⋮ → Pull and recreate**: `docker compose up -d --pull always`.
 - **Swarm services** are updated by Swarm itself, not here.
 

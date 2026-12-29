@@ -17,6 +17,8 @@ export type Question = {
   via?: string | null
   kindOption?: boolean
   createdAt: number
+  /** Set here, not by Pierside: the backend it came from (register.tsx, backendKey). */
+  backend?: string
 }
 
 /** What the band draws. */

@@ -12,6 +12,7 @@ const PREFIX = "pierside:";
 const SAVE_DELAY_MS = 500;
 
 let windowPrefs: Record<string, unknown> | null = null; // set only in the separate window
+const changed = new Set<string>(); // not saved yet: only these are sent, another window may have changed others
 let saveTimer: number | undefined;
 let loaded = true; // false: the settings couldn't be read, so what is kept isn't known
 
@@ -26,17 +27,19 @@ export async function loadWindowPrefs(): Promise<void> {
   }
   // Last changes before the window closes: a keepalive request outlives the page.
   window.addEventListener("pagehide", () => {
-    if (saveTimer === undefined || !loaded) return;
+    if (!changed.size) return;
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
     void fetch("/standalone/prefs", {
       method: "PUT",
       keepalive: true,
       headers: { "Content-Type": "application/json", "X-Pierside-Token": sessionToken() ?? "" },
-      body: JSON.stringify(windowPrefs),
+      body: JSON.stringify(changes()),
     }).catch(() => undefined);
   });
 }
+
+const changes = () => Object.fromEntries([...changed].map((k) => [k, windowPrefs?.[k] ?? null]));
 
 export function readPref<T>(key: string): T | undefined {
   if (windowPrefs) return key in windowPrefs ? (windowPrefs[key] as T) : undefined;
@@ -72,15 +75,22 @@ export function allPrefs(): Record<string, unknown> {
   return shareable(out);
 }
 
-/** Save the window's settings. When they couldn't be read at the start, first what is kept: only the ones
- *  changed since then replace it, never the whole of it. */
+/** Save the settings changed here; the backend keeps the others as they are. When they couldn't be read at the
+ *  start, what is kept is read first, for this window to use. */
 async function saveWindowPrefs(): Promise<void> {
   if (!loaded) {
     const kept = await api.get<Record<string, unknown>>("/standalone/prefs");
     windowPrefs = { ...kept, ...windowPrefs };
     loaded = true;
   }
-  await api.put("/standalone/prefs", windowPrefs);
+  const sent = changes();
+  changed.clear();
+  try {
+    await api.put("/standalone/prefs", sent);
+  } catch (e) {
+    Object.keys(sent).forEach((k) => changed.add(k)); // with the next change
+    throw e;
+  }
 }
 
 /** Take imported view settings over (each key replaced; others kept), saved before the caller reloads. */
@@ -96,6 +106,7 @@ export async function applyPrefs(prefs: Record<string, unknown>): Promise<void> 
 export function writePref(key: string, value: unknown): void {
   if (windowPrefs) {
     windowPrefs[key] = value;
+    changed.add(key);
     window.clearTimeout(saveTimer);
     saveTimer = window.setTimeout(() => {
       saveTimer = undefined;

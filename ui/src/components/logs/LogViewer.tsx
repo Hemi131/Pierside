@@ -23,14 +23,16 @@ import "@xterm/xterm/css/xterm.css";
 import { openExternal } from "../../api/ddclient";
 import { usePersistentState } from "../../hooks/usePersistentState";
 import { useFeedback } from "../Feedback";
+import { useOscLinks } from "../shell/useOscLinks";
 import { copyText } from "../../utils/format";
 import { MONO } from "../../theme";
-import { fg, logSafe, stripAnsi } from "./ansi";
+import { CLEAR, fg, logLine, stripAnsi } from "./ansi";
 import { inInteractiveTerminal } from "../../utils/keys";
 import { LogLine, MAX_LINES, useLogStream, type LogFeed } from "./useLogStream";
 import { xtermTheme } from "./xtermTheme";
 import { attachClipboardKeys } from "./clipboardKeys";
 import { markdownSnippet, selectedEntries } from "./snippet";
+import { GUTTER, markWrapped } from "./wrapMarks";
 
 export interface LogViewerProps {
   /** The log WebSocket to read; "" with a `feed`. */
@@ -109,7 +111,7 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
     (l: LogLine) => {
       const s = settings.current;
       const ts = s.showTs ? fg(l.s === "stderr" ? errColor : tsColor, fmtTs(l)) + " " : "";
-      return ts + (s.prefix ? s.prefix(l) : "") + logSafe(l.m);
+      return ts + (s.prefix ? s.prefix(l) : "") + logLine(l.m);
     },
     [tsColor, errColor],
   );
@@ -140,7 +142,7 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
   const rerender = useCallback(() => {
     const t = term.current;
     if (!t) return;
-    t.reset();
+    t.write(CLEAR); // not reset(): lines still waiting to be drawn would come after it, a second time
     const visible = buf.current.filter(passes);
     const CHUNK = 2000;
     for (let i = 0; i < visible.length; i += CHUNK) {
@@ -155,6 +157,7 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
     });
   }, [passes, format, searchOpts]);
 
+  const oscLinks = useOscLinks();
   // Create terminal once.
   useEffect(() => {
     const t = new Terminal({
@@ -165,6 +168,7 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
       fontSize: 12,
       lineHeight: 1.25,
       allowProposedApi: true, // search decorations
+      linkHandler: oscLinks,
       cursorStyle: "bar",
       cursorInactiveStyle: "none",
       theme: xtermTheme(theme),
@@ -183,7 +187,7 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
       },
     });
     // Hide the cursor entirely: this is a read-only view.
-    t.write("\x1b[?25l");
+    t.write(CLEAR);
     term.current = t;
     fit.current = f;
     search.current = s;
@@ -223,6 +227,14 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
     rerender();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [theme.palette.mode]);
+
+  // Merged logs: a row that only goes on with a line can't pass for another service's.
+  const merged = !!prefix;
+  useEffect(() => {
+    if (!merged || !term.current) return;
+    fit.current?.fit(); // the marks' space is taken from the rows
+    return markWrapped(term.current, tsColor);
+  }, [merged, tsColor]);
 
   // Display option changes -> re-render.
   useEffect(() => {
@@ -285,10 +297,10 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
     buf.current = [];
     setLineCount(0);
     setTruncated(0);
-    term.current?.reset();
+    term.current?.write(CLEAR);
   }, [feed]);
 
-  const { state, error, dropped } = useLogStream(path, params ?? {}, { onLines, onReset }, feed);
+  const { state, error, dropped, unreadable } = useLogStream(path, params ?? {}, { onLines, onReset }, feed);
 
   // Ctrl/Cmd+F focuses log search while this viewer is visible.
   useEffect(() => {
@@ -351,8 +363,7 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
     buf.current = [];
     setLineCount(0);
     setTruncated(0);
-    term.current?.reset();
-    term.current?.write("\x1b[?25l");
+    term.current?.write(CLEAR);
     setUnseen(0);
   };
 
@@ -450,7 +461,7 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
         </Tooltip>
       </Stack>
 
-      {(state === "stopped" || state === "removed" || state === "error" || truncated > 0 || dropped > 0) && (
+      {(state === "stopped" || state === "removed" || state === "error" || unreadable.length > 0 || truncated > 0 || dropped > 0) && (
         <Stack spacing={0.5} sx={{ mb: 1 }}>
           {state === "stopped" && (
             <Alert severity="info" sx={{ py: 0 }}>
@@ -465,6 +476,15 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
           {state === "error" && (
             <Alert severity="error" sx={{ py: 0 }}>
               {error ?? "Log stream failed"}
+            </Alert>
+          )}
+          {unreadable.length > 0 && (
+            <Alert severity="warning" sx={{ py: 0 }}>
+              {unreadable.map((u) => (
+                <div key={u.svc}>
+                  The logs of <b>{u.svc}</b> can't be read: {u.message}
+                </div>
+              ))}
             </Alert>
           )}
           {truncated > 0 && (
@@ -490,7 +510,7 @@ export function LogViewer({ path, feed, params, prefix, plainPrefix, lineFilter,
           borderRadius: 1,
           bgcolor: "background.paper",
           overflow: "hidden",
-          "& .xterm": { height: "100%", p: 1 },
+          "& .xterm": { height: "100%", p: 1, ...(merged && { pl: `${GUTTER}px` }) },
           "& .xterm-viewport": { bgcolor: "transparent !important" },
         }}
       >

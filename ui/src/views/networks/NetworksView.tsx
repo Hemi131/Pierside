@@ -267,7 +267,7 @@ export function NetworksView() {
               variant="contained"
               color="error"
               startIcon={<DeleteOutlineIcon />}
-              onClick={() => void remove((data ?? []).filter((n) => selected.has(n.id))).then(() => setSelected(new Set()))}
+              onClick={() => void remove((data ?? []).filter((n) => selected.has(n.id))).then((ok) => ok && setSelected(new Set()))}
             >
               Delete
             </Button>

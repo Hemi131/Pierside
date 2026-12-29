@@ -180,7 +180,7 @@ export function ProjectDetail({ name }: { name: string }) {
             <Stack direction="row" alignItems="center" spacing={0.75}>
               <StatusDot state={state} size={8} />
               <Typography variant="body1" color="text.secondary">
-                {running === 0 ? "Exited" : `Running (${running}/${cs.length})`}
+                {running > 0 ? `Running (${running}/${cs.length})` : cs.some((c) => c.state === "paused") ? "Paused" : "Exited"}
               </Typography>
             </Stack>
             {pending && <CircularProgress size={16} />}

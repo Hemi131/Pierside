@@ -278,7 +278,16 @@ pub fn kill_wsl(docker: &Cli, pgid: u32) {
     let mut c = Command::new(wsl);
     c.args(["-d", distro, "--exec", "sh", "-c", r#"kill -TERM "-$1" 2>/dev/null; sleep 2; kill -KILL "-$1" 2>/dev/null; true"#, "sh"]);
     c.arg(pgid.to_string());
-    thread::spawn(move || run_program(c, Duration::from_secs(20)));
+    if session_ending() {
+        return;
+    }
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // Started before this returns: the app may be ending, and wsl.exe finishes without it.
+    if let Ok(mut child) = c.spawn() {
+        thread::spawn(move || wait(&mut child, Duration::from_secs(20), &|| false));
+    }
 }
 
 /// The CLI as the user's terminal has it (listing contexts and which one is the CLI's current).
@@ -476,13 +485,48 @@ pub fn kill_tree(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        // The process group command() gave it: TERM first, KILL if it is still there after 2 s.
-        let group = format!("-{pid}");
-        let _ = Command::new("kill").args(["-TERM", "--", &group]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        // TERM first, KILL if it is still there after 2 s.
+        signal_group(TERM, pid);
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(2));
-            let _ = Command::new("kill").args(["-KILL", "--", &group]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            signal_group(KILL, pid);
         });
+    }
+}
+
+#[cfg(not(windows))]
+const TERM: i32 = 15;
+#[cfg(not(windows))]
+const KILL: i32 = 9;
+
+/// The process group command() gave a docker process. true: it was there. Signal 0 only looks. The call
+/// itself, not the program `kill`: BusyBox's takes no signal 0 for a group.
+#[cfg(not(windows))]
+fn signal_group(signal: i32, pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    // Safety: takes and gives plain numbers. Above 1: -1 would mean every process of the user, 0 our own group.
+    pid > 1 && unsafe { kill(-pid, signal) } == 0
+}
+
+/// `kill_tree` when the app itself ends: back only once the process is gone, since a thread that sent
+/// KILL later would end with the app.
+pub fn end_tree(pid: u32) {
+    #[cfg(windows)]
+    kill_tree(pid);
+    #[cfg(not(windows))]
+    {
+        let until = Instant::now() + Duration::from_secs(2);
+        signal_group(TERM, pid);
+        while signal_group(0, pid) {
+            if Instant::now() >= until {
+                signal_group(KILL, pid);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 

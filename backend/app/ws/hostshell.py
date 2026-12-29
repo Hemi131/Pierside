@@ -19,7 +19,7 @@ import aiodocker
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.services import hostfs
-from app.services.docker_client import get_docker
+from app.services.docker_client import NO_DETACH, get_docker
 from app.services.engines import engines
 from app.services.helper import HELPER_IMAGE, HELPER_LABEL, _ensure_image, helper_labels
 from app.ws.common import accept_authorized
@@ -65,9 +65,8 @@ class _SshShell:
 
     @classmethod
     async def open(cls, cols: int, rows: int) -> "_SshShell":
-        conn = await engines.tunnel._connection()
         # No command: the user's login shell, with a PTY.
-        return cls(await conn.create_process(term_type="xterm-256color", term_size=(cols, rows), encoding=None))
+        return cls(await engines.tunnel.session(lambda conn: conn.create_process(term_type="xterm-256color", term_size=(cols, rows), encoding=None)))
 
     async def read(self) -> bytes:
         return await self.proc.stdout.read(8192)
@@ -142,7 +141,7 @@ class _RootShell:
         self = cls(docker, c.id)
         try:
             await c.start()
-            self.exe = await c.exec(["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "/bin/sh", "-c", ROOT_LAUNCH], stdin=True, tty=True)
+            self.exe = await c.exec(["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "/bin/sh", "-c", ROOT_LAUNCH], stdin=True, tty=True, detach_keys=NO_DETACH)
             self.stream = self.exe.start(detach=False)
             await self.stream.__aenter__()
             self.renewing = asyncio.create_task(self._renew())

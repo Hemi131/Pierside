@@ -24,15 +24,18 @@ import { useEngine } from "../../hooks/useEngine";
 import { useHoldPage } from "../../hooks/useHoldPage";
 import { usePersistentState } from "../../hooks/usePersistentState";
 import { MONO } from "../../theme";
+import { needsInput } from "./needsInput";
 import { xtermTheme } from "../logs/xtermTheme";
 import { clipboardKeyHandler } from "../logs/clipboardKeys";
 import { terminalKeyHandler } from "../shell/terminalKeys";
 import { PromptTracker } from "../shell/promptTracker";
+import { useOscLinks } from "../shell/useOscLinks";
 import { hostInfo, localEngineLabel } from "../../hooks/useHostInfo";
 
 /** An xterm filling its box, refitted on resize. */
 function useXterm(interactive: boolean) {
   const theme = useTheme();
+  const oscLinks = useOscLinks();
   const host = useRef<HTMLDivElement>(null);
   const [term, setTerm] = useState<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
@@ -48,6 +51,7 @@ function useXterm(interactive: boolean) {
       convertEol: !interactive,
       cursorBlink: interactive,
       disableStdin: !interactive,
+      linkHandler: oscLinks,
       scrollback: 5000,
       theme: xtermTheme(theme, theme.palette.mode === "dark" ? "#15191e" : "#ffffff"),
     });
@@ -80,23 +84,6 @@ function useXterm(interactive: boolean) {
 const box = { flex: 1, minHeight: 0, position: "relative", "& .xterm": { height: "100%", p: 1 }, "& .xterm-viewport": { bgcolor: "transparent !important" } } as const;
 
 // ---- local engine: Docker console -----------------------------------------------------------
-
-const INTERACTIVE_FLAG = /^-(-interactive|-tty|[a-zA-Z]*[it][a-zA-Z]*)$/;
-
-/** Why a command can't run here (it needs keyboard input), or null. */
-function needsInput(args: string[]): string | null {
-  const [cmd, sub] = args;
-  if (["run", "exec", "start", "attach", "create"].includes(cmd) || (cmd === "container" && ["run", "exec", "start", "attach"].includes(sub))) {
-    const flags = args.filter((a) => a.startsWith("-") && !a.includes("="));
-    if (cmd === "attach" || flags.some((f) => INTERACTIVE_FLAG.test(f) && !/^--(?!interactive|tty)/.test(f))) {
-      return "This command needs keyboard input, which the console can't provide. Leave out -i/-t, or use the container's Exec tab for a shell.";
-    }
-  }
-  if (cmd === "login" && !args.includes("--password-stdin") && !args.some((a) => a === "-p" || a.startsWith("--password"))) {
-    return "docker login asks for a password interactively, which the console can't do. Run it in a terminal.";
-  }
-  return null;
-}
 
 /** Local engine outside Rancher (the separate window): no way to run host commands. */
 function ConsoleUnavailable() {

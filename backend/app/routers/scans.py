@@ -24,10 +24,15 @@ def _image_id(image_id: str) -> str:
         raise HTTPException(400, "Not an image id") from None
 
 
+async def _arch() -> str:
+    return await scanner.engine_arch(get_docker(), engines.active_id)
+
+
 @router.get("/summary")
 async def summary():
-    """image id -> {counts, scannedAt, dbUpdatedAt, staleDb, fixable, eosl, outdated}."""
-    return scanstore.summaries()
+    """image id -> {counts, scannedAt, dbUpdatedAt, staleDb, fixable, eosl, outdated}, for the active engine's
+    architecture (an id can stand for another content on another one)."""
+    return scanstore.summaries(await _arch())
 
 
 @router.get("/scanner")
@@ -210,7 +215,7 @@ async def cancel_job(jid: str):
 @router.get("/{image_id}")
 async def result(image_id: str):
     image_id = _image_id(image_id)
-    found = await asyncio.to_thread(scanstore.load, image_id)
+    found = await asyncio.to_thread(scanstore.load, image_id, await _arch())
     if found is None:
         raise HTTPException(404, "Not scanned yet")
     return {**found, "outdated": scanstore.outdated(found)}
@@ -222,7 +227,8 @@ async def sbom(image_id: str, format: str = "cyclonedx"):
     image_id = _image_id(image_id)
     if format not in scanner.SBOM_FORMATS:
         raise HTTPException(400, "format: cyclonedx or spdx-json")
-    report = await asyncio.to_thread(scanstore.report, image_id)
+    arch = await _arch()
+    report = await asyncio.to_thread(scanstore.report, image_id, arch)
     if report is None:
         raise HTTPException(404, "Not scanned yet")
     docker, engine_id = get_docker(), engines.active_id
@@ -231,7 +237,7 @@ async def sbom(image_id: str, format: str = "cyclonedx"):
         data = await scanner.convert(docker, engine_id, report, format)
     except ScanError as e:
         raise HTTPException(502, str(e)) from None
-    found = await asyncio.to_thread(scanstore.load, image_id)
+    found = await asyncio.to_thread(scanstore.load, image_id, arch)
     base = re.sub(r"[^A-Za-z0-9._-]+", "_", (found or {}).get("ref") or image_id[7:19]).strip("_")
     filename = f"{base}.{scanner.SBOM_FORMATS[format]}"
     return Response(

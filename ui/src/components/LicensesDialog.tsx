@@ -1,5 +1,5 @@
 /** About → Open-source licenses: the texts shipped in the backend image and, in the app, its own. */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Box, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, IconButton, List, ListItemButton, ListItemText, ListSubheader, Tooltip } from "@mui/material";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import { api } from "../api/ddclient";
@@ -31,13 +31,18 @@ const APP_ORDER = ["app.txt", "webview2.txt", "linux-libraries.txt", "engine.txt
 
 export function LicensesDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { toast } = useFeedback();
+  const complete = useRef(false);
   const [entries, setEntries] = useState<Entry[] | null>(null);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const [text, setText] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open || entries) return;
+    if (!open || complete.current) return;
+    setError("");
+    setEntries(null);
+    let failed = false;
+    let shown = true;
     const out: Entry[] = [];
     const appPart = host.appLicenses
       ? host.appLicenses().then(
@@ -45,7 +50,10 @@ export function LicensesDialog({ open, onClose }: { open: boolean; onClose: () =
             const sorted = [...files].sort((a, b) => APP_ORDER.indexOf(a.name) - APP_ORDER.indexOf(b.name));
             for (const f of sorted) out.push({ key: `app:${f.name}`, group: "Desktop app", title: APP_TITLES[f.name] ?? f.name, load: async () => f.text });
           },
-          (e) => setError(`The app's own licence files couldn't be read: ${String((e as Error)?.message ?? e)}`),
+          (e) => {
+            failed = true;
+            if (shown) setError(`The app's own licence files couldn't be read: ${String((e as Error)?.message ?? e)}`);
+          },
         )
       : Promise.resolve();
     const imagePart = api.get<{ name: string; title: string }[]>("/system/licenses").then(
@@ -53,15 +61,23 @@ export function LicensesDialog({ open, onClose }: { open: boolean; onClose: () =
         for (const f of files)
           out.push({ key: `image:${f.name}`, group: "Backend and web UI (the image)", title: f.title, load: () => api.get<{ text: string }>(`/system/licenses/${encodeURIComponent(f.name)}`).then((r) => r.text) });
       },
-      (e) => setError((prev) => prev || `The backend's licence files couldn't be read: ${(e as Error).message}`),
+      (e) => {
+        failed = true;
+        if (shown) setError((prev) => prev || `The backend's licence files couldn't be read: ${(e as Error).message}`);
+      },
     );
     void Promise.all([appPart, imagePart]).then(() => {
+      if (!shown) return;
+      complete.current = !failed; // else read again when the dialog is opened again
       // The app's own files first, then the image's.
       out.sort((a, b) => (a.group === b.group ? 0 : a.group === "Desktop app" ? -1 : 1));
       setEntries(out);
       if (out.length) setSelected(out[0].key);
     });
-  }, [open, entries]);
+    return () => {
+      shown = false;
+    };
+  }, [open]);
 
   const current = useMemo(() => entries?.find((e) => e.key === selected) ?? null, [entries, selected]);
   useEffect(() => {

@@ -12,8 +12,9 @@ from pydantic import BaseModel
 from app.routers.images import is_system as is_system_image
 from app.routers.images import split_ref
 from app.services import containers as containers_svc
-from app.services import hostenv, updates
+from app.services import busy, hostenv, updates
 from app.services.docker_client import query_json
+from app.services.engines import engines
 
 router = APIRouter(prefix="/system", tags=["system"])
 
@@ -21,7 +22,7 @@ TOP = 8  # largest items listed per category
 
 
 def _name(c: dict) -> str:
-    return (c.get("Names") or ["/"])[0].lstrip("/")
+    return hostenv.own_name(c)
 
 
 def _image_name(i: dict) -> str:
@@ -229,10 +230,15 @@ async def _prune_containers() -> dict:
     own, extensions' and Kubernetes': the pages hide those, and a stopped extension needs its container."""
     raw = await query_json("containers/json", params={"all": "1", "size": "1", "filters": json.dumps({"status": list(_STOPPED)})})
     targets = [c for c in raw if c.get("State") in _STOPPED and not hostenv.is_protected(c.get("Labels"), _name(c))]
+    kept = [_name(c) for c in targets if busy.held(engines.active_id, c["Id"])]  # stopped by Pierside itself, for a moment
+    targets = [c for c in targets if not busy.held(engines.active_id, c["Id"])]
     limit = asyncio.Semaphore(8)
 
     async def remove(c: dict) -> int | None:
         async with limit:
+            if busy.held(engines.active_id, c["Id"]):
+                kept.append(_name(c))
+                return None
             try:
                 await query_json(f"containers/{c['Id']}", method="DELETE")  # not forced: one started meanwhile stays
             except aiodocker.DockerError:
@@ -241,7 +247,7 @@ async def _prune_containers() -> dict:
 
     sizes = [s for s in await asyncio.gather(*(remove(c) for c in targets)) if s is not None]
     containers_svc.invalidate()
-    return {"deleted": len(sizes), "spaceReclaimed": sum(sizes)}
+    return {"deleted": len(sizes), "spaceReclaimed": sum(sizes), "kept": kept}
 
 
 @router.post("/prune/{kind}")

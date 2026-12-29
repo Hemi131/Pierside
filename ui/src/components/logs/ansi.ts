@@ -51,6 +51,29 @@ export function logSafe(s: string): string {
   return out.replace(/\x00(\d+)\x00/g, (_m, i: string) => kept[Number(i)]);
 }
 
+/**
+ * A log line as one row group that can't touch another: whatever it starts ends with it (a colour such as
+ * "concealed" would hide the other services' lines after it, an open link take them along), and only what
+ * a terminal would show at the end of its carriage returns is written, so that nothing goes over the
+ * service's name and the time in front of it.
+ */
+export function logLine(s: string): string {
+  let out = logSafe(s);
+  if (out.includes("\r")) {
+    const parts = out.split("\r");
+    let last = parts.length - 1;
+    while (last > 0 && !stripAnsi(parts[last]).trim()) last--;
+    // Colours set before it still count for it, as in a terminal.
+    // eslint-disable-next-line no-control-regex
+    const colours = parts.slice(0, last).flatMap((p) => p.match(/\x1b\[[0-9;:]*m/g) ?? []).slice(-20);
+    out = colours.join("") + parts[last];
+  }
+  return out.includes("\x1b") ? `${out}\x1b]8;;\x1b\\\x1b[0m` : out;
+}
+
+/** Empties the view in order with what is still waiting to be drawn, scrollback included, cursor hidden again. */
+export const CLEAR = "\x1bc\x1b[?25l";
+
 export const sgr = (codes: string, text: string) => `\x1b[${codes}m${text}\x1b[0m`;
 
 /** 24-bit foreground colour escape from #rrggbb. */

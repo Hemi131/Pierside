@@ -14,6 +14,7 @@ import { useFeedback } from "../../components/Feedback";
 import { onEngine } from "../engines/engineApi";
 import { useEngine } from "../../hooks/useEngine";
 import { MONO } from "../../theme";
+import { visible } from "../../utils/visible";
 
 interface State {
   engine: string;
@@ -154,7 +155,7 @@ export function ServerFilesView({ path }: { path?: string }) {
         <DialogTitle>Use Docker for files you can't access?</DialogTitle>
         <DialogContent>
           <Typography>
-            Your SSH user <b>{question?.user}</b> has no permission for <Box component="span" sx={{ fontFamily: MONO }}>{question?.path}</Box>.
+            Your SSH user <b>{question?.user}</b> has no permission for <Box component="span" sx={{ fontFamily: MONO }}>{visible(question?.path ?? "")}</Box>.
           </Typography>
           <Typography sx={{ mt: 1.5 }}>
             Because your account may use Docker on this server, Pierside can read and change such files through a short-lived helper container that mounts the folder, as root.

@@ -3,6 +3,7 @@ import { useRoute } from "./hooks/useRoute";
 import { useUnsavedGuard } from "./hooks/useUnsavedGuard";
 import { Layout } from "./components/Layout";
 import { EngineGate } from "./components/EngineGate";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ContainersView } from "./views/containers/ContainersView";
 import { ContainerDetail } from "./views/containers/ContainerDetail";
 import { ProjectDetail } from "./views/projects/ProjectDetail";
@@ -74,7 +75,9 @@ export default function App() {
   useUnsavedGuard();
   const page = (
     <Box sx={{ p: 3, flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
-      <Routes route={route} />
+      <ErrorBoundary resetKey={route.join("/")}>
+        <Routes route={route} />
+      </ErrorBoundary>
     </Box>
   );
   // Engine management, the engines at a glance and AI access don't depend on the active engine, so they stay reachable when it is down.

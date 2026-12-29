@@ -39,7 +39,7 @@ A build's page has three tabs:
 The build runs with the docker CLI where your files and registry logins are:
 
 - **Local engine:** on your computer, with your own `docker` and your `docker login`s. This works in the desktop app and in the Rancher Desktop and Docker Desktop tabs, not in the separate window (see [What works where](what-works-where.md)).
-- **SSH engine:** on the server, as your SSH user, from a folder on the server and with that user's `docker login`s. Nothing is copied from your computer.
+- **SSH engine:** on the server, as your SSH user, from a folder on the server and with that user's `docker login`s. Nothing is copied from your computer. You can switch to another engine meanwhile. If the connection to the server is lost, the build shows **Connection lost**: it may still be running there, so look before you start it again.
 
 Pierside builds with the engine's own builder, so the image lands in that engine's image list, even when another builder is selected with `docker buildx use`.
 

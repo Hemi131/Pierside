@@ -8,7 +8,7 @@ import { api } from "./ddclient";
 import { pollJob, runDockerCli, type OutputLine, type Run } from "./cli";
 import { host } from "../host";
 
-export { CANCELLED } from "./cli";
+export { CANCELLED, LOST } from "./cli";
 
 /** Whether this window can push on an engine of this type (the separate window has no docker CLI). */
 export const canPush = (engine: "local" | "ssh" | undefined) => engine === "ssh" || !!host.dockerCli;

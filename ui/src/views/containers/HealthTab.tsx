@@ -64,7 +64,7 @@ export function HealthTab({ id, active }: { id: string; active: boolean }) {
               <b>{health.FailingStreak}</b> failed check{health.FailingStreak === 1 ? "" : "s"} in a row
             </>
           ) : (
-            "Last check passed"
+            probes.length === 0 ? "No check has run yet" : probes[0].ExitCode === 0 ? "Last check passed" : "Last check failed, not counted in the start period"
           )}
           {cfg?.Retries ? ` (unhealthy after ${cfg.Retries})` : ""}
         </Typography>

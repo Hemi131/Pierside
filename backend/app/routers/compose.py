@@ -9,7 +9,7 @@ SSH connection, as a background job the UI polls for output.
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.services import composelabels, containers as containers_svc, mcp_question, remotecli
+from app.services import busy, composelabels, containers as containers_svc, mcp_question, remotecli
 from app.services.composereg import registry
 from app.services.engines import engines
 from app.services.notifications import notifications
@@ -19,8 +19,8 @@ router = APIRouter(prefix="/compose", tags=["compose"])
 
 def _shown(entry: dict) -> dict:
     """What the user confirms: everything a run would take from the entry, with nothing hidden in it."""
-    options = entry.get("options") or {}
-    up, down = options.get("up") or {}, options.get("down") or {}
+    options = entry.get("options") if isinstance(entry.get("options"), dict) else {}
+    up, down = [o if isinstance(o := options.get(k), dict) else {} for k in ("up", "down")]
     rows = [("Compose file", f) for f in entry.get("configFiles") or []]
     rows += [("Project folder", entry.get("workingDir") or "")]
     rows += [("Env file", f) for f in entry.get("envFiles") or []]
@@ -47,6 +47,7 @@ def _public(entry: dict) -> dict:
         "needsConfirm": needs,  # the UI shows the location before anything reads it
         "confirm": _shown(entry) if needs else None,
         "remote": any(composelabels.is_remote(f) for f in files),
+        "optionsOnly": needs and not composelabels.place_needs_confirm(entry),  # only the options are in question
     }
 
 
@@ -108,13 +109,14 @@ class Location(BaseModel):
     configFiles: list[str]
     workingDir: str = ""
     envFiles: list[str] = []
+    options: dict | None = None  # as they were shown
 
 
 @router.post("/projects/{name}/confirm")
 async def confirm_project(name: str, shown: Location):
-    """The user was shown this location and says it is theirs."""
+    """The user was shown this location and these options and says they are theirs."""
     try:
-        return _public(registry.confirm(engines.active_id, name, shown.model_dump()))
+        return _public(registry.confirm(engines.active_id, name, shown.model_dump(exclude={"options"}), shown.options))
     except KeyError:
         raise HTTPException(404, "Pierside doesn't remember this project any more")
     except ValueError as e:
@@ -137,17 +139,20 @@ class RunCompose(BaseModel):
 
 def _record(job: dict) -> None:
     """The run's result in the notification center (unread until the dialog showed it: ref)."""
-    if job["state"] != "done":
+    if job["state"] not in ("done", "lost"):
         return
     sub = next((a for a in job["args"] if a in _SUBCOMMANDS), "")
     if not sub:  # `config`, `ps` and the like: the dialog's probes, nothing that changed
         return
     what = f"docker compose {sub}"
     link = {"route": ["projects", job["project"]] if job["project"] else ["containers"], "engineId": job["engine"]}
-    if job["code"] == 0:
+    if job["state"] == "lost":
+        notifications.add("job", "warning", "Compose: connection lost", f"{what} ({job['project'] or 'project'}): {remotecli.LOST_TEXT}", engine_id=job["engine"], link=link, ref=f"compose:{job['id']}")
+    elif job["code"] == 0:
         notifications.add("job", "success", "Compose finished", f"{what} ({job['project'] or 'project'}) finished.", engine_id=job["engine"], link=link, ref=f"compose:{job['id']}")
     else:
-        tail = "\n".join(line["m"] for line in job["lines"][-8:])
+        tail = composelabels.without_values("\n".join(line["m"] for line in job["lines"]))  # kept in a file
+        tail = "\n".join(tail.splitlines()[-8:])
         notifications.add("job", "error", "Compose failed", f"{what} ({job['project'] or 'project'}) exited with code {job['code']}.\n{tail}".strip(),
                           engine_id=job["engine"], link=link, ref=f"compose:{job['id']}")
 
@@ -168,8 +173,11 @@ def _project_of(args: list[str]) -> str:
 async def run_remote(body: RunCompose):
     if engines.is_local or engines.tunnel is None:
         raise HTTPException(400, "On the local engine, Pierside runs docker compose from the UI")
+    project = _project_of(body.args)
+    if project and not {"pull", "build", "push"} & set(body.args):
+        busy.check_containers(engines.active_id, *(c["Id"] for c in await containers_svc.project_containers(project)))
     command = remotecli.docker_command(["compose", *body.args], body.cwd)
-    return {"id": remotecli.start(command, _record, kind="compose", args=body.args, project=_project_of(body.args))}
+    return {"id": remotecli.start(command, _record, own=any(a in _SUBCOMMANDS for a in body.args), kind="compose", args=body.args, project=project)}
 
 
 @router.get("/run/{jid}")

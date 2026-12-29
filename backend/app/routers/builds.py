@@ -54,11 +54,13 @@ async def remove_run(run_id: str):
 
 def _note(engine_id: str, run: dict, lines: list[str], seen: bool) -> None:
     """A finished run in the notification center (none for a stopped one)."""
-    if run["state"] != "done":
+    if run["state"] not in ("done", "lost"):
         return
     link = {"route": ["builds", run["id"]], "engineId": engine_id}
     name = run.get("name") or "Build"
-    if run["code"] == 0:
+    if run["state"] == "lost":
+        notifications.add("job", "warning", "Build: connection lost", f"{name}: {remotecli.LOST_TEXT}", engine_id=engine_id, link=link, ref=f"build:{run['id']}", read=seen)
+    elif run["code"] == 0:
         images = run.get("images") or []
         text = f"{name}: built {', '.join(images[:3])}{' …' if len(images) > 3 else ''}." if images else f"{name}: done."
         notifications.add("job", "success", "Build finished", text, engine_id=engine_id, link=link, ref=f"build:{run['id']}", read=seen)
@@ -145,13 +147,13 @@ def _read_args(args: list[str]) -> None:
 
 def _record(job: dict) -> None:
     """A finished or stopped build on the server: kept with its output, and in the notification center."""
-    if job["state"] not in ("done", "cancelled"):
+    if job["state"] not in ("done", "cancelled", "lost"):
         return
     lines = job["lines"]
     run = {
         "id": job["id"], "kind": job["buildKind"], "name": job["name"], "recipe": job["recipe"], "where": "ssh",
         "startedAt": job["startedAt"], "duration": max(time.time() - job["startedAt"], 0.0),
-        "code": job["code"] if job["state"] == "done" else CANCELLED, "state": job["state"],
+        "code": CANCELLED if job["state"] == "cancelled" else job["code"], "state": job["state"],
     }
     entry = builds.add(job["engine"], run, lines)
     _note(job["engine"], entry, [x["m"] for x in lines], seen=False)

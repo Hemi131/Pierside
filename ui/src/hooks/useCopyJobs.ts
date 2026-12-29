@@ -4,6 +4,8 @@ import { api, ApiError } from "../api/ddclient";
 export interface CopyJobBase {
   id: string;
   state: "running" | "done" | "error" | "cancelled";
+  /** Cancelled, and still tidying up (a helper to remove, containers to start again). */
+  cancelling?: boolean;
 }
 
 const POLL_MS = 600;
@@ -53,7 +55,13 @@ export function useCopyJobs<J extends CopyJobBase>(base: string, onEnd: (job: J)
     };
   }, [running, base, put]);
 
-  const cancel = useCallback((id: string) => void api.del(`${base}/${id}`).catch(() => undefined), [base]); // finished meanwhile
+  const cancel = useCallback(
+    (id: string) => {
+      setJobs((all) => all.map((j) => (j.id === id ? { ...j, cancelling: true } : j))); // the next read says what the backend made of it
+      void api.del(`${base}/${id}`).catch(() => undefined); // finished meanwhile
+    },
+    [base],
+  );
 
   return { jobs, put, cancel, lost };
 }

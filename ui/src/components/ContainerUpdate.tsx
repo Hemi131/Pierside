@@ -1,6 +1,7 @@
 /**
  * Pull & recreate one container. A Compose container goes through Compose (`up -d --pull always
- * --no-deps <service>`, the user's own CLI locally, SSH on a server), so the Compose file's settings
+ * --no-deps <service>`, the user's own CLI locally, SSH on a server; with services in its network, or linked to it,
+ * more than one command: Compose doesn't move them along by itself, api/composeArgs.ts `pullSteps`), so the Compose file's settings
  * stay in charge; any other container through WS /ws/containers/update (pull, then recreate with the
  * same settings: backend services/recreate.py).
  */
@@ -8,12 +9,13 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, Typography } from "@mui/material";
 import { wsUrl } from "../api/ws";
 import type { Container } from "../api/types";
-import type { ComposeProject } from "../api/compose";
-import { loadSharers, sharersText } from "../api/containerEdit";
+import { type ComposeProject, pullText } from "../api/compose";
+import { composeFollowers, loadSharers, type Sharer, sharersText } from "../api/containerEdit";
 import { ImageUpdateStatus, reloadImageUpdates } from "../api/imageUpdates";
 import { openCompose } from "./compose/ComposeDialog";
 import { composeUnavailable, EngineType } from "../views/containers/ComposeRows";
 import { PullLayer, PullProgress } from "./PullProgress";
+import { DialogBoundary } from "./ErrorBoundary";
 import { useFeedback } from "./Feedback";
 
 interface Target {
@@ -41,7 +43,11 @@ const subscribe = (cb: () => void) => {
 
 export function ContainerUpdateHost() {
   const t = useSyncExternalStore(subscribe, () => current);
-  return t ? <UpdateDialog key={t.seq} t={t} /> : null;
+  return t ? (
+    <DialogBoundary key={t.seq} onClose={closeContainerUpdate}>
+      <UpdateDialog t={t} />
+    </DialogBoundary>
+  ) : null;
 }
 
 function UpdateDialog({ t }: { t: Target }) {
@@ -52,6 +58,7 @@ function UpdateDialog({ t }: { t: Target }) {
   const [error, setError] = useState<string | null>(null);
   const ws = useRef<WebSocket | null>(null);
   const started = useRef(false);
+  const cancelled = useRef(false);
 
   useEffect(() => {
     if (started.current) return; // effects run twice in React's development mode
@@ -59,7 +66,9 @@ function UpdateDialog({ t }: { t: Target }) {
     let finished = false;
     void (async () => {
       try {
-        const sock = new WebSocket(await wsUrl("/ws/containers/update", { id: t.id }));
+        const url = await wsUrl("/ws/containers/update", { id: t.id });
+        if (cancelled.current) return; // before there was anything to stop: the update never starts
+        const sock = new WebSocket(url);
         ws.current = sock;
         sock.onmessage = (ev) => {
           const m = JSON.parse(ev.data);
@@ -92,6 +101,11 @@ function UpdateDialog({ t }: { t: Target }) {
     })();
   }, [t.id, toast]);
 
+  const stop = () => {
+    cancelled.current = true;
+    ws.current?.close();
+  };
+  // Leaving ends it too (not React's extra unmount in development mode, which comes before the socket).
   useEffect(() => () => ws.current?.close(), []);
 
   return (
@@ -118,7 +132,7 @@ function UpdateDialog({ t }: { t: Target }) {
           </Button>
         ) : (
           // Cancel stops the pull; once the container is being replaced that goes on to the end.
-          <Button variant="outlined" disabled={phase === "recreate"} onClick={() => (ws.current?.close(), closeContainerUpdate())}>
+          <Button variant="outlined" disabled={phase === "recreate"} onClick={() => (stop(), closeContainerUpdate())}>
             Cancel
           </Button>
         )}
@@ -150,22 +164,30 @@ export function useUpdateContainer() {
       return;
     }
     const viaCompose = !!(c.project && compose && c.service);
-    // Containers in its network follow it (Compose handles its own).
-    const also = viaCompose
-      ? ""
-      : await loadSharers(c.id).then(
-          (s) => (s.length ? ` ${sharersText(s)}` : ""),
-          (e) => ` Pierside couldn't check which containers share its network (${(e as Error).message}); any that do are recreated too.`,
-        );
+    // Containers in its network, or with a link to it, must follow it, or they are left without one.
+    let sharers: Sharer[] = [];
+    let unknown = "";
+    try {
+      sharers = await loadSharers(c.id);
+    } catch (e) {
+      const why = (e as Error).message;
+      if (viaCompose) {
+        toast("error", `Pierside couldn't check which services share the network of ${c.name} or link to it (${why}). Nothing was changed; try again.`, { keep: false });
+        return;
+      }
+      unknown = ` Pierside couldn't check which containers share its network or link to it (${why}); any that do are recreated too.`;
+    }
+    const plan = viaCompose ? composeFollowers(sharers, c.project!, c.service!) : null;
+    const also = plan ? plan.text : sharers.length ? ` ${sharersText(sharers)}` : unknown;
     const ok = await confirm({
       title: `Pull & recreate ${c.name}?`,
       message: viaCompose
-        ? `Pulls the newest ${status?.ref ?? c.image} and recreates the service "${c.service}" with Compose (docker compose up -d --pull always --no-deps ${c.service}). It is down for a moment.`
+        ? `Pulls the newest ${status?.ref ?? c.image} and recreates the service "${c.service}" with Compose (${pullText(compose!, compose!.options.up ?? {}, { service: c.service!, followers: plan!.services, linked: plan!.linked })}). It is down for a moment.${also}`
         : `Pulls the newest ${status?.ref ?? c.image} and replaces the container with a new one that has the same settings. It is down for a moment; its volumes are kept, files changed inside the container itself are not.${also}`,
       confirmLabel: "Pull & recreate",
     });
     if (!ok) return;
-    if (viaCompose) openCompose({ project: compose!, engine, mode: "pull", direct: true, services: [c.service!], onDone: reloadImageUpdates });
+    if (viaCompose) openCompose({ project: compose!, engine, mode: "pull", direct: true, services: [c.service!], followers: plan!.services, linked: plan!.linked, onDone: reloadImageUpdates });
     else openContainerUpdate({ id: c.id, name: c.name, image: status?.ref ?? c.image });
   };
 }

@@ -249,10 +249,8 @@ class Notifications:
         kind = problem.get("kind") or ""
         severity = problem.get("severity") if problem.get("severity") in SEVERITIES else "warning"
         mute = alert_mute_key(engine_id, problem)
-        if kind == "engine-up":  # the engine's "can't be reached" is over
-            for i in self.items:
-                if i.get("key") == f"alert:{mute}:engine-down" and not i.get("read"):
-                    i["read"] = True
+        if kind == "engine-up":
+            self.engine_answers(engine_id)
         key = f"alert:{mute}" + (f":{kind}" if kind.startswith("engine-") else "")
         if kind == "engine-signed-out":  # one per engine; a sign-in marks it read (mark_key_read)
             key = f"signin:{engine_id}"
@@ -264,6 +262,10 @@ class Notifications:
             extra={"alert": {"kind": kind, "name": problem.get("name") or "", "containerId": problem.get("containerId") or "", "serviceId": problem.get("serviceId") or "", "muteKey": mute}},
             now=now,
         )
+
+    def engine_answers(self, engine_id: str) -> None:
+        """The engine's "can't be reached" is over."""
+        self.mark_key_read(f"alert:{alert_mute_key(engine_id, {'kind': 'engine-down'})}:engine-down")
 
     def recent_alerts(self) -> list[dict]:
         """The alerts as Engines at a glance lists them (newest first)."""
@@ -326,12 +328,14 @@ class Notifications:
     def settings(self) -> dict:
         return self._settings_data()
 
-    def set_settings(self, mutes: dict[str, float] | None = None, paused_until: float | None = None, add_mutes: dict[str, float] | None = None) -> dict:
-        """`mutes` replaces the whole list (Unmute), `add_mutes` adds to it (Mute 1 h), `paused_until`
+    def set_settings(self, mutes: dict[str, float] | None = None, paused_until: float | None = None, add_mutes: dict[str, float] | None = None, remove_mutes: list[str] | None = None) -> dict:
+        """`mutes` replaces the whole list, `add_mutes` adds to it (Mute 1 h), `remove_mutes` takes out (Unmute), `paused_until`
         0 resumes. Times are seconds since the epoch."""
         now = time.time()
         if mutes is not None:
             self.mutes = {str(k): float(v) for k, v in mutes.items()}
+        for key in remove_mutes or []:
+            self.mutes.pop(key, None)
         if add_mutes:
             self.mutes.update({str(k): float(v) for k, v in add_mutes.items()})
         self.mutes = dict(sorted(((k, v) for k, v in self.mutes.items() if v > now), key=lambda kv: kv[1])[-MAX_MUTES:])

@@ -3,7 +3,8 @@
 //! through `docker_engine`. Served by the app while it holds the own engine (`Shell::keep_distro`);
 //! each connection is relayed to dockerd's socket in the distro by `docker system dial-stdio` (the
 //! engine's own docker CLI, what an `ssh://` context runs on its server), so the engine needs nothing
-//! new and the CLI's hijacked streams (exec -it, attach, logs -f) work as they do over SSH.
+//! new and the CLI's hijacked streams (exec -it, attach, logs -f) work as they do over SSH. On the way
+//! the folders of Windows in a new container or volume become the engine's (cli_http.rs, cli_paths.rs).
 //!
 //! Only the user who runs Pierside (and SYSTEM) may open the pipe: Windows' default pipe ACL lets
 //! everyone read. Remote clients are refused. The first instance is created with
@@ -30,12 +31,6 @@ pub enum PipeState {
     Failed { reason: String },
 }
 
-/// The security descriptor of the pipe: full access for the user running Pierside and for SYSTEM,
-/// nobody else (`P`: protected, nothing inherited).
-pub fn sddl(user_sid: &str) -> String {
-    format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)")
-}
-
 #[cfg(windows)]
 pub use imp::{serve, state, stop};
 
@@ -50,9 +45,11 @@ pub fn state() -> PipeState {
 
 #[cfg(windows)]
 mod imp {
-    use super::{sddl, PipeState, PIPE};
-    use crate::{cli_context, docker, own_engine, wsl};
-    use std::ffi::c_void;
+    use super::{PipeState, PIPE};
+    use crate::cli_paths::{self, Create};
+    use crate::{cli_context, cli_http, docker, own_engine, wsl};
+    use pierside_cli::win::{sddl, user_sid, Descriptor};
+    use std::collections::BTreeSet;
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
@@ -67,6 +64,8 @@ mod imp {
 
     static SERVER: Mutex<Option<Server>> = Mutex::new(None);
     static STATE: Mutex<Option<PipeState>> = Mutex::new(None);
+    /// The drives of Windows the engine was seen to have, while the pipe is served.
+    static MOUNTED: Mutex<BTreeSet<char>> = Mutex::new(BTreeSet::new());
 
     pub fn state() -> PipeState {
         STATE.lock().unwrap().clone().unwrap_or(PipeState::NotServing)
@@ -118,80 +117,38 @@ mod imp {
                 let _ = s.stop.send(true);
             }
         }
+        MOUNTED.lock().unwrap().clear();
         if state() == PipeState::Serving {
             set_state(PipeState::NotServing);
         }
     }
 
-    /// A security descriptor made from SDDL, freed when dropped.
-    struct Descriptor(*mut c_void);
-    // Only read by CreateNamedPipeW, from whichever thread runs the accept loop.
-    unsafe impl Send for Descriptor {}
-    unsafe impl Sync for Descriptor {}
-
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            unsafe {
-                windows_sys::Win32::Foundation::LocalFree(self.0);
-            }
+    /// Whether the engine has this drive of Windows. WSL mounts the fixed ones when the distro starts:
+    /// not a network drive, nor one plugged in later. Unknown counts as no.
+    fn mounted(drive: char) -> bool {
+        if MOUNTED.lock().unwrap().contains(&drive) {
+            return true;
         }
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    /// The SID of the user this process runs as, as text (S-1-5-21-…).
-    fn user_sid() -> Result<String, String> {
-        use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-        use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-        unsafe {
-            let mut token: HANDLE = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return Err(format!("can't read this process's token: {}", std::io::Error::last_os_error()));
-            }
-            let mut len = 0u32;
-            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
-            let mut buf = vec![0u8; len as usize];
-            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
-            CloseHandle(token);
-            if ok == 0 {
-                return Err(format!("can't read this process's user: {}", std::io::Error::last_os_error()));
-            }
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut text: *mut u16 = std::ptr::null_mut();
-            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
-                return Err(format!("can't name this process's user: {}", std::io::Error::last_os_error()));
-            }
-            let mut n = 0;
-            while *text.add(n) != 0 {
-                n += 1;
-            }
-            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
-            LocalFree(text.cast());
-            Ok(sid)
+        let Some(wsl) = wsl::exe() else { return false };
+        let mut cmd = std::process::Command::new(wsl);
+        cmd.args(["-d", own_engine::DISTRO, "--exec", "mountpoint", "-q", &format!("/mnt/{drive}")]).env("WSL_UTF8", "1");
+        let yes = docker::run_program(cmd, Duration::from_secs(20)).ok();
+        if yes {
+            MOUNTED.lock().unwrap().insert(drive);
         }
+        yes
     }
 
-    fn descriptor() -> Result<Descriptor, String> {
-        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-        let text = wide(&sddl(&user_sid()?));
-        let mut sd: *mut c_void = std::ptr::null_mut();
-        // SDDL_REVISION_1
-        let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), 1, &mut sd, std::ptr::null_mut()) };
-        if ok == 0 {
-            return Err(format!("can't make the pipe's access rules: {}", std::io::Error::last_os_error()));
-        }
-        Ok(Descriptor(sd))
+    /// A create request's body with the engine's paths (None: nothing to change).
+    async fn translate(what: Create, body: Vec<u8>) -> Option<Vec<u8>> {
+        tauri::async_runtime::spawn_blocking(move || cli_paths::rewrite(what, &body, own_engine::DISTRO, &mounted)).await.ok().flatten()
     }
 
-    fn create(sd: &Descriptor, first: bool) -> std::io::Result<NamedPipeServer> {
+    pub(super) fn create(sd: &Descriptor, first: bool) -> std::io::Result<NamedPipeServer> {
         use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
         let mut sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
+            lpSecurityDescriptor: sd.as_ptr(),
             bInheritHandle: 0,
         };
         // Message mode, as dockerd's own pipe on Windows: only then does the docker CLI (go-winio)
@@ -206,14 +163,35 @@ mod imp {
         }
     }
 
+    /// The connections of a pipe that was just stopped (switched off and on again) end within this.
+    pub(super) const NAME_FREE: Duration = Duration::from_secs(5);
+
+    /// The first instance: the name is ours from here on. Ok(None): stopped meanwhile.
+    pub(super) async fn take_name(sd: &Descriptor, stop: &mut watch::Receiver<bool>) -> Result<Option<NamedPipeServer>, String> {
+        let until = tokio::time::Instant::now() + NAME_FREE;
+        loop {
+            // ERROR_ACCESS_DENIED / ERROR_PIPE_BUSY: somebody holds the name.
+            let taken = match create(sd, true) {
+                Ok(s) => return Ok(Some(s)),
+                Err(e) => match e.raw_os_error() {
+                    Some(5) | Some(231) => format!("another program already serves {PIPE}"),
+                    _ => return Err(format!("can't create {PIPE}: {e}")),
+                },
+            };
+            if tokio::time::Instant::now() >= until {
+                return Err(taken);
+            }
+            tokio::select! {
+                _ = stop.changed() => return Ok(None),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
     /// Err: why the pipe couldn't be served.
     async fn accept_loop(mut stop: watch::Receiver<bool>) -> Result<(), String> {
-        let sd = descriptor()?;
-        let mut server = create(&sd, true).map_err(|e| match e.raw_os_error() {
-            // ERROR_ACCESS_DENIED / ERROR_PIPE_BUSY: another program holds the name.
-            Some(5) | Some(231) => format!("another program already serves {PIPE}"),
-            _ => format!("can't create {PIPE}: {e}"),
-        })?;
+        let sd = Descriptor::new(&sddl(&user_sid()?))?;
+        let Some(mut server) = take_name(&sd, &mut stop).await? else { return Ok(()) };
         set_state(PipeState::Serving);
         point_context(&stop, true);
         loop {
@@ -237,7 +215,7 @@ mod imp {
     }
 
     /// One client: `docker system dial-stdio` in the distro, bytes copied both ways until either side
-    /// ends (or the pipe stops being served), then the relay is ended inside the distro too: killing
+    /// ends (or the pipe stops being served), but for Windows' paths; then the relay is ended inside the distro too: killing
     /// wsl.exe would leave its process there.
     async fn relay(pipe: NamedPipeServer, mut stop: watch::Receiver<bool>) {
         if docker::session_ending() {
@@ -279,7 +257,7 @@ mod imp {
         // socket to dockerd. Then a read that ends only when the client is gone: a half-closed client
         // still gets everything the engine sends (`docker run -i` with its stdin at an end).
         let up = async {
-            let _ = tokio::io::copy(&mut from_client, &mut stdin).await;
+            let _ = cli_http::forward(&mut from_client, &mut stdin, translate).await;
             let _ = stdin.shutdown().await;
             drop(stdin);
             let mut buf = [0u8; 1];
@@ -289,11 +267,18 @@ mod imp {
             let _ = tokio::io::copy(&mut stdout, &mut to_client).await;
             let _ = to_client.flush().await;
         };
-        tokio::pin!(up, down);
-        tokio::select! {
-            _ = stop.changed() => {}
-            _ = &mut down => {}
-            _ = &mut up => {}
+        let stopped = {
+            tokio::pin!(up, down);
+            tokio::select! {
+                _ = stop.changed() => true,
+                _ = &mut down => false,
+                _ = &mut up => false,
+            }
+        }; // dial-stdio's stdin is closed here
+        if stopped {
+            // The client's end now, not after the wait below: the name isn't free before, and the switch
+            // may be on again at once.
+            drop((from_client, to_client));
         }
         if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
             let n = pgid.load(Ordering::SeqCst);
@@ -310,8 +295,201 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_user_and_system() {
-        assert_eq!(sddl("S-1-5-21-1-2-3-1001"), "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)(A;;GA;;;SY)");
+    fn endpoint_is_the_pipe() {
         assert_eq!(ENDPOINT.trim_start_matches("npipe://").replace('/', "\\"), PIPE);
+    }
+
+    /// B13-2: the name is still held by a connection of the pipe that was just stopped.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_is_free_in_a_moment_is_taken() {
+        use std::time::{Duration, Instant};
+        let sd = || pierside_cli::win::Descriptor::new(&pierside_cli::win::sddl(&pierside_cli::win::user_sid().unwrap())).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::watch::channel(false);
+            let before = imp::create(&sd(), true).unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(before);
+            });
+            let ours = imp::take_name(&sd(), &mut rx).await.unwrap().expect("not stopped");
+            // One that stays: said after a while, and switching off doesn't wait for that.
+            let t = Instant::now();
+            assert!(imp::take_name(&sd(), &mut rx).await.unwrap_err().contains("another program"));
+            assert!(t.elapsed() >= imp::NAME_FREE);
+            tx.send(true).unwrap();
+            assert!(imp::take_name(&sd(), &mut rx).await.unwrap().is_none());
+            drop(ours);
+        });
+    }
+
+    /// Live, Windows: folders of Windows through the relay (cli_http.rs, cli_paths.rs), and what it must
+    /// not break, on the installed own engine while the app runs on it: a pipe of the test's own, the
+    /// CLI's config in a temp folder, and only containers, volumes and images it made are removed.
+    /// Every docker.exe on PATH, side by side; needs alpine:3.20 and httpd:2-alpine there. The times are
+    /// next to those through the installed app's pipe.
+    /// `cargo test live_cli_mounts -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_cli_mounts() {
+        use crate::docker;
+        use std::io::{Read as _, Write as _};
+        use std::path::{Path, PathBuf};
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        const LONG: Duration = Duration::from_secs(120);
+        const IMAGE: &str = "alpine:3.20";
+
+        let dir = std::env::temp_dir().join(format!("pierside mounts ž {}", std::process::id()));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::env::set_var("DOCKER_CONFIG", dir.join("config"));
+        std::env::remove_var("DOCKER_HOST");
+        std::env::remove_var("DOCKER_CONTEXT");
+        let mut clis: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p| p.join("docker.exe")).filter(|p| p.is_file()).collect();
+        clis.dedup();
+        assert!(!clis.is_empty(), "no docker.exe on PATH");
+        let on = |exe: &Path, pipe: &str, args: &[&str]| docker::run_cli_default(exe, &[&["-H", pipe], args].concat(), LONG);
+        let in_distro = |cmd: &str| {
+            let mut c = std::process::Command::new(crate::wsl::exe().unwrap());
+            c.args(["-d", crate::own_engine::DISTRO, "--exec", "sh", "-c", cmd]);
+            docker::run_program(c, LONG).stdout
+        };
+        let relays = || in_distro("pgrep -f 'system dial-stdi[o]' | wc -l").trim().parse::<usize>().unwrap();
+        let relays_before = relays();
+        serve();
+        for _ in 0..50 {
+            if state() == PipeState::Serving {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(state(), PipeState::Serving);
+
+        let one = |exe: &Path, name: &str| {
+            let dk = |args: &[&str]| on(exe, ENDPOINT, args);
+            let says = |args: &[&str], want: &str| {
+                let o = dk(args);
+                assert_eq!(o.stdout.trim(), want, "{args:?}: {}", o.problem());
+            };
+            let p = dir.join(name);
+            std::fs::create_dir_all(p.join("data")).unwrap();
+            std::fs::write(p.join("data").join("f"), "from windows").unwrap();
+            let data = p.join("data").to_string_lossy().into_owned();
+
+            says(&["run", "--rm", "-v", &format!("{data}:/d:ro"), IMAGE, "cat", "/d/f"], "from windows");
+            says(&["run", "--rm", "-v", &format!("{}:/d", data.replace('\\', "/")), IMAGE, "sh", "-c", "echo back > /d/out; cat /d/f"], "from windows");
+            assert_eq!(std::fs::read_to_string(p.join("data").join("out")).unwrap().trim(), "back");
+            says(&["run", "--rm", "--mount", &format!("type=bind,source={data},target=/d"), IMAGE, "cat", "/d/f"], "from windows");
+            // As Git Bash writes it, and `..` past the drive: the drive's root, not the engine's.
+            let bash = format!("/{}{}", data[..1].to_ascii_lowercase(), data[2..].replace('\\', "/"));
+            says(&["run", "--rm", "-v", &format!("{bash}:/d:ro"), IMAGE, "cat", "/d/f"], "from windows");
+            says(&["run", "--rm", "-v", &format!("/{bash}:/d:ro"), IMAGE, "cat", "/d/f"], "from windows");
+            says(&["run", "--rm", "--mount", &format!("type=bind,source={bash},target=/d"), IMAGE, "cat", "/d/f"], "from windows");
+            let up = format!(r"{}\..\..\..\..\..\..\..\..\..\..\..\..{}:/d:ro", &data, &data[2..]);
+            says(&["run", "--rm", "-v", &up, IMAGE, "cat", "/d/f"], "from windows");
+            let device = format!("device={data}");
+            says(&["volume", "create", "-o", "type=none", "-o", "o=bind", "-o", &device, name], name);
+            says(&["run", "--rm", "-v", &format!("{name}:/d"), IMAGE, "cat", "/d/f"], "from windows");
+            assert!(dk(&["volume", "rm", name]).ok());
+
+            // A drive the engine hasn't: refused, and not made in the distro.
+            assert!(!dk(&["run", "--rm", "-v", r"Q:\x:/d", IMAGE, "true"]).ok());
+            assert_eq!(in_distro("ls -d /mnt/q 2>/dev/null").trim(), "");
+
+            // Compose: ./data and a secret from a file; a second up leaves the container alone.
+            std::fs::write(
+                p.join("compose.yaml"),
+                format!("services:\n  s:\n    image: {IMAGE}\n    init: true\n    command: sleep 1d\n    volumes: [./data:/d, kept:/k]\n    secrets: [x]\nsecrets:\n  x: {{file: ./data/f}}\nvolumes:\n  kept:\n"),
+            )
+            .unwrap();
+            let project = p.to_string_lossy().into_owned();
+            let compose = |args: &[&str]| dk(&[&["compose", "--project-directory", &project, "-p", name], args].concat());
+            let up = compose(&["up", "-d"]);
+            assert!(up.ok(), "{}", up.problem());
+            let id = compose(&["ps", "-q"]).stdout;
+            assert_eq!(compose(&["exec", "-T", "s", "cat", "/d/f", "/run/secrets/x"]).stdout, "from windowsfrom windows");
+            assert!(compose(&["up", "-d"]).ok());
+            assert!(!id.trim().is_empty() && compose(&["ps", "-q"]).stdout == id, "recreated");
+
+            // As before: exec, cp both ways, stdin to its end, a build.
+            let c = id.trim();
+            says(&["exec", c, "echo", "in-exec"], "in-exec");
+            assert!(dk(&["cp", &format!(r"{data}\f"), &format!("{c}:/tmp/f")]).ok());
+            says(&["exec", c, "cat", "/tmp/f"], "from windows");
+            assert!(dk(&["cp", &format!("{c}:/tmp/f"), &format!(r"{project}\copied")]).ok());
+            assert_eq!(std::fs::read_to_string(p.join("copied")).unwrap(), "from windows");
+            let mut run = docker::cli_default_command(exe, &["-H", ENDPOINT, "run", "-i", "--rm", "-v", &format!("{data}:/d"), IMAGE, "sh", "-c", "cat | wc -c; cat /d/f"]);
+            let mut child = run.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let pid = child.id();
+            std::thread::spawn(move || {
+                // Fails instead of hanging when stdin's end doesn't arrive.
+                std::thread::sleep(Duration::from_secs(60));
+                let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output();
+            });
+            child.stdin.take().unwrap().write_all(&vec![b'x'; 3_000_000]).unwrap();
+            let mut out = String::new();
+            child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(out, "3000000\nfrom windows");
+            std::fs::write(p.join("Dockerfile"), format!("FROM {IMAGE}\nCOPY data/f /f\n")).unwrap();
+            let tag = format!("{name}:t");
+            let b = dk(&["build", "-q", "-t", &tag, &project]);
+            assert!(b.ok(), "{}", b.problem());
+            says(&["run", "--rm", &tag, "cat", "/f"], "from windows");
+            assert!(dk(&["image", "rm", &tag]).ok());
+
+            // A followed log, cut by the client.
+            let mut follow = docker::cli_default_command(exe, &["-H", ENDPOINT, "logs", "-f", c]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            follow.kill().unwrap();
+            let _ = follow.wait();
+        };
+        let names: Vec<String> = (0..clis.len()).map(|i| format!("pierside-mounts-{}-{i}", std::process::id())).collect();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|s| {
+                for (exe, name) in clis.iter().zip(&names) {
+                    println!("{name}: {}", exe.display());
+                    s.spawn(|| one(exe, name));
+                }
+            });
+            // The first through each pipe isn't counted; a large body, which isn't held.
+            let tar = dir.join("image.tar").to_string_lossy().into_owned();
+            let saved = on(&clis[0], ENDPOINT, &["save", "-o", &tar, "httpd:2-alpine"]);
+            assert!(saved.ok(), "{}", saved.problem());
+            for (what, args, n) in [("ps", vec!["ps"], 8), ("load", vec!["load", "-i", &tar], 3)] {
+                for (which, pipe) in [("installed", "npipe:////./pipe/pierside_engine"), ("this", ENDPOINT)] {
+                    let mut ms: Vec<u128> = (0..=n)
+                        .map(|_| {
+                            let t = Instant::now();
+                            let o = on(&clis[0], pipe, &args);
+                            assert!(o.ok(), "{}", o.problem());
+                            t.elapsed().as_millis()
+                        })
+                        .skip(1)
+                        .collect();
+                    ms.sort();
+                    println!("docker {what}, {which} relay: {ms:?} ms");
+                }
+            }
+            for _ in 0..20 {
+                if relays() <= relays_before {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            panic!("relays left in the distro");
+        }));
+        for (exe, name) in clis.iter().zip(&names) {
+            let _ = on(exe, ENDPOINT, &["compose", "-p", name, "down", "-v", "-t", "1"]);
+            let _ = on(exe, ENDPOINT, &["volume", "rm", "-f", name]);
+            let _ = on(exe, ENDPOINT, &["image", "rm", &format!("{name}:t")]);
+        }
+        stop();
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
     }
 }

@@ -41,7 +41,7 @@ test:
 	  case $$f in \
 	    *.mjs) node dev/tests/$$f ;; \
 	    *) docker run --rm --entrypoint python -v "$(CURDIR)/backend/app:/src/app:ro" -v "$(CURDIR)/backend/app:/src/backend/app:ro" \
-	         -v "$(CURDIR)/dev/tests:/t:ro" -v /var/run/docker.sock:/var/run/docker.sock --tmpfs /data -w /src $(if $(FULL),-e PIERSIDE_TEST_FULL=1) $(IMAGE):test /t/$$f ;; \
+	         -v "$(CURDIR)/dev/tests:/t:ro" -v "$(CURDIR)/backend/pyproject.toml:/pyproject.toml:ro" -v /var/run/docker.sock:/var/run/docker.sock --tmpfs /data -w /src $(if $(FULL),-e PIERSIDE_TEST_FULL=1) $(IMAGE):test /t/$$f ;; \
 	  esac || failed="$$failed $$f"; \
 	done; \
 	if [ -n "$$failed" ]; then echo "FAILED:$$failed"; exit 1; fi; echo "ALL SUITES PASS"

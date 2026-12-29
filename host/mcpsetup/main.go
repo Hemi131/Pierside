@@ -187,13 +187,52 @@ func add(client, name, dir string, env, command []string) result {
 	if dir != "" {
 		scope = nil // the assistant's default: this folder only
 	}
-	// Replace an older entry of the same name (an earlier connection, or one with another token).
-	_, _ = exe(dir, path, append([]string{"mcp", "remove", name}, scope...)...)
-	output, err := exe(dir, path, addArgs(client, name, scope, env, command)...)
+	put := func(as string) (string, error) { return exe(dir, path, addArgs(client, as, scope, env, command)...) }
+	drop := func(as string) error {
+		_, err := exe(dir, path, append([]string{"mcp", "remove", as}, scope...)...)
+		return err
+	}
+	fail := func(output, more string, err error) result {
+		return result{Path: path, Output: output, Message: c.label + " couldn't add the server: " + err.Error() + more}
+	}
+	output, err := put(name)
+	if err == nil {
+		return result{OK: true, Path: path, Output: output}
+	}
+	if !exists(output, err) {
+		return fail(output, "", err)
+	}
+	// There is an older entry of the same name (an earlier connection, or one with another token). It goes only
+	// once the new one is registered beside it, so that whatever fails or is cut off, a working entry is left.
+	beside := name + "-new"
+	if len(beside) > 64 {
+		beside = name[:60] + "-new"
+	}
+	out, err := put(beside)
+	if err != nil && exists(out, err) { // left by a run that was cut off
+		if err = drop(beside); err == nil {
+			out, err = put(beside)
+		}
+	}
 	if err != nil {
-		return result{Path: path, Output: output, Message: c.label + " couldn't add the server: " + err.Error()}
+		return fail(out, ". The earlier entry "+name+" is unchanged", err)
+	}
+	if err = drop(name); err != nil {
+		_ = drop(beside)
+		return fail("", ". The earlier entry "+name+" couldn't be replaced", err)
+	}
+	if output, err = put(name); err != nil {
+		return fail(output, ". The connection is registered as "+beside+" instead and works under that name", err)
+	}
+	if err = drop(beside); err != nil {
+		output += "\nThe extra entry " + beside + " couldn't be removed: " + err.Error()
 	}
 	return result{OK: true, Path: path, Output: output}
+}
+
+// exists: the assistant refused `mcp add` because it has a server of that name ("MCP server x already exists in user config").
+func exists(output string, err error) bool {
+	return strings.Contains(strings.ToLower(output+" "+err.Error()), "already exist")
 }
 
 // addArgs is the assistant's `mcp add` command line. Claude Code's -e takes every word up to the next
@@ -242,7 +281,7 @@ func remove(client, name, dir string) result {
 
 // locate finds an assistant's CLI: on PATH, or where its installers usually put it (Rancher Desktop
 // may have been started with a shorter PATH than the user's terminal).
-func locate(name string) string {
+var locate = func(name string) string {
 	if p, err := exec.LookPath(name); err == nil {
 		return p
 	}
@@ -274,7 +313,7 @@ func locate(name string) string {
 }
 
 // exe runs the assistant's CLI, in `dir` when given.
-func exe(dir, path string, args ...string) (string, error) {
+var exe = func(dir, path string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)

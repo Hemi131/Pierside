@@ -24,10 +24,10 @@ RUN CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -
 # The backend's dependencies, apart from its own code (a code change doesn't reinstall them).
 FROM ${PYTHON_IMAGE} AS backend-deps
 WORKDIR /backend
-COPY backend/pyproject.toml ./
+# Fixed by checksum, and wheels only: building a package here would take build tools of any version.
+COPY backend/requirements.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" > /tmp/requirements.txt \
- && pip install -r /tmp/requirements.txt && rm /tmp/requirements.txt
+    pip install --require-hashes --only-binary :all: -r requirements.txt && pip check
 
 # What the Python packages have compiled in besides their own code (backend/native.py): every package
 # with compiled code must be in backend/native-packages.txt; the sdists of those with Rust crates.
@@ -108,9 +108,9 @@ RUN case "$TARGETARCH" in amd64) other=arm64 ;; arm64) other=amd64 ;; *) echo "n
  && cd / && rm -rf /tmp/bb /var/lib/apt/lists/* && dpkg --remove-architecture "$other" \
  && chmod 755 /opt/pierside/busybox/*/busybox
 COPY backend/app ./app
-# Bytecode in the image: the backend runs from /backend/app (WORKDIR), which pip doesn't compile, so
+# Bytecode in the image: the backend runs from /backend/app (WORKDIR), which nothing else compiles, so
 # every new container compiled it on its first start (~0.3 s after each update; measured on 2.3.0).
-RUN --mount=type=cache,target=/root/.cache/pip pip install . && python -m compileall -q /backend/app
+RUN python -m compileall -q /backend/app
 # Licence texts of the Python packages (/licenses/backend.txt, and backend-native.txt for what they have
 # compiled in); fails on a licence not allowed.
 RUN --mount=type=cache,target=/root/.cache/pip --mount=type=bind,source=backend,target=/tmp/lic \

@@ -107,6 +107,10 @@ function reasonText(reason: string | undefined, ref: string): string {
       return "the registry wants a login, and Pierside doesn't use your docker logins (switched off in About)";
     case "noHost":
       return "the registry wants a login, and this window can't read your docker logins (Pierside's app and the extensions can)";
+    case "plainHttp":
+      return "the registry isn't on https, so Pierside doesn't send your login there from this computer; Pull asks the engine itself, which may do it";
+    case "redirected":
+      return "the registry redirected to another address, which wants a login; Pierside doesn't send yours there";
     case "notFound":
       return "the registry doesn't have this image or tag";
     case "rateLimited":

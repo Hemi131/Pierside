@@ -5,6 +5,7 @@ import CssBaseline from "@mui/material/CssBaseline";
 import GlobalStyles from "@mui/material/GlobalStyles";
 import { AppThemeProvider } from "./theme";
 import { EngineProvider } from "./hooks/useEngine";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FeedbackProvider } from "./components/Feedback";
 import { initStandaloneSession, standalone } from "./api/ddclient";
 import { StandaloneNoSession } from "./components/StandaloneNoSession";
@@ -25,15 +26,17 @@ async function start() {
         {/* The UI fills the window and scrolls inside its own panes. A tooltip or menu that sticks out past
             the edge for a moment must not give the page a scrollbar, which shifts everything sideways. */}
         <GlobalStyles styles={{ "html, body": { overflow: "hidden" } }} />
-        {hasSession ? (
-          <FeedbackProvider>
-            <EngineProvider>
-              <App />
-            </EngineProvider>
-          </FeedbackProvider>
-        ) : (
-          <StandaloneNoSession />
-        )}
+        <ErrorBoundary reload>
+          {hasSession ? (
+            <FeedbackProvider>
+              <EngineProvider>
+                <App />
+              </EngineProvider>
+            </FeedbackProvider>
+          ) : (
+            <StandaloneNoSession />
+          )}
+        </ErrorBoundary>
       </AppThemeProvider>
     </React.StrictMode>,
   );

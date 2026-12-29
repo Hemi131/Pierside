@@ -164,7 +164,14 @@ export function AccessPrompt() {
         toast(decision.startsWith("deny") ? "info" : "success", `${DECIDED[decision] ?? decision}${what}`);
       }
     } catch (e) {
-      stale = e instanceof ApiError && e.status === 409;
+      const status = e instanceof ApiError ? e.status : 0;
+      stale = status === 409;
+      if (!stale && status !== 404) {
+        // It wasn't answered: the assistant still waits, so the question stays.
+        toast("error", `Your answer didn't get through, so the question stays open. Try again. (${(e as Error).message})`);
+        setBusy(false);
+        return;
+      }
       toast(stale ? "warning" : "info", (e as Error).message);
     }
     answered.current.add(questionKey(req));

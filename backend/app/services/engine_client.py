@@ -20,7 +20,7 @@ async def open_engine(engine_id: str, purpose: str) -> tuple[aiodocker.Docker, T
         raise EngineError("Unknown engine")
     engines.credentials(cfg)  # signed out: NeedsSignIn now, without a login attempt
     os.makedirs(SOCK_DIR, exist_ok=True)
-    tunnel = Tunnel(cfg)
+    tunnel = Tunnel(cfg, patient=True)
     tunnel.path = os.path.join(SOCK_DIR, f"{cfg.id}-{purpose}.sock")
     try:
         await tunnel.start()

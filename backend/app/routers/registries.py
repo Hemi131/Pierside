@@ -74,9 +74,10 @@ async def tags(ref: str, page: int = 0, q: str = ""):
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
     except registry.AuthRequired as e:
-        raise HTTPException(403, {"message": "The registry wants a login for this repository", "reason": e.reason}) from None
-    except registry.NotFound:
-        raise HTTPException(404, "The registry has no such repository") from None
+        why = str(e) if isinstance(e, (registry.NotOverHttp, registry.Redirected)) else "the registry wants a login for this repository"
+        raise HTTPException(403, {"message": why[0].upper() + why[1:], "reason": e.reason}) from None
+    except registry.NotFound as e:
+        raise HTTPException(404, str(e)) from None
     except registry.RateLimited as e:
         raise HTTPException(429, str(e)) from None
     except registry.RegistryError as e:

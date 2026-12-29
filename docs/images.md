@@ -16,7 +16,7 @@ The **Images** list has **Pull** at the top. An image's ⋮ menu, and the button
 
 **←** goes back to the search. **Pull** then shows each layer's progress; **Cancel** stops the pull.
 
-**Where the search goes.** Pierside's backend sends what you type to Docker Hub's search, and the chosen repository's name to Docker Hub for its tags, without any login. Answers are kept for 10 minutes. If Docker Hub's search can't be reached, Pierside uses its older search (without the publisher badges) or the engine's own basic search, and says so under the results. A tag list from another registry is read with your login for it, if it asks for one (see below).
+**Where the search goes.** Pierside's backend sends what you type to Docker Hub's search, and the chosen repository's name to Docker Hub for its tags, without any login. Answers are kept for 10 minutes. If Docker Hub's search can't be reached, Pierside uses its older search (without the publisher badges) or the engine's own basic search, and says so under the results. A tag list from another registry, or of a private Docker Hub repository, is read from the registry with your login for it (see below).
 
 ### Private registries
 
@@ -46,7 +46,7 @@ Names used by Rancher Desktop's and Kubernetes' own images can't be given to ano
 - **Not logged in,** or the account may not push to that repository: with the `docker login` command to run (with **Copy**), on your computer or on the server.
 - **A Docker Hub name without your account** (`nginx:mine` means Docker's official `library/nginx`, which only Docker can push to): enter your **Docker Hub account** and **Tag as account/… and push** tags it under your account and pushes that.
 - **The tag is gone:** the image was untagged in the meantime. Tag it again.
-- **A registry that speaks plain HTTP:** the engine has to allow it as an insecure registry (`"insecure-registries"` in its `daemon.json`). Pierside too sends your login over plain HTTP only to such a registry or to one on `localhost`.
+- **A registry that speaks plain HTTP:** the engine has to allow it as an insecure registry (`"insecure-registries"` in its `daemon.json`). Pierside itself, for update checks and tag lists, sends a login over plain HTTP only [for the local engine](image-updates.md#private-images).
 - **A certificate the engine doesn't trust:** add the registry's CA to the engine (`certs.d`), or allow it as an insecure registry.
 - **A registry, or the engine, that can't be reached.**
 - **No docker CLI** on your computer or on the server.

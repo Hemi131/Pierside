@@ -35,7 +35,7 @@ from app.services.alerts import Alerts, ServerRules, _alert, _timestamp, confirm
 from app.services.engines import DATA_DIR, LOCAL_ID, NeedsSignIn, engines
 from app.services.notifications import notifications
 from app.services.mcp_access import EngineClients
-from app.services.store import read_json, write_json
+from app.services.store import keep_unreadable, read_json, write_json
 
 log = logging.getLogger("pierside.watch")
 
@@ -128,9 +128,9 @@ async def usage(docker: aiodocker.Docker, running: list[str]) -> tuple[float, in
         async with sem:
             try:
                 s = await asyncio.wait_for(docker._query_json(f"containers/{cid}/stats", params={"stream": "false"}), SAMPLE_TIMEOUT_S)
-            except Exception:
+                return cpu_percent(s), mem_usage(s)[0]
+            except Exception:  # also an empty answer: the container ended in that second (Y4-1)
                 return None
-            return cpu_percent(s), mem_usage(s)[0]
 
     samples = await asyncio.gather(*(one(c) for c in running[:STATS_MAX_CONTAINERS]))
     got = [s for s in samples if s is not None]
@@ -154,6 +154,7 @@ class Watch:
         self._used: dict[str, float] = {}
         self._followers: dict[str, asyncio.Task] = {}
         self._down: set[str] = set()
+        self._hearing: set[str] = set()  # engines whose events its follower is reading right now
         self._clients = EngineClients("watch", idle_close_s=None)
         self._wake = asyncio.Event()
         self._signin_events: dict[str, asyncio.Event] = {}  # set (and replaced) when the user signs in
@@ -165,9 +166,10 @@ class Watch:
         data = read_json(SETTINGS_FILE, dict, {})
         if data.get("interval") in INTERVALS:
             self.interval = data["interval"]
-        self.background = [str(x) for x in data.get("background") or []]
-        self.server_alerts = [str(x) for x in data.get("serverAlerts") or []]
-        self.image_alerts = [str(x) for x in data.get("imageUpdateAlerts") or []]
+        lists = {k: data.get(k) or [] for k in ("background", "serverAlerts", "imageUpdateAlerts")}
+        if wrong := [k for k, v in lists.items() if not isinstance(v, list)]:
+            keep_unreadable(SETTINGS_FILE, ValueError(f"{', '.join(wrong)} isn't a list"))
+        self.background, self.server_alerts, self.image_alerts = ([str(x) for x in v] if isinstance(v, list) else [] for v in lists.values())
 
     def _save(self) -> None:
         write_json(
@@ -293,9 +295,13 @@ class Watch:
         await self._clients.close(engine_id)
 
     def covers(self, engine_id: str) -> bool:
-        """Whether this module reports the engine's alerts itself."""
+        """Whether a follower has the engine: this module's connection to it is that follower's."""
         t = self._followers.get(engine_id)
         return t is not None and not t.done()
+
+    def hears(self, engine_id: str) -> bool:
+        """Whether this module reports the engine's alerts itself right now (not while it reconnects)."""
+        return self.covers(engine_id) and engine_id in self._hearing
 
     def state(self) -> dict:
         out = []
@@ -577,7 +583,10 @@ class Watch:
                 if engine_id in self._down:
                     self._down.discard(engine_id)
                     self.emit(engine_id, _engine_alert("engine-up", "info", engine_id, "can be reached again."))
+                else:  # it may have been down when Pierside was restarted: nobody remembers, but its entry is still unread
+                    notifications.engine_answers(engine_id)
                 swarm = asyncio.create_task(self._swarm_watch(engine_id, docker, rules))
+                self._hearing.add(engine_id)
                 async for ev in docker_client.stream_json_lines("events", docker=docker):
                     problem = rules.on_event(ev)
                     if problem and problem["kind"] in ("check-oom", "check-loop"):
@@ -588,6 +597,7 @@ class Watch:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                self._hearing.discard(engine_id)
                 await self._clients.drop(engine_id)
                 if isinstance(e, NeedsSignIn) or engines.needs_sign_in(engine_id):
                     continue  # not down: signed out (the loop's start waits for the sign-in)
@@ -598,6 +608,7 @@ class Watch:
                     self.emit(engine_id, _engine_alert("engine-down", "error", engine_id, f"can't be reached: {(str(e) or type(e).__name__)[:200]}"))
                 await asyncio.sleep(min(5 * failures, 30))
             finally:
+                self._hearing.discard(engine_id)
                 if swarm:
                     swarm.cancel()
 

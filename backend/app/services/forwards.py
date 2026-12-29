@@ -37,6 +37,7 @@ from urllib.parse import quote
 
 import aiodocker
 
+from app.services import hostenv
 from app.services.engines import DATA_DIR, LOCAL_ID, LOCAL_URL, EngineError, NeedsSignIn, docker_get_via, engines
 from app.services.helper import OWNER_LABEL, install_id
 from app.services.store import keep_unreadable, write_json
@@ -58,6 +59,10 @@ REMOTE_CHECK_ROUNDS = 6  # remote forwards' containers are checked every 6th rou
 
 class ForwardError(Exception):
     pass
+
+
+class ContainerGone(ForwardError):
+    """The forward's container was removed: the only reason to remove the forward too."""
 
 
 class Forwards:
@@ -143,8 +148,12 @@ class Forwards:
                     raise
         return name
 
-    async def _drop_network(self) -> None:
+    async def _leave_network(self) -> None:
         """The app's own network goes when no remote forward needs it."""
+        if not any(f["kind"] == "remote" for f in self.items.values()):
+            await self._drop_network()
+
+    async def _drop_network(self) -> None:
         if self._self is None or self._self["network"] != "bridge":
             return
         try:
@@ -201,13 +210,14 @@ class Forwards:
         me = await self._me()
         env = []
         if f["kind"] == "remote":
+            await self._check_host_port(f["hostPort"], f["id"])  # before the network is made for nothing
             network = await self._relay_network(me)
             key = secrets.token_hex(KEY_CHARS // 2)
             upstream = (me["alias"], await self._start_relay(f, key))
             env = [f"PIERSIDE_FORWARD_KEY={key}"]
         else:
             upstream, network = await self._container_upstream(f)
-        await self._check_host_port(f["hostPort"], f["id"])
+            await self._check_host_port(f["hostPort"], f["id"])
         config = {
             "Image": me["image"],
             "Cmd": ["python", "-m", "app.fwdproxy", str(PROXY_PORT), str(upstream[0]), str(upstream[1])],
@@ -244,14 +254,16 @@ class Forwards:
             if (c.get("Labels") or {}).get(FORWARD_LABEL) == own_id:
                 continue
             if any(p.get("PublicPort") == port for p in c.get("Ports") or []):
-                name = (c.get("Names") or ["/"])[0].lstrip("/")
+                name = hostenv.own_name(c)
                 raise ForwardError(f'Port {port} is already published by container "{name}"')
 
     async def _container_upstream(self, f: dict) -> tuple[tuple[str, int], str]:
         try:
             info = await self.docker._query_json(f"containers/{f['target']['id']}/json")
         except aiodocker.DockerError as e:
-            raise ForwardError("The container no longer exists") from e
+            if e.status == 404:
+                raise ContainerGone("The container no longer exists") from e
+            raise ForwardError(f"The engine didn't say how to reach the container: {e.message}") from e
         self._renamed(f, info)
         mode = (info.get("HostConfig") or {}).get("NetworkMode") or ""
         if mode in ("host", "none") or mode.startswith("container:"):
@@ -422,8 +434,7 @@ class Forwards:
         rounds = 0
         try:
             await self._me()
-            if not any(f["kind"] == "remote" for f in self.items.values()):
-                await self._drop_network()  # left by a run that was killed
+            await self._leave_network()  # left by a run that was killed
         except Exception as e:
             log.debug("can't look for a forward network left behind: %s", e)
         while True:
@@ -445,13 +456,15 @@ class Forwards:
                     continue
                 try:
                     async with self._lock:
+                        if self.items.get(fid) is not f:
+                            continue  # removed while this waited
                         target = f["target"]["id"]
                         try:
                             upstream, _ = await self._container_upstream(f)
                         except ForwardError as e:
                             if f["target"]["id"] != target:
                                 continue  # recreated meanwhile (retarget): checked again next round
-                            if "no longer exists" in str(e):
+                            if isinstance(e, ContainerGone):
                                 log.info("container of forward %s removed: removing the forward", fid)
                                 await self._stop(fid)
                                 self.items.pop(fid, None)
@@ -527,6 +540,7 @@ class Forwards:
                 await self._start(f)
             except Exception:
                 await self._stop(f["id"])
+                await self._leave_network()
                 raise
             self.items[f["id"]] = f
             self._save()
@@ -553,8 +567,7 @@ class Forwards:
             self.items.pop(fid, None)
             self.status.pop(fid, None)
             self._save()
-            if not any(f["kind"] == "remote" for f in self.items.values()):
-                await self._drop_network()
+            await self._leave_network()
 
     async def remove_for_engine(self, engine_id: str) -> None:
         for fid, f in list(self.items.items()):

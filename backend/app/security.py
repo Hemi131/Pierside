@@ -11,9 +11,9 @@ Two doors lead into the same app, and NEITHER is trusted:
 Rules (both doors unless noted):
   * a foreign Origin (some website) is rejected;
   * a valid token is required (`X-Pierside-Token` header or `?token=`), compared in constant time;
-  * no token needed for: POST /diag (append-only error sink), POST /standalone/redeem (needs a
-    one-time ticket instead), GET /standalone/proof on the tcp door (shows that we know the token), GET /downloads/<ticket> (a one-time download link, checked by the
-    route: routers/downloads.py), GET /app/* (the public UI files of the standalone window), and CORS
+  * no token needed for: POST /diag (append-only error sink), on the tcp door POST /standalone/redeem
+    (needs a one-time ticket instead) and GET /standalone/proof (shows that we know the token),
+    GET /downloads/<ticket> (a one-time download link, checked by the route: routers/downloads.py), GET /app/* (the public UI files of the standalone window), and CORS
     preflights;
   * the Vite dev server gets no exemption: an Origin header is forgeable by any local process and
     by any page served on that port, so the dev UI carries the token too (`make dev` reads it from
@@ -83,7 +83,7 @@ class Guard:
             token_ok(token)
             or (self.door == "tcp" and http and path == "/mcp" and not origin)  # non-browser clients only
             or (http and path == "/diag" and method == "POST")
-            or (http and path == "/standalone/redeem" and method == "POST")
+            or (self.door == "tcp" and http and path == "/standalone/redeem" and method == "POST")
             or (self.door == "tcp" and http and method == "GET" and path == "/standalone/proof")
             or (http and method == "GET" and path.startswith("/downloads/"))  # the ticket is checked by the route
             or (http and method == "GET" and (path == "/app" or path.startswith("/app/")))

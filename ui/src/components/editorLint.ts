@@ -5,7 +5,7 @@
  * the schema weighs on the editor chunk.
  */
 import type { Diagnostic } from "@codemirror/lint";
-import { isMap, isPair, isScalar, isSeq, parseAllDocuments } from "yaml";
+import { isMap, isPair, isScalar, isSeq, parseAllDocuments, visit } from "yaml";
 import type { Document, Node as YamlNode, Pair } from "yaml";
 import type { OutputUnit, Validator } from "@cfworker/json-schema";
 
@@ -50,7 +50,8 @@ const loadCompose = () =>
 
 export async function lintYaml(text: string, path: string): Promise<Diagnostic[]> {
   if (text.length > YAML_LIMIT) return [];
-  const docs = parseAllDocuments(text, { prettyErrors: false, merge: true });
+  // uniqueKeys off: the parser compares every key with all before it (9 s for a flat 160 KB file).
+  const docs = parseAllDocuments(text, { prettyErrors: false, merge: true, uniqueKeys: false });
   // A stream with only a parse error at the top level comes back as an object with `errors`.
   const list: Document.Parsed[] = Array.isArray(docs) ? docs : [];
   const out: Diagnostic[] = [];
@@ -66,6 +67,7 @@ export async function lintYaml(text: string, path: string): Promise<Diagnostic[]
   for (const d of list) {
     for (const e of d.errors) add(e.pos[0], e.pos[1], "error", e.message);
     for (const w of d.warnings) add(w.pos[0], w.pos[1], "warning", w.message);
+    if (!d.errors.length) for (const at of sameKeys(d).slice(0, MAX_PROBLEMS)) add(at, at + 1, "error", "Map keys must be unique");
   }
   if (out.some((d) => d.severity === "error") || !isComposeFile(path) || text.length > SCHEMA_LIMIT || !list.length) return out;
 
@@ -83,6 +85,22 @@ export async function lintYaml(text: string, path: string): Promise<Diagnostic[]
     add(from, to, "warning", p.message, "Compose schema");
   }
   return out;
+}
+
+/** Where a key stands that its map has already. */
+function sameKeys(doc: Document.Parsed): number[] {
+  const at: number[] = [];
+  visit(doc, {
+    Map(_, map) {
+      const seen = new Set<unknown>();
+      for (const { key } of map.items) {
+        if (!isScalar(key)) continue;
+        if (seen.has(key.value) && key.range) at.push(key.range[0]);
+        seen.add(key.value);
+      }
+    },
+  });
+  return at;
 }
 
 /** More marks than anybody reads, and each has to be found in the text. */

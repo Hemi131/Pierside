@@ -478,31 +478,24 @@ def insecure_registries(info: dict) -> tuple[set[str], list]:
     return hosts, ranges
 
 
-async def _engine_info(engine_id: str, ssh: SshProvider | None) -> dict:
-    from app.services.engines import docker_get_via, engines  # late, as elsewhere here
+async def _local_info() -> dict:
+    from app.services.forwards import forwards  # late, as elsewhere here; its client always is the local engine's
 
-    if engine_id == LOCAL_ID:
-        from app.services.forwards import forwards  # its client always is the local engine's
-
-        return await forwards.docker._query_json("info")
-    job = _job_ssh.get()
-    ssh = ssh or (job[1] if job is not None and job[0] == engine_id else None) or _active_ssh(engine_id)
-    cfg = engines.registry.engines.get(engine_id)
-    if ssh is None or cfg is None:
-        return {}
-    status, body = await docker_get_via(await ssh(), cfg.mode, cfg.socketPath, "/info")
-    return body if status == 200 and isinstance(body, dict) else {}
+    return await forwards.docker._query_json("info")
 
 
-async def _with_http(engine_id: str, server: str, cred: registry.Credential | None, ssh: SshProvider | None) -> registry.Credential | None:
+async def _with_http(engine_id: str, server: str, cred: registry.Credential | None) -> registry.Credential | None:
     """The login, knowing where the engine itself would send it over plain http. Asked only for a
-    registry that is tried over http at all."""
+    registry that is tried over http at all. An SSH engine's goes nowhere over http: the request leaves
+    from here, not from the server."""
+    if cred is not None and engine_id != LOCAL_ID:
+        return replace(cred, https_only=True)
     if cred is None or not registry.http_allowed(server) or registry.is_loopback(server):
         return cred
     known = _insecure.get(engine_id)
     if known is None or known[0] < time.monotonic():
         try:
-            hosts, ranges = insecure_registries(await asyncio.wait_for(_engine_info(engine_id, ssh), SSH_TIMEOUT_S))
+            hosts, ranges = insecure_registries(await asyncio.wait_for(_local_info(), SSH_TIMEOUT_S))
         except Exception as e:
             log.info("can't read the insecure registries of %s: %s", engine_id, type(e).__name__)
             return cred  # https only
@@ -528,7 +521,7 @@ async def with_login(engine_id: str, server: str, attempt: Callable[[registry.Cr
     a refused login is read again once. Raises what the last attempt raised."""
     cred = cached(engine_id, server)
     try:
-        return await attempt(await _with_http(engine_id, server, cred, ssh))
+        return await attempt(await _with_http(engine_id, server, cred))
     except registry.AuthFailed:
         if cred is None:
             raise
@@ -542,7 +535,7 @@ async def with_login(engine_id: str, server: str, attempt: Callable[[registry.Cr
         err.reason = reason(engine_id, server)  # loginsOff | noLogin | noHost | authFailed | auth
         raise err
     try:
-        return await attempt(await _with_http(engine_id, server, fresh, ssh))
+        return await attempt(await _with_http(engine_id, server, fresh))
     except registry.AuthFailed:
         refused(engine_id, server, fresh)
         _store(engine_id, server, _Entry(time.monotonic() + MISS_TTL_S, None, AUTH_FAILED))

@@ -5,7 +5,7 @@
 A running container's **Files** tab is a file browser for its filesystem:
 
 - navigate, preview and download files;
-- upload with the button or by dropping files on the list;
+- upload with the button or by dropping files on the list. Files you add meanwhile wait their turn; **Cancel** stops them all;
 - create files and folders, delete them;
 - edit text files up to 1 MB;
 - change permissions by clicking a value in the **Mode** column (a read/write/execute grid or an octal number; for folders optionally everything inside); in a narrow window, where the column is left out, through the lock button on each row.
@@ -22,7 +22,7 @@ The Files tab works on a stopped container too, without starting it. Pierside ta
 
 Changes go into the container itself: uploads, edits, new folders and permissions of one file or folder, with owners and permissions kept. A stopped container has no tmpfs, so Pierside refuses to write where one is mounted when the container runs (it would be hidden then). Deleting and changing a whole folder's permissions need the container running.
 
-**Snapshot shell.** The Exec tab of a stopped container offers **Open snapshot shell**: a shell in a copy of the container, with Pierside's tools (busybox) and the container's own programs, without network, and with its volumes and bind mounts read-only, so nothing you do there reaches real data. **Changes…** lists what you changed (added, modified, deleted) and writes the ones you choose into the container: a new folder comes with the files you chose in it, owners and permissions are kept. **Leave snapshot** with changes not written yet asks what to do with them: write the ones you choose and leave, discard them and leave, or stay; leaving removes the copy. The same is asked when you exit the shell. If you go elsewhere in Pierside instead, the copy is kept for 10 minutes, and opening the snapshot shell again in that time continues it, with your changes (the Exec tab also offers **Review**).
+**Snapshot shell.** The Exec tab of a stopped container offers **Open snapshot shell**: a shell in a copy of the container, with Pierside's tools (busybox) and the container's own programs, without network, and with its volumes and bind mounts read-only, so nothing you do there reaches real data. **Changes…** lists what you changed (added, modified, deleted) and writes the ones you choose into the container: a new folder comes with the files you chose in it, owners and permissions are kept. **Leave snapshot** with changes not written yet asks what to do with them: write the ones you choose and leave, discard them and leave, or stay; leaving removes the copy. The same is asked when you exit the shell. If you go elsewhere in Pierside instead, the copy is kept for 10 minutes, and opening the snapshot shell again in that time continues it, with your changes (the Exec tab also offers **Review**). Switching to another engine deletes the copy, so with changes not written yet Pierside asks first, also when the shell is in another window.
 
 Pierside keeps the container safe from an outdated copy:
 
@@ -41,9 +41,9 @@ A volume's **Stored data** tab is the same browser for the volume. Pierside read
 
 ## Back up, restore, clone and copy volumes
 
-A volume's ⋮ menu (in the Volumes list and on its page) has four more actions. Each takes the volume's whole contents with owners, permissions, links and empty folders.
+A volume's ⋮ menu (in the Volumes list and on its page) has four more actions. Each takes the volume's whole contents with owners, permissions, links and empty folders. Two things get lost on the way through Docker: access control lists (ACLs) and extended attributes are left out, and the empty parts of sparse files (disk images, some databases) are written in full, so the copy can need more room than the original.
 
-- **Back up to file** saves the volume as a `.tar.gz` (or a `.tar`) where your downloads go. The file is written while it streams, so large volumes don't need memory. If nothing arrives, the dialog offers to download it in one piece instead, which holds it in memory until complete.
+- **Back up to file** saves the volume as a `.tar.gz` (or a `.tar`) where your downloads go. The file is written while it streams, so large volumes don't need memory. The dialog says when the download has started, and what went wrong if it couldn't; you can close it meanwhile, a failed backup is also in the notification center. If nothing arrives, the dialog offers to download it in one piece instead, which holds it in memory until complete.
 - **Restore from backup…** puts such a file into a volume. **Restore** at the top of the Volumes list restores into a new volume; from a volume's menu it restores into that volume. A volume with data in it asks you to confirm first. Its old data is deleted only once the whole backup has been unpacked beside it, so a wrong or cut-off file changes nothing; the volume needs room for both meanwhile.
 - **Clone** copies the volume into a new volume on the same engine.
 - **Copy to another engine…** copies it into a volume on another engine, for example from your laptop to an SSH server, or from Docker Desktop to Pierside's own engine. It streams from one engine straight into the other. The copy runs in the background: you can close the dialog, and the result appears in **Notifications**. It keeps going when you switch engines.
@@ -52,9 +52,15 @@ A copy or clone goes into a new volume, or into an empty one with the name you g
 
 **A target volume in use:** when running containers use the volume you copy into, nothing is copied until you let Pierside stop them; it starts them again afterwards.
 
-**Running containers:** a container that writes to the volume during a backup or copy can leave it inconsistent, for example a database in the middle of a write. When containers using the volume are running, the dialog offers to stop them for the time it takes and start them again afterwards. This also happens when the backup or copy fails or is cancelled. A container started with `--rm` is never stopped, because Docker would delete it and its unnamed volumes.
+**Running containers:** a container that writes to the volume during a backup or copy can leave it inconsistent, for example a database in the middle of a write. When containers using the volume are running, the dialog offers to stop them for the time it takes and start them again afterwards. This also happens when the backup or copy fails or is cancelled. A container started with `--rm` is never stopped, because Docker would delete it and its unnamed volumes. Neither is one of a Swarm service, because Swarm would start another one at once: scale the service to 0 first.
+
+**Several at a time:** two backups of one volume can run side by side, and a container they need stopped starts again after the last one. While a volume is being restored or copied into, a second restore, a backup or a change to its files is refused, and so is anything that would start, change or delete a container that is kept stopped. The message says what is running. Pierside can't know what you do in a terminal meanwhile; a restore or copy that finds a container started there leaves the volume as it was.
+
+If Pierside ends, or loses the engine, while it fills a **new** volume, that volume holds only a part of the data. The notification center names it; delete it and start again.
 
 If a file gets shorter while the backup reads it, for example a log that is emptied, Docker can't read the rest of the volume. The download then fails and the notification center says at which file: stop the containers and try again.
+
+If the computer, the engine or Pierside stops while a volume's contents are being replaced, Pierside puts the volume right at its next start or as soon as it reaches that engine again: with its old contents, or with all of the new ones. The notification center says which. If a container already uses the volume by then, Pierside changes nothing and tells you what is where.
 
 Volumes of Pierside itself, of other extensions and of Kubernetes can't be backed up, restored into or copied.
 
@@ -76,6 +82,9 @@ Everything runs as your SSH user, with that user's rights. A folder you can read
 **Where you have no permission.** If your SSH user may use Docker on the server (it is in the `docker` group, for example), Pierside can do the same through a short-lived helper container that mounts the folder, as root. The first time you hit such a file or folder, Pierside asks whether to do that on this server and remembers the answer; the switch **Use Docker where I have no permission** at the top of the page changes it later. While a file is handled this way, the path bar shows **Through Docker (root)**; otherwise it shows **As** and your user name.
 
 - Reading and browsing use a read-only mount; only saving, uploading, creating, deleting and changing permissions use a separate writable one. The helpers are removed after a minute without use.
+- Links are followed when they belong to root, to your SSH user, or to the owner of the folder they lead to. A link of another user to somewhere else is refused, because that user could use it to point Pierside, which works as root here, at any folder. The message names the folder it leads to, so you can open that one yourself.
+- If a folder is replaced just while Pierside opens it, nothing is done and a message says so.
+- Deleting a folder and changing the permissions of everything in it take as long as they need. Switching to another engine meanwhile would break them off, so Pierside asks first.
 - A file you save keeps its owner and permissions. A new file or folder gets the owner of the folder it is created in.
 - Not mounted: the root folder itself (files directly in `/` are only reachable with your own rights) and `/proc`, `/sys`, `/dev`.
 - Docker can't help when it runs rootless or with user-namespace remapping on the server, as its containers then have no more rights than you; the switch says so.

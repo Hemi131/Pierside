@@ -161,8 +161,29 @@ def is_podman(version: dict) -> bool:
     return any("podman" in str((c or {}).get("Name") or "").lower() for c in version.get("Components") or [])
 
 
+_ARCHS = {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "arm", "armv6l": "arm", "i686": "386", "i386": "386"}
+_local_arch: str | None = None
+
+
+def arch_name(info: dict) -> str:
+    """The architecture in `GET /info` (as uname says it) by the name images use."""
+    said = str(info.get("Architecture") or "").lower()
+    return _ARCHS.get(said) or re.sub(r"[^a-z0-9]", "", said) or "unknown"
+
+
+def local_arch() -> str | None:
+    """The local engine's architecture; None as long as it hasn't answered."""
+    return _local_arch
+
+
+def set_local_arch(arch: str) -> None:
+    global _local_arch
+    _local_arch = arch
+
+
 def set_local_engine(info: dict) -> str:
     global _engine, _detected
+    set_local_arch(arch_name(info))
     kind = classify_engine(info)
     if kind is None:
         # An engine that doesn't name itself. Under the extension that is still Rancher's (Docker
@@ -269,6 +290,13 @@ PROTECTED_IMAGE_PREFIXES = ("rancher/mirrored-", "rancher/klipper-", "rancher/k3
 # Kubernetes' own containers: pods (Rancher's k3s, Docker Desktop's kubeadm mode) and the node
 # containers of Docker Desktop's kind mode (label from kind; not verified on this machine).
 KUBERNETES_LABELS = ("io.kubernetes.pod.name", "io.x-k8s.kind.cluster")
+
+
+def own_name(c: dict) -> str:
+    """The name of a container from Docker's list. When others `--link` to it, `Names` also has their names for
+    it ("/web/db"), in any order: taken for its own, rules about names would be about somebody else's."""
+    names = [n.lstrip("/") for n in c.get("Names") or []]
+    return next((n for n in names if "/" not in n), names[0] if names else "")
 
 
 def is_kubernetes(labels: dict | None) -> bool:

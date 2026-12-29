@@ -18,8 +18,15 @@ DETAIL_CHARS = 500  # the short form, for a place with little room (the Claude C
 LONG_VALUE = 120  # a value longer than this comes after the short ones
 CONTENT = "content"
 
-# Letters and symbols that are drawn as nothing.
-_BLANK = {"\u115f", "\u1160", "\u3164", "\uffa0", "\u2800", "\u034f"}
+# Letters, marks and symbols that are drawn as nothing: Unicode's "default ignorable" ones that aren't Cf or Cn, and blanks
+# with a name of their own (a braille blank, a null notehead, hieroglyphs' blanks, joiners).
+_BLANK = {
+    chr(c)
+    for first, last in ((0x34F, 0x34F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2800, 0x2800), (0x2D7F, 0x2D7F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0),
+                        (0x1107F, 0x1107F), (0x13441, 0x13446), (0x16FE4, 0x16FE4), (0x1D159, 0x1D159), (0xE0100, 0xE01EF))
+    for c in range(first, last + 1)
+}
+MARKS_MAX = 4  # on one letter; more are drawn over the lines beside it. Hindi, Thai, Hebrew and Vietnamese need fewer
 _BLANKS = re.compile(r"[ \t]{40,}")
 _BLANK_LINES = re.compile(r"\n(?:[ \t]*\n){5,}")
 
@@ -35,6 +42,17 @@ def _unseen(ch: str) -> bool:
     return ch in _BLANK or unicodedata.category(ch) in ("Cc", "Cf", "Zs", "Zl", "Zp", "Co", "Cn", "Cs")
 
 
+def _written_out(text: str) -> str:
+    out, marks = [], 0
+    for i, ch in enumerate(text):
+        category = unicodedata.category(ch)
+        marks = marks + 1 if category in ("Mn", "Me") else 0
+        # The sign that makes a symbol an emoji (❤️, 1️⃣) belongs to it; anywhere else it is unseen.
+        emoji = ch == "\ufe0f" and i > 0 and (unicodedata.category(text[i - 1]) == "So" or text[i + 1 : i + 2] == "\u20e3") and not _unseen(text[i - 1])
+        out.append(_escaped(ch) if marks > MARKS_MAX or (_unseen(ch) and not emoji) else ch)
+    return "".join(out)
+
+
 def _escaped(ch: str) -> str:
     return f"\\u{ord(ch):04x}" if ord(ch) < 0x10000 else f"\\U{ord(ch):08x}"
 
@@ -45,7 +63,7 @@ def visible(text: str) -> tuple[str, bool]:
     text = text.replace("\r\n", "\n")
     out = text
     if not (text.isascii() and text.replace("\n", "").replace("\t", "").isprintable()):
-        out = "".join(_escaped(c) if _unseen(c) else c for c in text)
+        out = _written_out(text)
     out = _BLANKS.sub(lambda m: f"[{len(m.group())} spaces]", out)
     out = _BLANK_LINES.sub(lambda m: f"\n[{m.group().count(chr(10)) - 1} blank lines]\n", out)
     return out, out != text
@@ -117,7 +135,34 @@ def asked(args: dict, target: str = "") -> Asked:
     return out
 
 
+# What a plan's line itself uses, and what can't be told apart without quotes.
+_NEEDS_QUOTES = re.compile(r'[;"()\[\]⏎\n\t]|: |:$|^ | $|^$|^\{\}$')
+_WRITTEN_OUT = re.compile(r"\[(?=\d+ (?:spaces|blank lines)\])")  # typed like what `visible` writes for blanks
+_ENGINE = re.compile(r"(\[[^\[\]]*\] )?(.*)", re.S)  # mcp_invoke puts the engine before the target
+
+
+def _quoted(text: str) -> str:
+    """One value on a plan's line. As it is when nothing in it can be taken for the line's own `;`, `name: `,
+    brackets or line-break sign; else in quotes, with a typed quote, backslash or such sign marked by a backslash."""
+    shown, hidden = visible(text)
+    if not hidden and not _NEEDS_QUOTES.search(shown):
+        return shown
+    text = text.replace("\\", "\\\\").replace('"', '\\"').replace("⏎", "\\⏎").replace("\t", "\\t")
+    return '"' + visible(_WRITTEN_OUT.sub(r"\\[", text))[0].replace("\n", " ⏎ ") + '"'
+
+
+def _on_a_line(v) -> str:
+    one = lambda x: _quoted(x if isinstance(x, str) else json.dumps(x, ensure_ascii=False))  # noqa: E731
+    if isinstance(v, dict) and v:
+        return " ⏎ ".join(f"{_quoted(str(k))}: {one(x)}" for k, x in v.items())
+    if isinstance(v, (list, tuple)) and v:
+        return " ⏎ ".join(one(x) for x in v)
+    return _quoted(v) if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+
+
 def plan_line(name: str, args: dict, target: str) -> str:
-    """A planned change on one line, a file's content by its length (shown apart)."""
-    parts = [f"{f['name']}: " + (f"{f['chars']} characters" if f["name"] == CONTENT else f["value"].replace("\n", " ⏎ ")) for f in asked(args, target).fields]
-    return " ".join(x for x in (name.replace("_", " "), one_line(target)[0], f"({'; '.join(parts)})" if parts else "") if x)
+    """A planned change on one line, a file's content by its length (shown apart). Two different calls never
+    give the same line: one argument's text can't pass for further arguments."""
+    parts = [f"{f['name']}: " + (f"{f['chars']} characters" if f["name"] == CONTENT else _on_a_line(args[f["name"]])) for f in asked(args, target).fields]
+    engine, on = _ENGINE.fullmatch(target).groups()
+    return " ".join(x for x in (name.replace("_", " "), (one_line(engine)[0] if engine else "") + (_quoted(on) if on else ""), f"({'; '.join(parts)})" if parts else "") if x)

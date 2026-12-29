@@ -16,7 +16,7 @@ Scans run one at a time per engine, in the background; you can keep working or s
 - In the Containers list, a container whose image has critical or high findings shows their counts next to the image name. To hide these counts, untick **Show vulnerability counts of images** under Filters (the funnel button); scans and the Images list stay as they are.
 - The **Vulnerabilities** tab lists every finding, most severe first: the CVE (click it for its description), the package and where it was found, the installed version and the version that fixes it. You can filter by severity, show only findings with a fix, and search.
 
-Results belong to the image's content (its ID), so a scan on one engine also counts for the same image on another engine. Pierside keeps the results of the last 30 days.
+Results belong to the image's content (its ID), so a scan on one engine also counts for the same image on another engine with the same processor architecture. On a server with another one (an ARM server next to a PC, for example), scan the image there: it can hold other packages. Pierside keeps the results of the last 30 days.
 
 ## Downloads and disk space
 

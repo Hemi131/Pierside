@@ -41,7 +41,7 @@ import VerifiedUserOutlinedIcon from "@mui/icons-material/VerifiedUserOutlined";
 import MoreVertIcon from "@mui/icons-material/MoreVert";
 import { api } from "../../api/ddclient";
 import { useResource } from "../../hooks/useResource";
-import { PageHeader } from "../../components/common";
+import { LoadProblem, PageHeader } from "../../components/common";
 import { useColumnLayout } from "../../components/table/useColumnLayout";
 import { useFeedback } from "../../components/Feedback";
 import { MONO } from "../../theme";
@@ -152,7 +152,7 @@ function AddEngineDialog({ open, onClose, onAdded }: { open: boolean; onClose: (
       setTrusted(false);
       onAdded();
       onClose();
-      if (activate) await activateEngine(added.id);
+      if (activate) activateEngine(added.id).catch((e) => switchFailed(e, (m) => toast("error", `${added.name}: ${m}`))); // this dialog is closed by now
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -488,7 +488,7 @@ function ColorCell({ engine, onChanged }: { engine: EngineEntry; onChanged: () =
 }
 
 export function EnginesView() {
-  const { data, reload } = useResource<EngineList>("/engines");
+  const { data, error, reload } = useResource<EngineList>("/engines");
   const { toast, confirm } = useFeedback();
   const [adding, setAdding] = useState(false);
   const switching = useSwitching();
@@ -539,6 +539,7 @@ export function EnginesView() {
         }
       />
       <ImportHint />
+      <LoadProblem error={error} what="the engines" stale={!!data} />
       {data?.error && (
         <Alert
           severity="error"

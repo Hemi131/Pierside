@@ -17,39 +17,90 @@ Two ways to say which connection this is:
 `--structured` asks for structured results: each tool's outputSchema in the tool list and its data as
 `structuredContent` in its results. Off by default, because Claude Code then shows the model the
 structured data instead of the text, which reads worse.
+
+When the client cancels a call (`notifications/cancelled`), or goes away (its end of stdin closes), the
+bridge closes its connection to the backend, which then ends a script and an open question
+(routers/mcp.py, `_Client`).
 """
 
+import http.client
 import json
 import os
+import queue
 import secrets
+import socket
 import sys
 import threading
-import urllib.error
-import urllib.request
+import time
 
 from app.config import TCP_PORT
-
-URL = f"http://127.0.0.1:{TCP_PORT}/mcp"
-
 
 POLL_S = 30
 # How long the bridge waits for the backend's answer to one message. A call answers within
 # mcp_invoke.CALL_S (waiting for the user's approval included), a script within mcp_scripts.WALL_S;
 # both must stay below this.
 HTTP_TIMEOUT_S = 300
+END_S = 3  # after the end of stdin, for what was sent before it: a short call piped in gets its answer
 _lock = threading.Lock()  # one writer to stdout at a time
 _busy = threading.Lock()  # held while the client's own message is at the backend
 _state = {"tools": None}  # fingerprint of the tool list as of the last answer
 
 
-def _post(auth: dict, line: bytes) -> tuple[int, bytes]:
-    req = urllib.request.Request(URL, data=line, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json", **auth})
+class Cancelled(Exception):
+    pass
+
+
+class Message:
+    """One message of the client's, waiting or at the backend."""
+
+    def __init__(self, line: bytes) -> None:
+        self.line = line
+        self.broken = False  # not JSON, not UTF-8, or nested deeper than Python reads
+        try:
+            self.msg = json.loads(line)
+        except (ValueError, RecursionError):
+            self.msg, self.broken = None, True
+        self.cancelled = False
+        self._sock: socket.socket | None = None
+        self._lock = threading.Lock()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled = True
+            if self._sock is not None:
+                try:
+                    self._sock.shutdown(socket.SHUT_RDWR)  # wakes the thread that waits for the answer
+                except OSError:
+                    pass  # answered at this moment
+
+    def sent_through(self, sock: socket.socket | None) -> None:
+        with self._lock:
+            if self.cancelled and sock is not None:
+                raise Cancelled
+            self._sock = sock
+
+
+def _post(auth: dict, line: bytes, message: Message | None = None) -> tuple[int, bytes]:
+    """OSError when the backend can't be reached or drops the connection, Cancelled when `message` was."""
+    conn = http.client.HTTPConnection("127.0.0.1", TCP_PORT, timeout=HTTP_TIMEOUT_S)
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
-            status, body, headers = resp.status, resp.read(), resp.headers
-    except urllib.error.HTTPError as e:
-        status, body, headers = e.code, e.read(), e.headers
-    _note_tools(headers.get("X-Pierside-Tools") if headers else None)
+        conn.connect()
+        if message is not None:
+            message.sent_through(conn.sock)
+        conn.request("POST", "/mcp", line, {"Content-Type": "application/json", "Accept": "application/json", "Connection": "close", **auth})
+        resp = conn.getresponse()
+        status, body, tools = resp.status, resp.read(), resp.headers.get("X-Pierside-Tools")
+    except (OSError, http.client.HTTPException) as e:
+        if message is not None and message.cancelled:
+            raise Cancelled from None
+        raise e if isinstance(e, OSError) else OSError(f"{type(e).__name__}: {e}") from None
+    finally:
+        if message is not None:
+            message.sent_through(None)
+        conn.close()
+    if message is not None and message.cancelled:
+        raise Cancelled
+    _note_tools(tools)
     return status, body
 
 
@@ -93,11 +144,53 @@ def _failure(line: bytes, message: str) -> bytes | None:
     """A JSON-RPC error for a request that couldn't be forwarded (notifications get no answer)."""
     try:
         msg = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(msg, dict) or "id" not in msg:
         return None
     return json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": message}}).encode()
+
+
+class Inbox:
+    """What the client sent, read by a thread of its own: a cancellation counts while a call is at the backend."""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[Message | None] = queue.Queue()
+        self._open: list[Message] = []  # waiting or at the backend
+        self._lock = threading.Lock()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in sys.stdin.buffer:
+            if not (line := line.strip()):
+                continue
+            message = Message(line)
+            if isinstance(message.msg, dict) and message.msg.get("method") == "notifications/cancelled":
+                params = message.msg.get("params")
+                self._cancel(json.dumps(params.get("requestId") if isinstance(params, dict) else None))
+                continue
+            with self._lock:
+                self._open.append(message)
+            self._queue.put(message)
+        self._queue.put(None)
+        time.sleep(END_S)
+        self._cancel(None)
+
+    def _cancel(self, request_id: str | None) -> None:
+        """The request with this id (as JSON: 1 isn't "1"), or everything."""
+        with self._lock:
+            for m in self._open:
+                if request_id is None or (isinstance(m.msg, dict) and "id" in m.msg and json.dumps(m.msg["id"]) == request_id):
+                    m.cancel()
+
+    def __iter__(self):
+        while (message := self._queue.get()) is not None:
+            try:
+                if not message.cancelled:
+                    yield message
+            finally:
+                with self._lock:
+                    self._open.remove(message)
 
 
 def main() -> None:
@@ -111,13 +204,16 @@ def main() -> None:
     if "--structured" in sys.argv[1:]:
         auth["X-Pierside-Structured"] = "1"  # on every request, the pings too: the tool list's fingerprint depends on it
     threading.Thread(target=_poll, args=(auth,), daemon=True).start()
-    for line in sys.stdin.buffer:
-        line = line.strip()
-        if not line:
+    for message in Inbox():
+        line = message.line
+        if message.broken:  # which request it was can't be told
+            _write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error: a message that isn't JSON in UTF-8, or is nested too deeply"}}).encode())
             continue
         try:
             with _busy:
-                status, body = _post(auth, line)
+                status, body = _post(auth, line, message)
+        except Cancelled:
+            continue  # the client wants no answer any more
         except TimeoutError:  # socket.timeout too; before OSError, of which it is one
             status, body = -1, b""
         except OSError as e:
@@ -146,4 +242,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BrokenPipeError:  # the client stopped reading
+        pass
+    os._exit(0)  # the threads may still wait for stdin or the backend; every answer was flushed

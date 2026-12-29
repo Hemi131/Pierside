@@ -48,9 +48,10 @@ async def _engine_info(docker: aiodocker.Docker) -> dict:
 
 
 async def _run(job: dict) -> None:
-    src = get_docker()
-    dst, tunnel = None, None
+    # Connections of its own to both, so that it goes on when Pierside switches to another engine.
+    src, src_tunnel, dst, tunnel = None, None, None, None
     try:
+        src, src_tunnel = await open_engine(job["source"], f"copysrc-{job['id']}")
         dst, tunnel = await open_engine(job["target"], f"copy-{job['id']}")
         job["targetEngine"] = await _engine_info(dst)
         job["phase"] = "transferring"
@@ -96,6 +97,7 @@ async def _run(job: dict) -> None:
         job["elapsed"] = round(time.monotonic() - job["_started"], 1)
         _record(job)  # before any await: a dialog that sees the end finds its entry to mark read
         await close_engine(dst, tunnel)
+        await close_engine(src, src_tunnel)
         _tasks.pop(job["id"], None)
 
 
@@ -134,6 +136,7 @@ async def start_copy(image: str, target: str) -> dict:
         "bytes": 0,
         "error": None,
         "loaded": [],
+        "cancelling": False,  # cancelled, and still tidying up
         "_started": time.monotonic(),
         "_finished": 0.0,
     }
@@ -146,5 +149,7 @@ def cancel(jid: str) -> bool:
     task = _tasks.get(jid)
     if task is None:
         return False
-    task.cancel()
+    if not _jobs[jid]["cancelling"]:  # once: another one would only disturb the tidying up
+        _jobs[jid]["cancelling"] = True
+        task.cancel()
     return True

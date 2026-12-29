@@ -35,7 +35,7 @@ import time
 import aiodocker
 
 from app.services.docker_client import get_docker
-from app.services.helper import HELPER_IDLE_S, HELPER_IMAGE, HELPER_LABEL, KEEP_CMD, busy, helper_labels, lease, renew
+from app.services.helper import HELPER_IDLE_S, HELPER_IMAGE, HELPER_LABEL, KEEP_CMD, busy, discard, helper_labels, lease, renew
 
 log = logging.getLogger("pierside.debughelper")
 
@@ -226,10 +226,7 @@ async def owner(docker: aiodocker.Docker, hid: str) -> tuple[int, int] | None:
 
 
 async def remove(docker: aiodocker.Docker, hid: str) -> None:
-    try:
-        await docker._query_json(f"containers/{hid}", method="DELETE", params={"force": "true"})
-    except (aiodocker.DockerError, OSError, asyncio.TimeoutError):
-        pass
+    await discard(docker, hid)
 
 
 # ---- the Files tab: containers routed through a helper -------------------------------------------------

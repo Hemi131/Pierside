@@ -37,6 +37,11 @@ export class Shown {
     this.answeredAt = now
   }
 
+  /** An answer was given a moment ago: this press may be the second half of a double click. */
+  justAnswered(now: number): boolean {
+    return now - this.answeredAt < ARM_MS
+  }
+
   /** Whether an allowing press at `place` counts now. */
   ready(place: string, question: string, now: number): boolean {
     const d = this.at.get(place)

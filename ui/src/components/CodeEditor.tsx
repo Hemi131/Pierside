@@ -265,6 +265,9 @@ export function CodeEditor({ path, language, value, readOnly, wrap, check = true
             { key: "Tab", run: (view: EditorView) => view.state.readOnly, shift: (view: EditorView) => view.state.readOnly },
           ]),
           basicSetup,
+          // Only \n ends a line. By default a lone \r does too, and would be saved as a line break.
+          EditorState.lineSeparator.of("\n"),
+          EditorView.clipboardInputFilter.of((text) => text.replace(/\r\n?/g, "\n")),
           indentUnit.of("  "),
           p.language.of(PARSERS[language]()),
           p.checks.of(checks(language, path, check)),

@@ -883,7 +883,7 @@ class EngineClients:
                 if cfg is None:
                     raise EngineError("The engine this connection was set up for no longer exists in Pierside")
                 engines.credentials(cfg)  # signed out: NeedsSignIn now, without a tunnel or a login attempt
-                tunnel = Tunnel(cfg)
+                tunnel = Tunnel(cfg, patient=self._purpose == "mcp")  # its pulls and Compose runs go on in the background
                 # Separate from the UI's tunnel, and from a retired one of this pool still held by work
                 # (its stop() unlinks its own socket file, which mustn't be the new tunnel's).
                 tunnel.path = os.path.join(SOCK_DIR, f"{cfg.id}-{self._purpose}-{secrets.token_hex(4)}.sock")

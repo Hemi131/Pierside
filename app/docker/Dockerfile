@@ -25,7 +25,9 @@ RUN rustup target add x86_64-pc-windows-msvc \
 ENV XWIN_CACHE_DIR=/xwin
 
 WORKDIR /src
-COPY LICENSE NOTICE ./
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md ./
+# app/licenses.py imports it.
+COPY backend/deb_sources.py backend/
 COPY app/package.json app/package-lock.json app/
 RUN cd app && npm ci --no-audit --no-fund
 COPY app/ app/
@@ -43,6 +45,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     if [ -n "$VERSION" ]; then printf '{"version": "%s"}' "$VERSION" > /tmp/version.json; cfg="--config /tmp/version.json"; fi; \
     bundle=app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis; \
     rm -rf "$bundle"; \
+    (cd app/src-tauri && PIERSIDE_COMMAND_VERSION="$VERSION" cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p pierside-cli --bin pierside); \
+    cp app/src-tauri/target/x86_64-pc-windows-msvc/release/pierside.exe app/src-tauri/binaries/; \
     cd app && npx tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis $cfg && cd ..; \
     mkdir -p /out; cp "$bundle"/*.exe /out/
 

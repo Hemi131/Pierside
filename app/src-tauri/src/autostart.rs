@@ -32,6 +32,11 @@ pub fn at_sign_in() -> bool {
     std::env::var_os(REOPENED).is_none() && std::env::args().skip(1).any(|a| a == ARG)
 }
 
+/// `pierside start --minimized` started this process (cli/).
+pub fn asked_minimized() -> bool {
+    std::env::var_os(REOPENED).is_none() && std::env::args().skip(1).any(|a| a == pierside_cli::MINIMIZED)
+}
+
 /// The program to register: the AppImage file rather than its mounted executable.
 fn program() -> Result<String, String> {
     if cfg!(target_os = "linux") {
@@ -90,11 +95,7 @@ pub fn get<R: Runtime>(app: &AppHandle<R>) -> Result<State, String> {
 
 pub fn set<R: Runtime>(app: &AppHandle<R>, s: &State) -> Result<(), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let mut stored = settings::load(&dir);
-    if stored.start_minimized != s.minimized {
-        stored.start_minimized = s.minimized;
-        settings::save(&dir, &stored)?;
-    }
+    settings::change(&dir, |stored| stored.start_minimized = s.minimized)?;
     let e = entry()?;
     if s.enabled {
         e.enable()

@@ -35,6 +35,54 @@ if not getattr(aiodocker.Docker._query, "_pierside_released", False):
     _query_released._pierside_released = True  # type: ignore[attr-defined]
     aiodocker.Docker._query = _query_released  # type: ignore[method-assign]
 
+# What isn't read as a stream is held in memory whole: an answer, also an error's text, that never ends or is
+# gigabytes long would take all of it (A5-17). Streams (logs, events, stats, archives) read `resp.content` themselves
+# and aren't limited here. Set for every client, as above.
+ANSWER_MAX = 64 * 1024 * 1024
+
+
+class _Limited:
+    """An answer's content, for one `read()` of all of it."""
+
+    def __init__(self, content) -> None:
+        self._content = content
+
+    def __getattr__(self, name: str):  # aiohttp's own, when it closes the answer
+        return getattr(self._content, name)
+
+    async def read(self) -> bytes:
+        out = bytearray()
+        while block := await self._content.readany():
+            out += block
+            if len(out) > ANSWER_MAX:
+                raise aiodocker.DockerError(502, f"The engine's answer is larger than {ANSWER_MAX // (1024 * 1024)} MB, so Pierside stopped reading")
+        return bytes(out)
+
+
+class _Answer(aiohttp.ClientResponse):
+    async def read(self) -> bytes:  # .json() and .text() come through here too; a failure closes the connection
+        if self._body is not None:
+            return await super().read()
+        content = self.content
+        self.content = _Limited(content)  # type: ignore[assignment]
+        try:
+            return await super().read()
+        finally:
+            self.content = content
+
+
+_unpatched_init = aiodocker.Docker.__init__
+
+
+def _init_limited(self, *args, **kwargs) -> None:
+    _unpatched_init(self, *args, **kwargs)
+    self.session._response_class = _Answer
+
+
+if not getattr(aiodocker.Docker.__init__, "_pierside_limited", False):
+    _init_limited._pierside_limited = True  # type: ignore[attr-defined]
+    aiodocker.Docker.__init__ = _init_limited  # type: ignore[method-assign]
+
 _docker: aiodocker.Docker | None = None
 
 # How long a request waits for a connection to the engine. aiohttp keeps at most 100 per client and
@@ -46,6 +94,12 @@ CLIENT_TIMEOUT = aiohttp.ClientTimeout(connect=POOL_WAIT_S)
 
 # For long-lived streams (events, logs, stats): no total/read timeout.
 STREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_read=None, connect=POOL_WAIT_S, sock_connect=10)
+
+
+# For every terminal (an exec with a TTY). Docker's own detach keys, Ctrl+P Ctrl+Q, would end the session with everything
+# in it, and hold each Ctrl+P (the shell's "previous command") back until the next key. They can't be switched off, only
+# set to what nobody types; the first of them is then the one held back.
+NO_DETACH = ",".join(["ctrl-^", "ctrl-]"] * 4)
 
 
 def new_client(url: str) -> aiodocker.Docker:

@@ -25,7 +25,7 @@ import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import { useFeedback } from "../../components/Feedback";
 import { useEngine } from "../../hooks/useEngine";
 import { useHostInfo } from "../../hooks/useHostInfo";
-import { CANCELLED, canPush, pushImage, tagImage } from "../../api/push";
+import { CANCELLED, LOST, canPush, pushImage, tagImage } from "../../api/push";
 import { explainPushError, hubName, PushProgress, refRegistry, type PushProblem } from "../../api/pushParse";
 import type { Run } from "../../api/cli";
 import { copyText } from "../../utils/format";
@@ -210,6 +210,7 @@ export function PushDialog({ open, refs, initial, onClose }: { open: boolean; re
     try {
       const code = await r.done;
       if (code === CANCELLED) return;
+      if (code === LOST) return setFailed((lines[lines.length - 1] ?? "The connection to the server was lost").replace(/^Pierside: /, ""));
       if (code === 0) {
         toast("success", `Pushed ${target}${progress.digest ? ` (${progress.digest.slice(0, 19)}…)` : ""}`, { keep });
         onClose();

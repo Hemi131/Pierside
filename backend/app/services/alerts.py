@@ -87,7 +87,8 @@ class Alerts:
         if not cid or any(k.startswith("com.pierside.") for k in attrs):
             return None  # Pierside's own helpers come and go
         if action in ("oom", "health_status") and attrs.get(SWARM_SERVICE_ID):
-            return self._service_task(attrs, action, detail, now)
+            when = ev.get("time")  # the engine's clock, as in swarm_alerts: both report on the same service
+            return self._service_task(attrs, action, detail, float(when) if isinstance(when, (int, float)) and when > 0 else now)
         if action == "kill":
             # Stopped, restarted or killed on purpose: whoever did it is dealing with the container, so
             # its problem ends here and is counted afresh. A loop that comes back after their fix is

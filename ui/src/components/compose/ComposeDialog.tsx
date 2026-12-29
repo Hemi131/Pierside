@@ -38,14 +38,18 @@ import {
   OutputLine,
   projectArgs,
   CANCELLED,
+  LOST,
   Run,
-  runCompose,
+  keptVolumes,
+  runComposeSteps,
   saveOptions,
   UpOptions,
+  pullSteps,
   upArgs,
 } from "../../api/compose";
 import { copyText, shellFor } from "../../utils/format";
 import { MONO } from "../../theme";
+import { DialogBoundary } from "../ErrorBoundary";
 import { useFeedback } from "../Feedback";
 import { addNotification } from "../../api/notifications";
 
@@ -58,6 +62,10 @@ export interface ComposeRequest {
   direct?: boolean;
   /** Only these services (and not their dependencies): Pull & recreate of one container. */
   services?: string[];
+  /** With `services`: other services that use its network, process or IPC namespace, made again with it. */
+  followers?: string[];
+  /** With `services`: other services that link to it, made again after it. */
+  linked?: string[];
   onDone?: () => void;
 }
 
@@ -81,8 +89,11 @@ const subscribe = (cb: () => void) => {
 export function ComposeDialogHost() {
   const req = useSyncExternalStore(subscribe, () => current);
   if (!req) return null;
-  if (req.project.needsConfirm) return <ConfirmLocation key={req.seq} req={req} />;
-  return <ComposeDialog key={req.seq} req={req} />;
+  return (
+    <DialogBoundary key={req.seq} onClose={closeCompose}>
+      {req.project.needsConfirm ? <ConfirmLocation req={req} /> : <ComposeDialog req={req} />}
+    </DialogBoundary>
+  );
 }
 
 /** The file isn't known to be the user's: they see all of it before anything reads it, whatever was asked for. */
@@ -90,11 +101,19 @@ function ConfirmLocation({ req }: { req: ComposeRequest }) {
   const { project: p, mode } = req;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const yes = async () => {
+  const answer = async (keepOptions: boolean) => {
     setBusy(true);
     setError(null);
     try {
-      const project = await confirmProject(p);
+      let project = p;
+      if (keepOptions) project = await confirmProject(p);
+      else {
+        // The check boxes stay; what could change which files and images are used goes.
+        const { envFile: _e, profiles: _p, extra: _x, ...up } = p.options.up ?? {};
+        const options = { up, down: rememberedDown(p.options.down ?? {}) };
+        await saveOptions(p.name, options);
+        project = { ...p, options };
+      }
       if (current === req) openCompose({ ...req, project: { ...project, needsConfirm: false } });
       req.onDone?.();
     } catch (e) {
@@ -105,13 +124,15 @@ function ConfirmLocation({ req }: { req: ComposeRequest }) {
   };
   return (
     <Dialog open onClose={busy ? undefined : closeCompose} maxWidth="md" fullWidth>
-      <DialogTitle>Is this your Compose file?</DialogTitle>
+      <DialogTitle>{p.optionsOnly ? "Are these your Compose options?" : "Is this your Compose file?"}</DialogTitle>
       <DialogContent>
         <Typography sx={{ mb: 2 }}>
-          {p.remote
+          {p.optionsOnly
+            ? `Pierside remembers these options for "${p.name}", but can't tell whether they came from you. They may be from an imported settings file or an older version.`
+            : p.remote
             ? `The files of "${p.name}" are on another computer. Whoever controls that place decides what runs here.`
-            : `Pierside remembers this for "${p.name}", but can't tell whether it came from you. It may be from an older version, an imported settings file, or an image that claims it.`}{" "}
-          A Compose file can start anything on this engine and use its folders. Nothing has been read yet.
+            : `Pierside remembers this for "${p.name}", but can't tell whether it came from you. It may be from an older version, an imported settings file, or an image that claims it, or the image its containers run was built or pulled again since.`}{" "}
+          {p.optionsOnly ? "An env file or extra arguments decide what the Compose file starts, and which folders it uses." : "A Compose file can start anything on this engine and use its folders."} Nothing has been read yet.
         </Typography>
         {p.confirm?.hidden && (
           <Alert severity="warning" sx={{ mb: 2 }}>
@@ -129,7 +150,7 @@ function ConfirmLocation({ req }: { req: ComposeRequest }) {
           ))}
         </Stack>
         <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
-          If it isn&apos;t yours, cancel, and use Open compose file to choose the right one.
+          {p.optionsOnly ? "If they aren't yours, go on without them: Pierside then forgets them." : "If it isn't yours, cancel, and use Open compose file to choose the right one."}
         </Typography>
         {error && (
           <Alert severity="error" sx={{ mt: 2 }}>
@@ -141,8 +162,13 @@ function ConfirmLocation({ req }: { req: ComposeRequest }) {
         <Button variant="outlined" onClick={closeCompose} disabled={busy}>
           {error ? "Close" : "Cancel"}
         </Button>
+        {!error && p.optionsOnly && (
+          <Button variant="outlined" onClick={() => void answer(false)} disabled={busy}>
+            Go on without them
+          </Button>
+        )}
         {!error && (
-          <Button variant="contained" onClick={() => void yes()} disabled={busy}>
+          <Button variant="contained" onClick={() => void answer(true)} disabled={busy}>
             {mode === "up" && !req.direct ? "Yes, continue" : `Yes, ${{ up: "bring it up", down: "continue", pull: "pull and recreate", config: "show it" }[mode]}`}
           </Button>
         )}
@@ -174,7 +200,6 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
   const { toast } = useFeedback();
   const [up, setUp] = useState<UpOptions>({
     ...(p.options.up ?? {}),
-    ...(mode === "pull" ? { pull: true } : {}),
     ...(req.services?.length ? { services: req.services, noDeps: true } : {}),
   });
   const [down, setDown] = useState<DownOptions>(rememberedDown(p.options.down ?? {}));
@@ -190,7 +215,12 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
   const started = useRef(false);
   const outBox = useRef<HTMLDivElement>(null);
 
-  const args = mode === "down" ? downArgs(p, down, up) : mode === "config" ? [...projectArgs(p, up), "config"] : upArgs(p, up);
+  const steps =
+    mode === "down" ? [downArgs(p, down, up)]
+    : mode === "config" ? [[...projectArgs(p, up), "config"]]
+    : mode === "pull" ? pullSteps(p, up, { service: req.services?.[0], followers: req.followers, linked: req.linked })
+    : [upArgs(p, up)];
+  const commands = steps.map((s) => commandLine(s, shellFor(engine))).join("\n");
   const cwd = p.workingDir;
 
   // Services and profiles for the option pickers (also a quick check that the files are still there).
@@ -213,14 +243,15 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
     setPhase("running");
     setOutput([]);
     setExitCode(null);
-    if (mode !== "config") {
+    if (mode !== "config" && mode !== "pull") {
       // Remember the flags for next time (one-click Up uses them), but not a one-off service selection.
       const { services: _s, noDeps: _n, ...keep } = up;
-      const savedUp = mode === "pull" ? { ...keep, pull: p.options.up?.pull } : keep;
-      void saveOptions(p.name, { up: savedUp, down: rememberedDown(down) }).catch(() => undefined);
+      void saveOptions(p.name, { up: keep, down: rememberedDown(down) }).catch(() => undefined);
     }
     lines.current = [];
-    const r = runCompose(engine, args, cwd, (l) => {
+    const kept: string[] = [];
+    const r = runComposeSteps(engine, steps, cwd, (l) => {
+      kept.push(...keptVolumes([l.m]));
       lines.current = [...lines.current.slice(-7), l.m];
       setOutput((o) => (o.length >= MAX_OUTPUT ? [...o.slice(o.length - MAX_OUTPUT + 1), l] : [...o, l]));
     });
@@ -241,7 +272,7 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
             read: true,
           });
         }
-        if (code === 0 && req.direct) {
+        if (code === 0 && req.direct && !kept.length) {
           toast("success", `${TITLES[mode]}: ${what} done`, { keep: false });
           closeCompose();
         }
@@ -285,6 +316,10 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
   );
 
   const recorded = p.envFiles.join("\n");
+  // Once there it stays, also while it is empty to type another file.
+  const envSeen = useRef(false);
+  envSeen.current ||= envFilesOf(p, up.envFile).length + p.envFiles.length > 0;
+  const showsEnv = envSeen.current;
   const envField = (
     <TextField
       size="small"
@@ -301,7 +336,8 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
   const running = phase === "running";
   const ok = phase === "done" && exitCode === 0;
   const where = engine === "ssh" ? "the server" : "this computer";
-  const hint = phase === "done" && !ok && exitCode !== CANCELLED ? explainComposeError(output.map((l) => l.m), p, where) : null;
+  const hint = phase === "done" && !ok && exitCode !== CANCELLED && exitCode !== LOST ? explainComposeError(output.map((l) => l.m), p, where) : null;
+  const kept = phase === "done" && mode !== "config" ? keptVolumes(output.map((l) => l.m)) : [];
   const probeHint = probeError ? explainComposeError([probeError], p, where) : null;
   // The configuration view shows the file itself (stdout); Compose's warnings on stderr, like
   // "the attribute `version` is obsolete", go in a note above it. If it failed, show everything.
@@ -382,15 +418,15 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
             {check("Also delete images built by the project", down.rmi, (v) => setDown({ ...down, rmi: v }), "--rmi local")}
             {check("Remove containers of services no longer in the file", down.removeOrphans, (v) => setDown({ ...down, removeOrphans: v }), "--remove-orphans")}
             <TextField size="small" label="Extra arguments for down" value={down.extra ?? ""} onChange={(e) => setDown({ ...down, extra: e.target.value })} InputProps={{ sx: { fontFamily: MONO } }} sx={{ mt: 1, mb: 1.5 }} />
-            {envFilesOf(p, up.envFile).length + p.envFiles.length > 0 && envField}
+            {showsEnv && envField}
           </Stack>
         )}
 
         {mode !== "config" && (
           <Stack direction="row" alignItems="flex-start" spacing={1} sx={{ mt: 2, p: 1, borderRadius: 1, bgcolor: "action.hover" }}>
-            <Typography sx={{ fontFamily: MONO, fontSize: 12, flex: 1, wordBreak: "break-all" }}>{commandLine(args, shellFor(engine))}</Typography>
+            <Typography sx={{ fontFamily: MONO, fontSize: 12, flex: 1, wordBreak: "break-all", whiteSpace: "pre-wrap" }}>{commands}</Typography>
             <Tooltip title="Copy command">
-              <IconButton size="small" onClick={() => void copyText(commandLine(args, shellFor(engine))).then(() => toast("success", "Command copied", { keep: false }))} aria-label="Copy command">
+              <IconButton size="small" onClick={() => void copyText(commands).then(() => toast("success", "Command copied", { keep: false }))} aria-label="Copy command">
                 <ContentCopyIcon fontSize="small" />
               </IconButton>
             </Tooltip>
@@ -400,6 +436,11 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
         {hint && (
           <Alert severity="warning" sx={{ mt: 2 }}>
             {hint}
+          </Alert>
+        )}
+        {kept.length > 0 && (
+          <Alert severity="warning" sx={{ mt: 2 }}>
+            {`${kept.join(", ")} ${kept.length === 1 ? "doesn't match its" : "don't match their"} description in the Compose file any more. Compose can change that only by deleting the ${kept.length === 1 ? "volume" : "volumes"} with all data, so ${kept.length === 1 ? "it was" : "they were"} kept as ${kept.length === 1 ? "it is" : "they are"}. To take over the new description, back the data up, delete the ${kept.length === 1 ? "volume" : "volumes"} and run Compose up again.`}
           </Alert>
         )}
         {warnings.length > 0 && (
@@ -419,7 +460,7 @@ function ComposeDialog({ req }: { req: ComposeRequest }) {
               {ok && <CheckCircleOutlineIcon color="success" fontSize="small" />}
               {phase === "done" && !ok && <ErrorOutlineIcon color="error" fontSize="small" />}
               <Typography variant="body2" color={phase === "done" && !ok ? "error" : "text.secondary"}>
-                {running ? "Running…" : ok ? "Done" : exitCode === CANCELLED ? "Stopped" : `Failed${exitCode != null && exitCode >= 0 ? ` (exit code ${exitCode})` : ""}`}
+                {running ? "Running…" : ok ? "Done" : exitCode === CANCELLED ? "Stopped" : exitCode === LOST ? "Connection lost" : `Failed${exitCode != null && exitCode >= 0 ? ` (exit code ${exitCode})` : ""}`}
               </Typography>
             </Stack>
             <Box

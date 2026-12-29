@@ -5,15 +5,17 @@
 # (dockerd_flags): a second dockerd there flushes the first one's fixed-name chains. These rules do
 # that job for our own networks only, in chains of our own that Docker never touches:
 #   - containers on one network reach each other, two of our networks don't reach each other;
-#   - out only through the default-route interface (the internet, Windows), never into another
-#     engine's networks in the shared namespace, and nothing from elsewhere reaches ours;
-#   - masquerade out through that interface.
+#   - out only through the network cards (the default route's; with WSL's mirrored network also a VPN's
+#     or a second card's), never into another engine's networks in the shared namespace, and nothing
+#     from elsewhere reaches ours;
+#   - masquerade out through them.
 # Networks in our address pool are matched by it; those with addresses of their own, internal ones and
 # IPv6 by their bridges, set again as soon as a network comes or goes (watch).
 # The keeper puts them back when something else removes them (iptables -F in another distro, ufw).
 #
 #   start [--pool <a.b.0.0/16>]   bridge, rules, dockerd, keeper; the pool is kept from the first start
-#   stop                          dockerd gets SIGTERM (containers stop cleanly), the keeper ends
+#   stop                          dockerd gets SIGTERM (containers stop cleanly), the keeper ends; exit 7:
+#                                 it took too long and was killed
 #   rules [--check]               set the rules again / exit 1 when one is missing
 #   status                        one line of key=value
 #   finish-update                 the staged new rootfs (stage-update.sh) over this one, data kept; can be repeated
@@ -29,7 +31,7 @@
 # dockerd refuses a key given both ways, so the user can't change what the network rules rely on,
 # and an update (which replaces /etc/docker) never touches the user's file.
 #
-# Exit codes: 2 usage, 3 address pool, 4 start, 5 update, 6 settings refused.
+# Exit codes: 2 usage, 3 address pool, 4 start, 5 update, 6 settings refused, 7 killed.
 set -u
 set -f
 umask 022
@@ -52,10 +54,22 @@ FWD=PIERSIDE-FWD
 NAT=PIERSIDE-NAT
 KEEP_EVERY=30
 UPDATE=/var/lib/pierside-update
+SYSNET=/sys/class/net
+STOP_MIN=30
+STOP_MAX=300 # own_engine.rs STOP_WAIT is longer
+LOG_MAX=10000000
+LOG_KEEP=5000000
 
 say() { echo "pierside-engine: $*" >&2; }
 log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >>"$LOG"; }
 die() { say "$2"; log "error: $2"; exit "$1"; }
+
+# A log that got too long: its last part goes to $LOG.1 and it starts anew, as the same file. All who write to
+# it append, so dockerd goes on at the new end. What is written in this very moment can be lost.
+cut_log() {
+	size=$(stat -c %s "$LOG" 2>/dev/null) && [ "$size" -gt "$LOG_MAX" ] || return 0
+	tail -c "$LOG_KEEP" "$LOG" >"$LOG.1.part" && mv -f "$LOG.1.part" "$LOG.1" && : >"$LOG" && log "what was here before is in $LOG.1"
+}
 
 # alive <pidfile> <comm>: the process named in the file runs and is the program we think it is
 # (after a distro restart the number may belong to another one).
@@ -84,11 +98,22 @@ ensure_user_conf() {
 	[ -s "$USER_CONF" ] || echo '{}' >"$USER_CONF"
 }
 
-# The interface of the default route (eth0 in NAT mode; mirrored mode names them otherwise).
+# The ways out, in one line: the default route's interface (eth0 in NAT mode), then the other network cards
+# with an IPv4 address. With mirrored networking each of Windows' networks is one, a VPN's too. Bridges,
+# veths, tunnels and the like of any engine here are virtual devices, a card isn't. loopback0 is Windows'
+# loopback in that mode.
 uplink() {
-	ip -4 route show default 2>/dev/null |
-		awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
+	def=$(ip -4 route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+	out=$def
+	for i in $(ip -4 -o addr show up scope global 2>/dev/null | awk '{ sub(/@.*/, "", $2); print $2 }' | sort -u); do
+		[ "$i" != "$def" ] && [ "$i" != loopback0 ] || continue
+		case $(readlink "$SYSNET/$i") in "" | */virtual/*) continue ;; esac
+		out="$out $i"
+	done
+	echo $out
 }
+
+is_uplink() { case " $UP " in *" $1 "*) return 0 ;; esac; return 1; }
 
 # ---- our networks that the pool's rules don't cover ----
 #
@@ -142,35 +167,37 @@ rules_v4() {
 	echo "*filter"
 	echo ":$FWD - [0:0]"
 	networks | while read -r br own way _ _; do
-		[ "$own" = yes ] && [ "$br" != "$UP" ] || continue
+		[ "$own" = yes ] && ! is_uplink "$br" || continue
 		echo "-A $FWD -i $br -o $br -m physdev --physdev-is-bridged -j ACCEPT"
-		if [ -n "$UP" ] && [ "$way" = uplink ]; then
-			echo "-A $FWD -i $br -o $UP -j ACCEPT"
-			echo "-A $FWD -i $UP -o $br -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+		if [ "$way" = uplink ]; then
+			for u in $UP; do
+				echo "-A $FWD -i $br -o $u -j ACCEPT"
+				echo "-A $FWD -i $u -o $br -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+			done
 		fi
 		echo "-A $FWD -i $br -j DROP"
 		echo "-A $FWD -o $br -j DROP"
 	done
 	echo "-A $FWD -s $POOL -d $POOL -m physdev --physdev-is-bridged -j ACCEPT"
 	echo "-A $FWD -s $POOL -d $POOL -j DROP"
-	if [ -n "$UP" ]; then
-		echo "-A $FWD -s $POOL -o $UP -j ACCEPT"
-		echo "-A $FWD -d $POOL -i $UP -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
-	fi
+	for u in $UP; do
+		echo "-A $FWD -s $POOL -o $u -j ACCEPT"
+		echo "-A $FWD -d $POOL -i $u -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+	done
 	echo "-A $FWD -s $POOL -j DROP"
 	echo "-A $FWD -d $POOL -j DROP"
 	echo "COMMIT"
 	echo "*nat"
 	echo ":$NAT - [0:0]"
-	if [ -n "$UP" ]; then
-		echo "-A $NAT -s $POOL -o $UP -j MASQUERADE"
+	for u in $UP; do
+		echo "-A $NAT -s $POOL -o $u -j MASQUERADE"
 		networks | while read -r br own way _ v4; do
-			[ "$own" = yes ] && [ "$way" = uplink ] && [ "$br" != "$UP" ] && [ "$v4" != - ] || continue
+			[ "$own" = yes ] && [ "$way" = uplink ] && ! is_uplink "$br" && [ "$v4" != - ] || continue
 			for s in $(echo "$v4" | tr ',' ' '); do
-				in_pool "$s" || echo "-A $NAT -s $s -o $UP -j MASQUERADE"
+				in_pool "$s" || echo "-A $NAT -s $s -o $u -j MASQUERADE"
 			done
 		done
-	fi
+	done
 	echo "COMMIT"
 }
 
@@ -179,7 +206,7 @@ rules_v6() {
 	echo "*filter"
 	echo ":$FWD - [0:0]"
 	networks | while read -r br _ _ six _; do
-		[ "$six" = yes ] && [ "$br" != "$UP" ] || continue
+		[ "$six" = yes ] && ! is_uplink "$br" || continue
 		echo "-A $FWD -i $br -o $br -m physdev --physdev-is-bridged -j ACCEPT"
 		echo "-A $FWD -i $br -j DROP"
 		echo "-A $FWD -o $br -j DROP"
@@ -247,7 +274,7 @@ refresh_rules() {
 			date -u +%Y-%m-%dT%H:%M:%SZ >"$RUN/restored-at"
 			log "network rules were changed by something else; set again"
 		elif [ -n "$was" ] && [ "$UP" != "$(cat "$RUN/uplink" 2>/dev/null)" ]; then
-			log "default route now through ${UP:-nothing}; rules set again"
+			log "the way out is now ${UP:-nothing}; rules set again"
 		fi
 		apply_rules
 	) 9>"$RUN/rules.lock"
@@ -272,6 +299,7 @@ cmd_keeper() {
 		sleep "$KEEP_EVERY"
 		alive "$DOCKERD_PID" dockerd || break
 		refresh_rules || log "error: couldn't set the network rules"
+		cut_log
 	done
 	rm -f "$KEEPER_PID"
 }
@@ -316,6 +344,7 @@ cmd_start() {
 		esac
 	done
 	mkdir -p "$RUN" "$ETC"
+	cut_log
 	if ! load_pool; then
 		[ -n "$pool" ] || die 3 "the first start needs --pool"
 		valid_pool "$pool" || die 3 "not an address pool: $pool"
@@ -368,6 +397,20 @@ cmd_start() {
 	echo "started"
 }
 
+# The running containers, one line each: <pid> <id> <its own stop time in seconds, or nothing>.
+running_containers() {
+	ids=$(timeout 3 docker ps -q --no-trunc 2>/dev/null)
+	[ -n "$ids" ] || return 0
+	# shellcheck disable=SC2086
+	timeout 3 docker inspect --format '{{.State.Pid}} {{.Id}} {{with .Config.StopTimeout}}{{.}}{{end}}' $ids 2>/dev/null
+}
+
+# <running_containers>: how long dockerd may take to stop, in seconds. It gives each container its own
+# stop time (and 5 s more than the longest one), so we wait longer than that.
+stop_limit() {
+	echo "$1" | awk -v l="$STOP_MIN" -v m="$STOP_MAX" '$3 != "" { t = $3 < 0 ? m : $3 + 15; if (t > l) l = t } END { print (l > m ? m : l) }'
+}
+
 cmd_stop() {
 	if alive "$KEEPER_PID" pierside-engine; then kill "$(cat "$KEEPER_PID")" 2>/dev/null; fi
 	rm -f "$KEEPER_PID"
@@ -376,16 +419,24 @@ cmd_stop() {
 		return 0
 	fi
 	p=$(cat "$DOCKERD_PID")
-	log "stopping dockerd"
+	was=$(running_containers) # asked before dockerd is told to stop
+	limit=$(stop_limit "$was")
+	log "stopping dockerd (up to $limit s)"
 	kill -TERM "$p"
 	i=0
-	while [ -d "/proc/$p" ] && [ "$i" -lt 60 ]; do
+	while [ -d "/proc/$p" ] && [ "$i" -lt "$((limit * 2))" ]; do
 		sleep 0.5
 		i=$((i + 1))
 	done
 	if [ -d "/proc/$p" ]; then
-		log "dockerd didn't stop within 30 s; killed"
+		log "error: dockerd didn't stop within $limit s; killed, with the containers still running"
 		kill -KILL "$p"
+		# They would go on without it, and the next dockerd waits for them again before it answers.
+		echo "$was" | while read -r pid id _; do
+			[ -n "$id" ] && grep -q "$id" "/proc/$pid/cgroup" 2>/dev/null && kill -KILL "$pid"
+		done
+		echo "killed"
+		return 7
 	fi
 	echo "stopped"
 }
@@ -404,7 +455,7 @@ cmd_status() {
 	fi
 	config=default
 	if [ -s "$USER_CONF" ] && [ "$(tr -d ' \t\r\n' <"$USER_CONF")" != "{}" ]; then config=custom; fi
-	echo "version=$v running=$running pool=$POOL uplink=$UP rules=$rules config=$config restored=$(cat "$RUN/restored-at" 2>/dev/null)"
+	echo "version=$v running=$running pool=$POOL uplink=$(echo "$UP" | tr " " ,) rules=$rules config=$config restored=$(cat "$RUN/restored-at" 2>/dev/null)"
 }
 
 # config set: the whole file on stdin; dockerd checks it with Pierside's flags (a key also set as a

@@ -7,9 +7,10 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app.services import containers as containers_svc
-from app.services import hostenv
+from app.services import busy, hostenv
 from app.services.containers import PROJECT_LABEL
 from app.services.docker_client import query_json
+from app.services.engines import engines
 
 router = APIRouter(prefix="/networks", tags=["networks"])
 
@@ -18,18 +19,16 @@ BUILTIN = {"bridge", "host", "none", "docker_gwbridge", "ingress"}
 
 
 async def _members() -> dict[str, list[dict]]:
-    """network id -> containers attached to it (running or not)."""
+    """Containers attached to each network (running or not), by its id. One that was never started (`docker
+    create`, a `compose up` that failed) has no id there yet, only the network as it was given: by that."""
     members: dict[str, list[dict]] = {}
     for c in await query_json("containers/json", params={"all": "1"}):
         labels = c.get("Labels") or {}
         for net_name, ep in ((c.get("NetworkSettings") or {}).get("Networks") or {}).items():
-            nid = ep.get("NetworkID")
-            if not nid:
-                continue
-            members.setdefault(nid, []).append(
+            members.setdefault(ep.get("NetworkID") or net_name, []).append(
                 {
                     "id": c["Id"],
-                    "name": (c.get("Names") or ["/"])[0].lstrip("/"),
+                    "name": hostenv.own_name(c),
                     "state": c.get("State"),
                     "project": labels.get(PROJECT_LABEL),
                     "ipv4": ep.get("IPAddress") or None,
@@ -39,6 +38,11 @@ async def _members() -> dict[str, list[dict]]:
                 }
             )
     return members
+
+
+def _of(n: dict, members: dict[str, list[dict]]) -> list[dict]:
+    """Network `n`'s containers. A name that several networks have counts for each of them."""
+    return members.get(n["Id"], []) + members.get(n["Name"], [])
 
 
 def _normalise(n: dict, members: list[dict]) -> dict:
@@ -68,7 +72,7 @@ def _normalise(n: dict, members: list[dict]) -> dict:
 @router.get("")
 async def list_networks():
     nets, members = await asyncio.gather(query_json("networks"), _members())
-    return [_normalise(n, members.get(n["Id"], [])) for n in nets]
+    return [_normalise(n, _of(n, members)) for n in nets]
 
 
 async def _fill_aliases(net_name: str, members: list[dict]) -> None:
@@ -86,7 +90,7 @@ async def _fill_aliases(net_name: str, members: list[dict]) -> None:
 @router.get("/{nid}")
 async def inspect_network(nid: str):
     raw, members = await asyncio.gather(query_json(f"networks/{nid}"), _members())
-    own = members.get(raw["Id"], [])
+    own = _of(raw, members)
     await _fill_aliases(raw["Name"], own)
     return {"network": _normalise(raw, own), "inspect": raw}
 
@@ -129,7 +133,7 @@ async def prune_networks():
     nets, members = await asyncio.gather(query_json("networks"), _members())
     deleted, kept = [], []
     for n in nets:
-        net = _normalise(n, members.get(n["Id"], []))
+        net = _normalise(n, _of(n, members))
         if net["builtin"] or net["ingress"] or net["protected"] or net["containers"] or n.get("ConfigOnly"):
             continue
         try:
@@ -160,6 +164,7 @@ async def connect_container(nid: str, body: Connect):
         endpoint["Aliases"] = aliases
     if body.ipv4.strip():
         endpoint["IPAMConfig"] = {"IPv4Address": body.ipv4.strip()}
+    busy.check_containers(engines.active_id, body.container)
     await query_json(f"networks/{nid}/connect", method="POST", data={"Container": body.container, "EndpointConfig": endpoint})
     containers_svc.invalidate(body.container)
     return {"ok": True}
@@ -172,6 +177,7 @@ class Disconnect(BaseModel):
 
 @router.post("/{nid}/disconnect")
 async def disconnect_container(nid: str, body: Disconnect):
+    busy.check_containers(engines.active_id, body.container)
     await query_json(f"networks/{nid}/disconnect", method="POST", data={"Container": body.container, "Force": body.force})
     containers_svc.invalidate(body.container)
     return {"ok": True}

@@ -7,7 +7,8 @@ import { useFeedback } from "../../components/Feedback";
 import { navigate } from "../../hooks/useRoute";
 import { MONO } from "../../theme";
 import type { ContainerSettings } from "../../api/containerEdit";
-import { ContainerSettingsForm, settingsProblem } from "../../components/ContainerSettingsForm";
+import { ContainerSettingsForm } from "../../components/ContainerSettingsForm";
+import { settingsProblem, withDefaults } from "../../api/settingsRules";
 
 const EMPTY: ContainerSettings = {
   name: "",
@@ -34,17 +35,14 @@ export function RunDialog({ image, open, onClose }: { image: string | null; open
     if (!open || !image) return;
     setForm({ ...EMPTY, image });
     setSeq((s) => s + 1);
+    let alive = true; // an answer after closing, or for another image, isn't this form's
     api
       .get<{ exposedPorts: string[]; volumes: string[] }>(`/images/${encodeURIComponent(image)}/run-defaults`)
-      .then((d) => {
-        setForm((f) => ({
-          ...f,
-          ports: d.exposedPorts.map((p) => ({ host: "", container: p, fixed: true })),
-          volumes: d.volumes.map((t) => ({ source: "", target: t, readOnly: false, fixed: true })),
-        }));
-        setSeq((s) => s + 1);
-      })
+      .then((d) => alive && setForm((f) => withDefaults(f, d)))
       .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
   }, [open, image]);
 
   const problem = settingsProblem(form, "run");
@@ -57,8 +55,8 @@ export function RunDialog({ image, open, onClose }: { image: string | null; open
         image,
         name: form.name,
         // Only publish ports with a host port or ones the user added explicitly.
-        ports: form.ports.filter((p) => p.container && (p.host || !p.fixed)),
-        volumes: form.volumes.filter((v) => v.source && v.target),
+        ports: form.ports.filter((p) => p.container.trim() && (p.host || !p.fixed)),
+        volumes: form.volumes.filter((v) => v.source.trim() && v.target.trim()),
         env: form.env.filter((e) => e.key),
         restart: form.restart,
         memory: form.memory,

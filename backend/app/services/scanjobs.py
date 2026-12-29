@@ -29,6 +29,11 @@ _db: dict[str, tuple[float, dict | None]] = {}  # engine id -> (when read, info)
 _swept: set[str] = set()
 
 
+def sweep_again() -> None:
+    """A scanner container couldn't be removed (no connection): the next scan on each engine looks for what is left."""
+    _swept.clear()
+
+
 def _lock(engine_id: str) -> asyncio.Lock:
     return _locks.setdefault(engine_id, asyncio.Lock())
 
@@ -71,8 +76,8 @@ async def _prepare(docker: aiodocker.Docker, engine_id: str, phase) -> None:
     """Scanner image and cache volume on the engine. A volume just created holds no database, whatever
     was remembered about the engine's (the user may have deleted the volume)."""
     if engine_id not in _swept:
+        _swept.add(engine_id)  # first: one it can't remove takes it out again
         await scanner.sweep(docker)
-        _swept.add(engine_id)
     phase("pulling")
     await scanner.ensure_scanner(docker, engine_id)
     if await scanner.ensure_volume(docker):
@@ -131,6 +136,7 @@ async def _scan_locked(docker: aiodocker.Docker, engine_id: str, image_id: str, 
     info, java_stale = await _ensure_java_db(docker, engine_id, phase, info)
     phase("scanning")
     mount = await scanner.supports_image_mount(docker)
+    arch = await scanner.engine_arch(docker, engine_id)
 
     async def scan(info: dict) -> tuple[scanner.ScanOutput, bool, str | None]:
         """(output, Java checked, why not when Java is on)."""
@@ -169,7 +175,7 @@ async def _scan_locked(docker: aiodocker.Docker, engine_id: str, image_id: str, 
         "method": "image-mount" if mount else "image-save",
         **parsed,
     }
-    await asyncio.to_thread(scanstore.save, image_id, result, named)
+    await asyncio.to_thread(scanstore.save, image_id, arch, result, named)
     _announce(image_id)
     return result
 

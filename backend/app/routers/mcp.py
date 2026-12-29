@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import socket
+from collections.abc import Callable
 
 import aiodocker
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -67,14 +68,14 @@ def _error(mid, code: int, message: str) -> dict:
 STRUCTURED_MAX_CHARS = 2 * mcp_tools.MAX_OUTPUT_CHARS  # tools bound their data well below this (mcp_tools._within)
 
 
-async def _call_tool(profile: Profile, session: str, params: dict, structured: bool = False) -> dict:
+async def _call_tool(profile: Profile, session: str, params: dict, structured: bool = False, begun: asyncio.Event | None = None) -> dict:
     """One tools/call, carried out by mcp_invoke.invoke and presented here. With `structured`, a
     successful result also carries the tool's data as `structuredContent` (opt-in, header
     X-Pierside-Structured: Claude Code shows the model structuredContent instead of the text when both
     are there, and the text reads better). Errors are text only: a client checks structuredContent
     against the tool's outputSchema, which describes success."""
     name = params.get("name")
-    called = await invoke(profile, session, name, params.get("arguments") or {})
+    called = await invoke(profile, session, name, params.get("arguments") or {}, begun=begun)
 
     def result(text: str, failed: bool) -> dict:
         return {"content": [{"type": "text", "text": text}], "isError": failed}
@@ -105,7 +106,21 @@ async def _call_tool(profile: Profile, session: str, params: dict, structured: b
     return answer
 
 
-async def _handle(profile: Profile, session: str, msg, structured: bool = False) -> dict | None:
+def _encodable(value) -> bool:
+    """Whether it can be sent and shown again: JSON's \\ud800 alone is half a character, which no name or path can hold."""
+    try:
+        json.dumps(value, ensure_ascii=False).encode()
+        return True
+    except (UnicodeEncodeError, RecursionError):
+        return False
+
+
+async def _handle(profile: Profile, session: str, msg, structured: bool = False, begun: asyncio.Event | None = None) -> dict | None:
+    if not _encodable(msg):
+        if isinstance(msg, dict) and "id" not in msg:
+            return None
+        mid = msg.get("id") if isinstance(msg, dict) else None
+        return _error(mid if _encodable(mid) else None, -32602, "The message holds half of a character (a \\ud800 to \\udfff without its other half), or is nested too deeply. Nothing was done.")
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
         return _error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid request")
     method, mid, params = msg["method"], msg.get("id"), msg.get("params") or {}
@@ -126,10 +141,57 @@ async def _handle(profile: Profile, session: str, msg, structured: bool = False)
     elif method == "tools/call":
         if not isinstance(params, dict):
             return _error(mid, -32602, "Invalid params")
-        result = await _call_tool(profile, session, params, structured)
+        result = await _call_tool(profile, session, params, structured, begun)
     else:
         return _error(mid, -32601, f"Method not found: {method}")
     return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+
+class _Gone(Exception):
+    """The program that sent the request closed its connection."""
+
+
+class _Client:
+    """The program behind one request. When it goes away (the assistant was stopped or closed, or cancelled
+    its call: the stdio bridge then closes the connection), nobody reads the answer any more. A script and a
+    call whose tool hasn't started (the user is still being asked) end then; a change under way is finished,
+    as half of one is worse, and nothing more of a batch is started."""
+
+    def __init__(self, request: Request) -> None:
+        self.gone = False
+        self._stop = lambda: None
+        self._watching = asyncio.create_task(self._watch(request))
+
+    async def _watch(self, request: Request) -> None:
+        while (await request.receive())["type"] != "http.disconnect":  # the body has been read
+            pass
+        self.gone = True
+        self._stop()
+
+    async def handle(self, profile: Profile, session: str, msg, structured: bool) -> dict | None:
+        if self.gone:
+            raise _Gone
+        begun = asyncio.Event()
+        task = asyncio.create_task(_handle(profile, session, msg, structured, begun))
+        params = msg.get("params") if isinstance(msg, dict) else None
+        script = isinstance(params, dict) and params.get("name") == "run_script"
+
+        def stop() -> None:
+            if script or not begun.is_set():
+                task.cancel()
+
+        self._stop = stop
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if self.gone and task.cancelled():
+                raise _Gone from None
+            raise
+        finally:
+            self._stop = lambda: None
+
+    def close(self) -> None:
+        self._watching.cancel()
 
 
 @router.post("/mcp")
@@ -152,13 +214,25 @@ async def mcp_endpoint(request: Request):
         return JSONResponse({"error": "Unknown or disabled connection, or a missing access token"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
     try:
         body = json.loads(await request.body())
-    except ValueError:
+    except (ValueError, RecursionError):
         return JSONResponse(_error(None, -32700, "Parse error"), status_code=400)
+    if body == []:
+        return JSONResponse(_error(None, -32600, "Invalid request: an empty batch"))
     # Only a tool call is a use (as in Recent activity): the bridge's ping every 30 s, initialize and
     # tools/list would otherwise keep "Last used" at "just now" for as long as a client is open.
     if any(isinstance(m, dict) and m.get("method") == "tools/call" for m in (body if isinstance(body, list) else [body])):
         profiles.touch(profile)
     structured = request.headers.get("x-pierside-structured") == "1"  # the stdio bridge's --structured
+    client = _Client(request)
+    try:
+        return await _answered(client, find, profile, session, body, structured)
+    except _Gone:
+        return Response(status_code=499)  # nobody reads it
+    finally:
+        client.close()
+
+
+async def _answered(client: _Client, find: Callable[[], Profile | None], profile: Profile, session: str, body, structured: bool) -> Response:
     # What applies to this session: the connection plus what the user allowed this session on top.
     # Looked up again for every message and for the stamp, as a call (request_access) can change it.
     if isinstance(body, list):
@@ -166,14 +240,14 @@ async def mcp_endpoint(request: Request):
         for m in body:
             now = find()  # looked up for each: it can be switched off, deleted or get a new token meanwhile
             if now is None:
-                answer = _error(m["id"], -32000, "The connection was switched off or changed in Pierside") if isinstance(m, dict) and "id" in m else None
+                answer = _error(m["id"] if _encodable(m["id"]) else None, -32000, "The connection was switched off or changed in Pierside") if isinstance(m, dict) and "id" in m else None
             else:
                 profile = now
-                answer = await _handle(approvals.effective(profile, session), session, m, structured)
+                answer = await client.handle(approvals.effective(profile, session), session, m, structured)
             if answer is not None:
                 answers.append(answer)
         return _stamped(approvals.effective(profile, session), JSONResponse(answers) if answers else Response(status_code=202), structured)
-    answer = await _handle(approvals.effective(profile, session), session, body, structured)
+    answer = await client.handle(approvals.effective(profile, session), session, body, structured)
     return _stamped(approvals.effective(profile, session), JSONResponse(answer) if answer is not None else Response(status_code=202), structured)
 
 

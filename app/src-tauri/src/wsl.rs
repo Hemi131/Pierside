@@ -33,6 +33,8 @@ pub fn valid_distro(name: &str) -> bool {
 pub struct Distro {
     pub name: String,
     pub running: bool,
+    /// `wsl --import` is making it, or was cut off (a restart of the computer) and never ended.
+    pub installing: bool,
 }
 
 /// `wsl.exe -l -v` -> every WSL2 distro. The header is in the system's language, so it is skipped
@@ -44,7 +46,7 @@ pub fn parse_all(out: &str) -> Vec<Distro> {
         .filter_map(|l| {
             let mut words = l.trim().trim_start_matches('*').split_whitespace();
             let (name, state, version) = (words.next()?, words.next()?, words.next()?);
-            (version == "2" && valid_distro(name)).then(|| Distro { name: name.to_string(), running: state == "Running" })
+            (version == "2" && valid_distro(name)).then(|| Distro { name: name.to_string(), running: state == "Running", installing: state == "Installing" })
         })
         .collect()
 }
@@ -177,12 +179,24 @@ fn automount_root(cli: &Cli) -> String {
 pub fn to_linux(arg: &str, distro: &str, root: &str) -> String {
     let b = arg.as_bytes();
     if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
-        let rest = arg[3..].replace('\\', "/");
-        return format!("{root}{}/{rest}", (b[0] as char).to_ascii_lowercase()).trim_end_matches('/').to_string();
+        // `.` and `..` as Windows takes them, ending at the drive: the engine would go on to its own files.
+        let mut parts = Vec::new();
+        for part in arg[3..].split(['\\', '/']) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                _ => parts.push(part),
+            }
+        }
+        let drive = format!("{root}{}", (b[0] as char).to_ascii_lowercase());
+        return if parts.is_empty() { drive } else { format!("{drive}/{}", parts.join("/")) };
     }
     let unc = arg.replace('/', "\\");
     for prefix in ["\\\\wsl.localhost\\", "\\\\wsl$\\"] {
-        if unc.len() > prefix.len() && unc[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        // `get`: the prefix's length may fall inside a letter of another path.
+        if unc.len() > prefix.len() && unc.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
             let rest = &unc[prefix.len()..];
             let (name, path) = rest.split_once('\\').unwrap_or((rest, ""));
             if name.eq_ignore_ascii_case(distro) {
@@ -223,7 +237,7 @@ mod tests {
         let d = parse_list(out);
         assert_eq!(
             d,
-            vec![Distro { name: "Debian".into(), running: false }, Distro { name: "Ubuntu-24.04".into(), running: true }]
+            vec![Distro { name: "Debian".into(), running: false, installing: false }, Distro { name: "Ubuntu-24.04".into(), running: true, installing: false }]
         );
         // Without WSL_UTF8 (older WSL): UTF-16, read as UTF-8 = a NUL after every character.
         let utf16: String = out.chars().flat_map(|c| [c, '\0']).collect();
@@ -231,6 +245,10 @@ mod tests {
         assert!(parse_list("").is_empty());
         // Pierside's own engine is listed only among all of them.
         assert!(parse_all(out).iter().any(|d| d.name == "pierside-engine" && d.running));
+        // An import that is running or was cut off (the word from WSL's source, untranslated like the others).
+        let half = out.replace("pierside-engine         Running   ", "pierside-engine         Installing");
+        assert!(parse_all(&half).iter().any(|d| d.name == "pierside-engine" && d.installing && !d.running));
+        assert!(!parse_all(out).iter().any(|d| d.installing));
     }
 
     #[test]
@@ -260,11 +278,15 @@ mod tests {
         assert_eq!(to_linux(r"C:\Users\me\app\compose.yaml", "Ubuntu", "/mnt/"), "/mnt/c/Users/me/app/compose.yaml");
         assert_eq!(to_linux("d:/work", "Ubuntu", "/"), "/d/work");
         assert_eq!(to_linux(r"C:\", "Ubuntu", "/mnt/"), "/mnt/c");
+        assert_eq!(to_linux(r"C:\app\.\src\..\compose.yaml", "Ubuntu", "/mnt/"), "/mnt/c/app/compose.yaml");
+        assert_eq!(to_linux(r"C:\..\..\etc", "Ubuntu", "/mnt/"), "/mnt/c/etc");
+        assert_eq!(to_linux("c:/a/../../..", "Ubuntu", "/mnt/"), "/mnt/c");
+        assert_eq!(to_linux(r"C:\..a\b..\...", "Ubuntu", "/mnt/"), "/mnt/c/..a/b../...");
         assert_eq!(to_linux(r"\\wsl.localhost\Ubuntu\home\me\app", "Ubuntu", "/mnt/"), "/home/me/app");
         assert_eq!(to_linux(r"\\WSL$\ubuntu\home\me", "Ubuntu", "/mnt/"), "/home/me");
         // Another distro's files, plain words and Linux paths stay as they are.
         assert_eq!(to_linux(r"\\wsl.localhost\Debian\home", "Ubuntu", "/mnt/"), r"\\wsl.localhost\Debian\home");
-        for same in ["up", "-d", "/home/me/compose.yaml", "--env-file", "C:", "a:b"] {
+        for same in ["up", "-d", "/home/me/compose.yaml", "--env-file", "C:", "a:b", "/ěščřžýáíéúůěščřž"] {
             assert_eq!(to_linux(same, "Ubuntu", "/mnt/"), same);
         }
     }

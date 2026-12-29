@@ -30,6 +30,7 @@ import {
 } from "@mui/material";
 import { api, openExternal } from "../api/ddclient";
 import { host } from "../host";
+import { dropEdits, mayLeave } from "../api/unsaved";
 import type { CliContextStatus, OwnEngineOutcome, OwnEngineSettings } from "../host/types";
 import { useEngine } from "../hooks/useEngine";
 import { copyText, formatBytes } from "../utils/format";
@@ -38,6 +39,8 @@ import { useFeedback } from "./Feedback";
 const CodeEditor = lazy(() => import("./CodeEditor").then((m) => ({ default: m.CodeEditor })));
 
 const WSLCONFIG_DOCS = "https://learn.microsoft.com/windows/wsl/wsl-config#wslconfig";
+/** With these, Pierside's own page or a clean stop wouldn't work, or the containers would seem gone (own_engine.rs HARMFUL_KEYS, DATA_ROOT). */
+const REFUSED = ["userland-proxy", "userland-proxy-path", "ip-forward", "live-restore", "data-root"];
 /** Set by Pierside as dockerd's flags (own_engine.rs LOCKED_KEYS). */
 const LOCKED = ["iptables", "ip6tables", "bridge", "bip", "fixed-cidr", "default-address-pools", "labels", "shutdown-timeout", "hosts", "pidfile"];
 const LOG_DRIVERS = ["json-file", "local", "none", "syslog", "journald", "gelf", "fluentd", "awslogs", "splunk", "gcplogs", "logentries"];
@@ -72,6 +75,8 @@ export function outcomeText(o: OwnEngineOutcome): [ToastSeverity, string] {
   switch (o.kind) {
     case "applied":
       return ["success", `Pierside's engine restarted with the new settings${o.pool ? ` (address pool ${o.pool})` : ""}`];
+    case "undone":
+      return ["success", "The earlier settings of Pierside's engine are back."];
     case "reverted":
       return ["error", `Pierside's engine didn't start with the new settings, so the earlier ones are back: ${o.error}`];
     case "failed":
@@ -109,6 +114,8 @@ export function OwnEngineResult() {
   return null;
 }
 
+const DISCARD = { title: "Discard changes?", message: "Your changes to the Docker daemon settings haven't been applied.", confirmLabel: "Discard", destructive: true };
+
 export function OwnEngineSettingsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const own = host.ownEngine!;
   const { toast, confirm } = useFeedback();
@@ -121,7 +128,7 @@ export function OwnEngineSettingsDialog({ open, onClose }: { open: boolean; onCl
 
   const [dirty, setDirty] = useState(false); // the Docker daemon tab has changes not applied
   const dismiss = async () => {
-    if (dirty && !(await confirm({ title: "Discard changes?", message: "Your changes to the Docker daemon settings haven't been applied.", confirmLabel: "Discard", destructive: true }))) return;
+    if (dirty && !(await confirm(DISCARD))) return;
     onClose();
   };
 
@@ -156,7 +163,7 @@ export function OwnEngineSettingsDialog({ open, onClose }: { open: boolean; onCl
             <DaemonTab s={s} inUse={inUse} busy={busy} setBusy={setBusy} setDirty={setDirty} onClose={onClose} toast={toast} confirm={confirm} />
           </Box>
         )}
-        {s && tab === 1 && <DiskTab s={s} inUse={inUse} busy={busy} setBusy={setBusy} reload={load} toast={toast} confirm={confirm} />}
+        {s && tab === 1 && <DiskTab s={s} dirty={dirty} inUse={inUse} busy={busy} setBusy={setBusy} reload={load} toast={toast} confirm={confirm} />}
         {s && tab === 2 && <ResourcesTab s={s} toast={toast} />}
         {tab === 3 && <TerminalTab inUse={inUse} toast={toast} />}
       </DialogContent>
@@ -250,7 +257,7 @@ function DaemonTab({
           "Its containers stop and start again by their restart policies, and Pierside shows its start screen until the engine is back. If the engine doesn't start with the new settings, the earlier ones are put back.",
         confirmLabel: "Restart",
       });
-      if (!ok) return;
+      if (!ok || !(await mayLeave())) return;
     }
     setBusy(true);
     try {
@@ -258,7 +265,7 @@ function DaemonTab({
       if (r === "saved") {
         toast("success", "Saved: Pierside's engine uses the new settings from its next start");
         onClose();
-      } // "restarting": the window goes to the start screen
+      } else dropEdits(); // the window goes to the start screen
     } catch (e) {
       setError(String((e as Error)?.message ?? e));
     } finally {
@@ -390,7 +397,7 @@ function DaemonTab({
         }
       />
       <Typography variant="caption" color="text.secondary">
-        Pierside sets {LOCKED.join(", ")} itself (the engine's network rules depend on them), so they can't be in this file.
+        Pierside sets {LOCKED.join(", ")} itself (the engine's network rules depend on them), so they can't be in this file. It also refuses {REFUSED.join(", ")}, with which Pierside or the engine's containers wouldn't work.
       </Typography>
       {error && <Alert severity="error">{error}</Alert>}
       <Stack direction="row" spacing={1} justifyContent="flex-end">
@@ -408,6 +415,7 @@ function DaemonTab({
 
 function DiskTab({
   s,
+  dirty,
   inUse,
   busy,
   setBusy,
@@ -416,6 +424,7 @@ function DiskTab({
   confirm,
 }: {
   s: OwnEngineSettings;
+  dirty: boolean;
   inUse: boolean;
   busy: boolean;
   setBusy: (b: boolean) => void;
@@ -446,6 +455,9 @@ function DiskTab({
       confirmLabel: "Compact",
     });
     if (!ok) return;
+    // With the app on this engine the window goes to the start screen, and what was typed with it.
+    if (inUse && dirty && !(await confirm(DISCARD))) return;
+    if (inUse && !(await mayLeave())) return;
     setBusy(true);
     try {
       if (canClean) {
@@ -465,7 +477,7 @@ function DiskTab({
       if (o) {
         toast(...outcomeText(o));
         reload();
-      } // null: the window goes to the start screen
+      } else dropEdits(); // the window goes to the start screen
     } catch (e) {
       toast("error", `Couldn't compact the engine's disk: ${String((e as Error)?.message ?? e)}`);
     } finally {

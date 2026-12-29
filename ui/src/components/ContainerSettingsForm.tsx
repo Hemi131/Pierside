@@ -30,12 +30,11 @@ import {
   ContainerSettings,
   formatMemory,
   KeyValue,
-  NAME_RE,
-  NAME_RULE,
   parseMemory,
   SettingsFacts,
   textArgs,
 } from "../api/containerEdit";
+import { NAME_RE, NAME_RULE } from "../api/settingsRules";
 
 export function Section({ title, hint, children, onAdd, addLabel }: { title: string; hint?: ReactNode; children: ReactNode; onAdd?: () => void; addLabel?: string }) {
   return (
@@ -203,7 +202,7 @@ export function ContainerSettingsForm({ value, onChange, mode, facts, imageField
               value={p.host}
               placeholder={mode === "edit" ? "random" : undefined}
               helperText={p.actual && !p.host ? `now ${p.actual}` : undefined}
-              onChange={(e) => set("ports", value.ports.map((x, j) => (j === i ? { ...x, host: e.target.value.replace(/[^0-9]/g, "") } : x)))}
+              onChange={(e) => set("ports", value.ports.map((x, j) => (j === i ? { ...x, host: e.target.value.replace(/[^0-9-]/g, "") } : x)))}
               sx={{ width: 140 }}
             />
             <Typography color="text.secondary">:</Typography>
@@ -408,20 +407,4 @@ export function ContainerSettingsForm({ value, onChange, mode, facts, imageField
       </Accordion>
     </Box>
   );
-}
-
-/** Whether the form can be sent: names, ports and sizes readable. */
-export function settingsProblem(v: ContainerSettings, mode: "run" | "edit"): string | null {
-  if (mode === "edit" && !v.name.trim()) return "A container needs a name";
-  if (v.name.trim() && !NAME_RE.test(v.name.trim())) return NAME_RULE;
-  if (Number.isNaN(v.memory)) return "The memory limit isn't a size";
-  if (v.memory > 0 && v.memory < 6 * 1024 ** 2) return "The memory limit must be at least 6m";
-  if (Number.isNaN(v.cpus) || v.cpus < 0) return "CPUs must be a number";
-  if (v.ports.some((p) => p.container.trim() && !/^\d+(\/(tcp|udp|sctp))?$/.test(p.container.trim()))) return "A container port is a number, e.g. 80 or 53/udp";
-  if (v.volumes.some((x) => x.target.trim() && !x.target.trim().startsWith("/"))) return "A container path starts with /";
-  if (v.volumes.some((x) => x.target.trim() && !x.source.trim() && x.kind !== "anonymous" && x.kind !== "tmpfs" && !(mode === "run" && x.fixed))) return "A volume needs a host path or volume name";
-  if (v.entrypoint?.length === 0 && !v.cmd) return "Without an entrypoint the container needs a command";
-  if (v.env.some((e) => e.key.includes("="))) return "A variable name can't contain =";
-  if (v.networks.some((n) => !n.name.trim())) return "Choose a network or remove the empty row";
-  return null;
 }

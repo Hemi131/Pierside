@@ -62,7 +62,10 @@ import CheckIcon from "@mui/icons-material/Check";
 import { useElementWidth } from "../hooks/useElementWidth";
 import { useHoldPage } from "../hooks/useHoldPage";
 import { parseHash } from "../hooks/useRoute";
-import { addEdit } from "../api/unsaved";
+import { addEdit, addUpload } from "../api/unsaved";
+import { holdPage } from "../api/pageEngine";
+import { visible, visibleText } from "../utils/visible";
+import { detectEol, toEditor, toFile, type Eol } from "../api/eol";
 
 export interface FsEntry {
   name: string;
@@ -78,12 +81,6 @@ export interface FsEntry {
 }
 
 const UNUSABLE = "This name isn't UTF-8 text, so Pierside can only list it. Rename it in a terminal to open or change it.";
-/** A name as shown: control characters and those that turn the reading direction are written out, or
- *  `report⏎x` would look like another file. */
-const visible = (name: string) =>
-  // eslint-disable-next-line no-control-regex
-  name.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, (c) => (c === "\n" ? "\\n" : c === "\t" ? "\\t" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
-
 /** What a search below a folder found. Entries carry their full path. */
 interface SearchResult {
   path: string;
@@ -127,6 +124,9 @@ export interface FileBrowserApi {
 // Loaded when the first file is opened: the editor and its languages are a large part of the bundle.
 const CodeEditor = lazy(() => import("./CodeEditor").then((m) => ({ default: m.CodeEditor })));
 
+/** Rows drawn at once: a table with 100,000 of them freezes the window. */
+const ROWS_STEP = 2000;
+
 const q = (p: string) => encodeURIComponent(p);
 export const volumeFsApi = (name: string): FileBrowserApi => ({
   list: (p) => `/volumes/${q(name)}/files?path=${q(p)}`,
@@ -157,14 +157,6 @@ export const containerFsApi = (id: string): FileBrowserApi => ({
   },
 });
 
-type Eol = "\n" | "\r\n";
-/** Line endings of a text: the majority style, and whether both occur. New files default to LF. */
-function detectEol(text: string): { eol: Eol; mixed: boolean } {
-  const crlf = (text.match(/\r\n/g) ?? []).length;
-  const lf = (text.match(/\n/g) ?? []).length - crlf;
-  return { eol: crlf > lf ? "\r\n" : "\n", mixed: crlf > 0 && lf > 0 };
-}
-
 const join = (dir: string, name: string) => (dir === "/" ? `/${name}` : `${dir}/${name}`);
 const parent = (p: string) => (p === "/" ? "/" : p.slice(0, p.lastIndexOf("/")) || "/");
 
@@ -190,7 +182,7 @@ function NameDialog({ title, dir, onClose }: { title: string | null; dir: string
           value={name}
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && valid && onClose(name.trim())}
-          helperText={`In ${dir}`}
+          helperText={`In ${visible(dir)}`}
           sx={{ mt: 1 }}
           InputProps={{ sx: { fontFamily: MONO } }}
         />
@@ -226,6 +218,8 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
   const { toast, confirm } = useFeedback();
   const fileInput = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState<{ name: string; pct: number; index: number; total: number } | null>(null);
+  // `coming`: the paths being uploaded or waiting for it.
+  const uploads = useRef({ last: Promise.resolve(), stop: new AbortController(), turn: 0, waiting: 0, coming: new Set<string>() });
   const [dragOver, setDragOver] = useState(false);
   const [naming, setNaming] = useState<"file" | "folder" | null>(null);
   const [permissions, setPermissions] = useState<PermissionsTarget | null>(null);
@@ -266,6 +260,8 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
   const [found, setFound] = useState<SearchResult | null>(null);
   const [finding, setFinding] = useState(false);
   const [entries, setEntries] = useState<FsEntry[] | null>(null);
+  const [cutOff, setCutOff] = useState(false); // the folder has more than the backend listed
+  const [drawn, setDrawn] = useState(ROWS_STEP);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
@@ -308,11 +304,13 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
       setError(null);
       setFind("");
       setFound(null);
-      call(() => api.get<{ path: string; entries: FsEntry[] }>(fs.list(p)))
+      call(() => api.get<{ path: string; entries: FsEntry[]; truncated?: boolean }>(fs.list(p)))
         .then((r) => {
           if (seq !== listSeq.current) return;
           wantPath.current = r.path; // the server's spelling, as `path` has it
           setEntries(r.entries);
+          setCutOff(!!r.truncated);
+          setDrawn(ROWS_STEP);
           setPath(r.path);
         })
         .catch((e) => seq === listSeq.current && setError((e as Error).message))
@@ -345,7 +343,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
   // Worked out once per loaded file, not on every key press: each of these reads the whole text.
   const loaded = preview?.content ?? "";
   const original = useMemo(() => detectEol(loaded), [loaded]);
-  const shown = useMemo(() => loaded.replace(/\r\n/g, "\n"), [loaded]);
+  const shown = useMemo(() => toEditor(loaded), [loaded]);
   const dirty = draft !== null && (isNew || draft !== shown || eol !== original.eol || original.mixed);
 
   // Leaving the editor (saved, cancelled, another file) ends a review too.
@@ -403,7 +401,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
     window.addEventListener("mouseup", onUp);
   };
 
-  useHoldPage(dirty || saving || !!uploading);
+  useHoldPage(dirty || saving); // an upload holds the page itself: it goes on when this browser is closed
   useEffect(() => (dirty && selected ? addEdit(visible(selected.split("/").pop() ?? ""), parseHash()) : undefined), [dirty, selected]);
   useEffect(() => onEditing?.(dirty), [dirty, onEditing]);
   useEffect(() => () => onEditing?.(false), [onEditing]);
@@ -472,31 +470,63 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
   const uploadFiles = async (files: File[]) => {
     const w = fs.write;
     if (!w || !files.length) return;
-    const existing = new Set((entries ?? []).map((e) => e.name));
-    const clashes = files.filter((f) => existing.has(f.name));
+    const dir = path;
+    const queue = uploads.current;
+    const existing = new Set((entries ?? []).map((e) => join(dir, e.name)));
+    const clashes = files.filter((f) => existing.has(join(dir, f.name)) || queue.coming.has(join(dir, f.name)));
     if (clashes.length) {
       const ok = await confirm({
-        title: clashes.length === 1 ? `Replace ${clashes[0].name}?` : `Replace ${clashes.length} files?`,
-        message: `${clashes.map((f) => f.name).join(", ")} already exist${clashes.length === 1 ? "s" : ""} in ${path}.`,
+        title: clashes.length === 1 ? `Replace ${visible(clashes[0].name)}?` : `Replace ${clashes.length} files?`,
+        message: `${clashes.map((f) => visible(f.name)).join(", ")} already exist${clashes.length === 1 ? "s" : ""} in ${visible(dir)}.`,
         confirmLabel: "Replace",
         destructive: true,
       });
       if (!ok) return;
+    } else if (cutOff) {
+      const ok = await confirm({
+        title: "Upload into this folder?",
+        message: `${visible(dir)} has more files than Pierside can list, so it can't tell whether ${files.length === 1 ? `${visible(files[0].name)} is` : "these files are"} there already. A file with the same name is replaced.`,
+        confirmLabel: "Upload",
+      });
+      if (!ok) return;
     }
-    const dir = path;
-    let done = 0;
-    for (const [i, f] of files.entries()) {
-      setUploading({ name: f.name, pct: 0, index: i + 1, total: files.length });
-      try {
-        await call(() => uploadToBackend(w.upload(dir, f.name), f, (sent, total) => setUploading({ name: f.name, pct: total ? (sent / total) * 100 : 0, index: i + 1, total: files.length })));
-        done++;
-      } catch (e) {
-        toast("error", `${f.name}: ${(e as Error).message}`);
+    // One after another: files dropped meanwhile wait for the ones before them. Cancel ends them all.
+    const { signal } = queue.stop;
+    files.forEach((f) => queue.coming.add(join(dir, f.name)));
+    queue.waiting += files.length;
+    const releases = [holdPage(), ...files.map((f) => addUpload(visible(f.name)))];
+    const before = queue.last;
+    const turn = (queue.turn += 1);
+    queue.last = (async () => {
+      await before;
+      let done = 0;
+      for (const [i, f] of files.entries()) {
+        queue.waiting--;
+        const show = (pct: number) => !signal.aborted && setUploading({ name: visible(f.name), pct, index: i + 1, total: files.length + queue.waiting - (files.length - i - 1) });
+        if (!signal.aborted) {
+          show(0);
+          try {
+            await call(() => uploadToBackend(w.upload(dir, f.name), f, (sent, total) => show(total ? (sent / total) * 100 : 0), signal));
+            done++;
+          } catch (e) {
+            if (!signal.aborted) toast("error", `${visible(f.name)}: ${visibleText((e as Error).message)}`);
+          }
+        }
+        queue.coming.delete(join(dir, f.name));
+        releases[i + 1]();
       }
-    }
+      releases[0]();
+      if (queue.turn === turn) setUploading(null); // nothing waits after it
+      if (done) toast("success", done === 1 ? `Uploaded ${files.length === 1 ? visible(files[0].name) : "1 file"} to ${visible(dir)}` : `Uploaded ${done} files to ${visible(dir)}`);
+      refreshIfStill(dir);
+    })();
+  };
+
+  const cancelUploads = () => {
+    uploads.current.stop.abort();
+    uploads.current.stop = new AbortController(); // for the next ones
     setUploading(null);
-    if (done) toast("success", done === 1 ? `Uploaded ${files.length === 1 ? files[0].name : "1 file"} to ${dir}` : `Uploaded ${done} files to ${dir}`);
-    refreshIfStill(dir);
+    toast("info", "Upload cancelled", { keep: false });
   };
 
   const onDrop = (e: DragEvent) => {
@@ -520,14 +550,14 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
     try {
       const remove = fs.write.remove;
       await call(() => api.post(remove, { path: p }));
-      toast("success", `${e.name} deleted`);
+      toast("success", `${visible(e.name)} deleted`);
       if (selected === p || selected?.startsWith(p + "/")) {
         setDraft(null);
         setIsNew(false);
         setSelected(null);
       }
     } catch (err) {
-      toast("error", (err as Error).message);
+      toast("error", visibleText((err as Error).message));
     }
     refreshIfStill(path);
   };
@@ -539,9 +569,9 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
     try {
       const chmod = fs.write.chmod;
       await call(() => api.post(chmod, { path: target.path, ...change }));
-      toast("success", `Permissions of ${target.path.split("/").pop()} set to ${change.mode}`);
+      toast("success", `Permissions of ${visible(target.path.split("/").pop() ?? "")} set to ${change.mode}`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", visibleText((e as Error).message));
     }
     refreshIfStill(path);
   };
@@ -555,15 +585,15 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
       try {
         const mkdir = fs.write.mkdir;
         await call(() => api.post(mkdir, { path: p }));
-        toast("success", `Folder ${name} created`);
+        toast("success", `Folder ${visible(name)} created`);
         load(p);
       } catch (e) {
-        toast("error", (e as Error).message);
+        toast("error", visibleText((e as Error).message));
       }
       return;
     }
     if ((entries ?? []).some((e) => e.name === name)) {
-      toast("error", `${name} already exists`);
+      toast("error", `${visible(name)} already exists`);
       return;
     }
     if (!(await leaveEditor())) return;
@@ -583,11 +613,11 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
     const seq = previewSeq.current; // opening another file meanwhile changes it
     let again = false;
     try {
-      const content = eol === "\r\n" ? draft.replace(/\r?\n/g, "\r\n") : draft.replace(/\r\n/g, "\n");
+      const content = toFile(draft, eol);
       const saveUrl = fs.write.save;
       const version = overwrite ? undefined : isNew ? "new" : (preview?.version ?? undefined);
       const saved = await call(() => api.put<{ version?: string }>(saveUrl, { path: selected, content, version }));
-      toast("success", `${selected.split("/").pop()} ${isNew ? "created" : "saved"}`);
+      toast("success", `${visible(selected.split("/").pop() ?? "")} ${isNew ? "created" : "saved"}`);
       if (previewSeq.current === seq) {
         // Still on this file: show what was saved. (Otherwise another file is open now; leave it alone.)
         previewSeq.current++;
@@ -599,11 +629,11 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
       refreshIfStill(path);
     } catch (e) {
       const changed = e instanceof ApiError && (e.detail as { changed?: boolean } | undefined)?.changed;
-      if (!changed) toast("error", (e as Error).message);
+      if (!changed) toast("error", visibleText((e as Error).message));
       else if (
         await confirm({
           title: "Overwrite the file?",
-          message: `${(e as Error).message} Saving replaces it with what you have here. Cancel keeps your text in the editor, so you can compare or copy it first.`,
+          message: `${visibleText((e as Error).message)} Saving replaces it with what you have here. Cancel keeps your text in the editor, so you can compare or copy it first.`,
           confirmLabel: "Overwrite",
           destructive: true,
         })
@@ -618,8 +648,8 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
   const download = (p: string) => {
     const name = p.split("/").pop() || "download";
     call(() => downloadFromBackend(fs.download(p), name))
-      .then(() => toast("success", `Downloading ${name}`, { keep: false }))
-      .catch((e) => toast("error", (e as Error).message));
+      .then(() => toast("success", `Downloading ${visible(name)}`, { keep: false }))
+      .catch((e) => toast("error", visibleText((e as Error).message)));
   };
 
   const crumbs = path.split("/").filter(Boolean);
@@ -739,7 +769,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
                   onClick={() => load("/" + crumbs.slice(0, i + 1).join("/"))}
                   sx={{ fontFamily: MONO, fontSize: 13 }}
                 >
-                  {c}
+                  {visible(c)}
                 </Link>
               ))}
             </Breadcrumbs>
@@ -757,7 +787,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
           {fs.write && (
             <>
               <Tooltip title="Upload files here (or drop them on the list)">
-                <IconButton onClick={() => fileInput.current?.click()} disabled={!!uploading} aria-label="Upload files">
+                <IconButton onClick={() => fileInput.current?.click()} aria-label="Upload files">
                   <UploadFileOutlinedIcon fontSize="small" />
                 </IconButton>
               </Tooltip>
@@ -798,16 +828,21 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
         {fs.search && narrowToolbar && <Box sx={{ px: 1, py: 0.75, borderBottom: 1, borderColor: "divider" }}>{findField}</Box>}
         {uploading && (
           <Box sx={{ px: 1.5, py: 0.75, borderBottom: 1, borderColor: "divider" }}>
-            <Typography variant="body2" color="text.secondary" noWrap>
-              Uploading {uploading.name}
-              {uploading.total > 1 ? ` (${uploading.index}/${uploading.total})` : ""}… {Math.round(uploading.pct)}%
-            </Typography>
+            <Stack direction="row" alignItems="center" spacing={1}>
+              <Typography variant="body2" color="text.secondary" noWrap sx={{ flex: 1, minWidth: 0 }}>
+                Uploading {uploading.name}
+                {uploading.total > 1 ? ` (${uploading.index}/${uploading.total})` : ""}… {Math.round(uploading.pct)}%
+              </Typography>
+              <Button size="small" onClick={cancelUploads} sx={{ minHeight: 0, py: 0 }}>
+                Cancel
+              </Button>
+            </Stack>
             <LinearProgress variant="determinate" value={uploading.pct} sx={{ mt: 0.5 }} />
           </Box>
         )}
         {error && (
           <Alert severity="error" sx={{ m: 1 }}>
-            {error}
+            {visibleText(error)}
           </Alert>
         )}
         <Box
@@ -830,7 +865,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
             >
               <UploadFileOutlinedIcon color="primary" sx={{ fontSize: 36 }} />
               <Typography color="primary" sx={{ fontWeight: 600 }}>
-                Drop to upload to {path}
+                Drop to upload to {visible(path)}
               </Typography>
             </Stack>
           )}
@@ -846,7 +881,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
           ) : rows && rows.length === 0 ? (
             <Stack alignItems="center" spacing={1} sx={{ p: 3 }}>
               <Typography color="text.secondary">
-                {found ? `Nothing below ${found.path} has "${found.query}" in its name.` : `Nothing in this folder has "${find.trim()}" in its name.`}
+                {found ? `Nothing below ${visible(found.path)} has "${found.query}" in its name.` : `Nothing in this folder has "${find.trim()}" in its name.`}
                 {found?.timedOut ? " The search was stopped after 20 seconds, so it didn't get everywhere: try a subfolder." : ""}
                 {found?.skipped ? " Folders you can't read were skipped." : ""}
               </Typography>
@@ -864,7 +899,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
                   {found ? (
                     <>
                       {found.entries.length}
-                      {found.truncated ? "+" : ""} below {found.path} with "{found.query}" in the name
+                      {found.truncated ? "+" : ""} below {visible(found.path)} with "{found.query}" in the name
                       {found.truncated && !found.timedOut ? ` (the first ${found.entries.length})` : ""}
                       {found.timedOut ? ". Stopped after 20 seconds: try a subfolder for the rest" : ""}
                       {found.skipped ? ". Folders you can't read were skipped" : ""}
@@ -903,7 +938,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
                 </TableRow>
               </TableHead>
               <TableBody>
-                {rows?.map((e) => {
+                {rows?.slice(0, drawn).map((e) => {
                   const p = rowPath(e);
                   // A search result is shown with where it is, below the folder searched.
                   const label = found ? (found.path === "/" ? p.slice(1) : p.slice(found.path.length + 1)) : e.name;
@@ -941,7 +976,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
                               underline="hover"
                               color="inherit"
                               onClick={() => setPermissions({ path: p, mode: e.mode, owner: e.owner, isDir: e.type === "dir" })}
-                              aria-label={`Permissions of ${e.name}`}
+                              aria-label={`Permissions of ${visible(e.name)}`}
                               sx={{ fontFamily: MONO, fontSize: 12 }}
                             >
                               {e.mode}
@@ -959,7 +994,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
                           <Tooltip title={`Permissions: ${e.mode} · ${e.owner}`}>
                             <IconButton
                               onClick={() => setPermissions({ path: p, mode: e.mode, owner: e.owner, isDir: e.type === "dir" })}
-                              aria-label={`Permissions of ${e.name}`}
+                              aria-label={`Permissions of ${visible(e.name)}`}
                             >
                               <LockOutlinedIcon fontSize="small" />
                             </IconButton>
@@ -967,7 +1002,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
                         )}
                         {e.type === "file" && !e.unusable && (
                           <Tooltip title="Download">
-                            <IconButton onClick={() => download(p)} aria-label={`Download ${e.name}`}>
+                            <IconButton onClick={() => download(p)} aria-label={`Download ${visible(e.name)}`}>
                               <FileDownloadOutlinedIcon fontSize="small" />
                             </IconButton>
                           </Tooltip>
@@ -975,7 +1010,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
                         {fs.write && !found && !e.unusable && (
                           <Tooltip title={cannot?.delete ?? (e.type === "dir" ? "Delete folder" : "Delete")}>
                             <span>
-                              <IconButton onClick={() => void remove(e)} aria-label={`Delete ${e.name}`} disabled={!!cannot?.delete}>
+                              <IconButton onClick={() => void remove(e)} aria-label={`Delete ${visible(e.name)}`} disabled={!!cannot?.delete}>
                                 <DeleteOutlineIcon fontSize="small" />
                               </IconButton>
                             </span>
@@ -987,6 +1022,19 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
                 })}
               </TableBody>
             </Table>
+            {rows && (rows.length > drawn || (cutOff && !found)) && (
+              <Stack direction="row" alignItems="center" spacing={1} sx={{ px: 2, py: 1 }}>
+                <Typography variant="body2" color="text.secondary" sx={{ flex: 1 }}>
+                  {rows.length > drawn && `The first ${drawn.toLocaleString()} of ${rows.length.toLocaleString()} are shown. Type a part of the name above to find the others. `}
+                  {cutOff && !found && `Only the first ${(entries ?? []).length.toLocaleString()} entries were read: this folder has too many for Pierside to list.`}
+                </Typography>
+                {rows.length > drawn && (
+                  <Button size="small" onClick={() => setDrawn((n) => n + ROWS_STEP)}>
+                    Show more
+                  </Button>
+                )}
+              </Stack>
+            )}
             </>
           )}
         </Box>
@@ -1019,8 +1067,8 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
                 nothing new appears under the cursor: a tooltip opened that way stuck on screen. A narrow header
                 shows them as icons, then moves language, line endings, wrap and review into the ⋮ menu. */}
             <Stack direction="row" alignItems="center" spacing={1} sx={{ flex: 1, minWidth: 64 }}>
-              <Typography sx={{ fontFamily: MONO, fontSize: 13, minWidth: 0 }} noWrap title={selected}>
-                {selected.split("/").pop()}
+              <Typography sx={{ fontFamily: MONO, fontSize: 13, minWidth: 0 }} noWrap title={visible(selected)}>
+                {visible(selected.split("/").pop() ?? "")}
                 {dirty ? " •" : ""}
               </Typography>
               {preview && !preview.binary && !tinyHeader && (
@@ -1168,7 +1216,7 @@ export function FileBrowser({ fs, cannot, version = "", onEditing, emptyHint, st
             )}
             {previewError && (
               <Alert severity="error" sx={{ m: 1 }}>
-                {previewError}
+                {visibleText(previewError)}
               </Alert>
             )}
             {preview?.binary && (

@@ -14,14 +14,13 @@ container instead, as root.
 
 import asyncio
 import logging
-import shlex
 import time
 
 from app.services import fsbrowse, hostfs
 from app.services.docker_client import query_json
 from app.services.engines import engines
 from app.services.fsbrowse import FsError
-from app.services.helper import busy, lease, only_held_by
+from app.services.helper import busy, only_held_by
 
 log = logging.getLogger("pierside.hostdisk")
 
@@ -115,7 +114,7 @@ async def usual_places() -> list[dict]:
 # Lowest priorities and a time limit, with whatever of nice / ionice / timeout the system has.
 _DU = (
     'N=""; command -v nice >/dev/null 2>&1 && N="nice -n 19"; I=""; command -v ionice >/dev/null 2>&1 && I="ionice -c3"; '
-    'T=""; command -v timeout >/dev/null 2>&1 && T="timeout $2"; $T $N $I du -sxk -- "$1" 2>&1; echo "@@EXIT@@$?"'
+    + fsbrowse.with_timeout("$2") + '$T $N $I du -sxk -- "$1" 2>&1; echo "@@EXIT@@$?"'
 )
 
 
@@ -133,8 +132,7 @@ def _parse(text: str) -> tuple[int | None, bool, bool]:
 
 
 async def _du_ssh(path: str) -> str:
-    conn = await hostfs.tunnel()._connection()
-    proc = await conn.create_process(shlex.join(["sh", "-c", _DU, "sh", path, str(SIZE_SECONDS)]), encoding="utf-8", errors="replace")
+    proc = await hostfs._process(["sh", "-c", _DU, "sh", path, str(SIZE_SECONDS)], encoding="utf-8", errors="replace")
     _running.add(proc)
     try:
         out, _err = await asyncio.wait_for(proc.communicate(), SIZE_SECONDS + 15)
@@ -164,7 +162,12 @@ async def size(path: str) -> dict:
     async with _slots:
         if generation != _generation:
             raise FsError("Stopped", 409)
-        total, unreadable, timed_out = _parse(await _du_ssh(path))
+        said = await _du_ssh(path)
+        total, unreadable, timed_out = _parse(said)
+        if generation != _generation and (total is None or timed_out):
+            raise FsError("Stopped", 409)
+        if "@@EXIT@@" not in said:
+            raise FsError("The connection to the server was lost while measuring", 502)
         result = {"path": path, "bytes": total, "partial": unreadable or timed_out, "timedOut": timed_out, "via": "ssh", "needsConsent": False}
         if unreadable and not timed_out and generation == _generation:
             allowed = hostfs.consent()
@@ -185,9 +188,8 @@ async def _measure_in_helper(path: str, result: dict) -> None:
     """Measure `path` again as root in a read-only helper, into `result` (unless Docker can't help here)."""
     if await hostfs.docker_problem():
         return
-    cid, mounted = await hostfs._helper(path, False)
-    inner = fsbrowse.confine(hostfs.MOUNT, hostfs._inside(mounted, path))
-    async with lease(cid, "du"):  # the reaper would remove the helper under a long `du`
+    async with hostfs._helper(path, False, "du") as (cid, mounted):  # held as "du": cancel() may end it
+        inner = fsbrowse.confine(hostfs.MOUNT, hostfs._inside(mounted, path))
         _code, out, _err = await hostfs.bounded(fsbrowse.run_in(cid, ["sh", "-c", _DU, "sh", inner, str(SIZE_SECONDS)]), SIZE_SECONDS + 15, " (measuring in a helper)")
     total, unreadable, timed_out = _parse(out.decode("utf-8", "replace"))
     if total is not None:
@@ -201,8 +203,8 @@ async def cancel() -> None:
     for proc in list(_running):
         _stop(proc)
     # Measurements inside helpers end with their container; a helper that Server files is using
-    # meanwhile (a download) stays.
+    # meanwhile stays (every step there holds its helper, hostfs._helper).
     for key, (cid, _last) in list(hostfs._helpers.items()):
         if key[0] == engines.active_id and not key[2] and (not busy(cid) or only_held_by(cid, "du")):
-            hostfs._helpers.pop(key, None)
-            await hostfs._remove_bounded(cid)
+            hostfs._forget(key)
+            await hostfs._remove(cid)

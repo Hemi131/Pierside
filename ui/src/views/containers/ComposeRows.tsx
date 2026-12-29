@@ -163,7 +163,7 @@ export function OpenComposeButton({ compose, onAdded }: { compose: ComposeProjec
       openCompose({ project: { name, containers: 0, running: 0, services: [], ...entry }, engine, mode: "up", onDone: onAdded });
     } catch (e) {
       const msg = (e as Error).message;
-      const hint = explainComposeError([msg], { name: "", configFiles: [file], workingDir: file.replace(/[\\/][^\\/]*$/, ""), envFiles: [], options: {}, lastSeen: null, containers: 0, running: 0, services: [] }, engine === "ssh" ? "the server" : "this computer");
+      const hint = explainComposeError([msg], { configFiles: [file], workingDir: file.replace(/[\\/][^\\/]*$/, "") }, engine === "ssh" ? "the server" : "this computer");
       toast("error", hint ?? `Couldn't open ${file}: ${msg}`);
     } finally {
       setBusy(false);

@@ -96,12 +96,15 @@ class EngineHub:
         async with self._lock:
             if not self._tasks:
                 self._start()
-        q.put_nowait(self.engine)
-        if self.engine.get("ok"):
-            q.put_nowait({"type": "containers", "containers": self.containers})
-            if self.stats:
-                q.put_nowait(self._stats_msg())
+        for msg in self._current():
+            q.put_nowait(msg)
         return q
+
+    def _current(self) -> list[dict]:
+        """Everything a client needs to show the engine as it is now."""
+        if not self.engine.get("ok"):
+            return [self.engine]
+        return [self.engine, {"type": "containers", "containers": self.containers}, *([self._stats_msg()] if self.stats else [])]
 
     def remove_client(self, q: asyncio.Queue) -> None:
         self.clients.discard(q)
@@ -114,9 +117,12 @@ class EngineHub:
             try:
                 q.put_nowait(msg)
             except asyncio.QueueFull:
-                # Slow client: drop its backlog, it will get the next snapshot.
+                # Slow client: its backlog goes, and with it perhaps the last container list, which comes again
+                # only when something changes. So it gets everything as it is now.
                 while not q.empty():
                     q.get_nowait()
+                for now in self._current():
+                    q.put_nowait(now)
                 q.put_nowait(msg)
 
     # ---- lifecycle -----------------------------------------------------------
@@ -173,7 +179,10 @@ class EngineHub:
 
     # ---- engine events -------------------------------------------------------
     async def _events_loop(self) -> None:
+        from app.routers.engines import engine_answers  # late: routers depend on services
+
         backoff = 1.0
+        lost = False
         while True:
             try:
                 ver = await get_docker().version()
@@ -188,7 +197,8 @@ class EngineHub:
                 self.engine = {"type": "engine", "ok": True, "version": ver.get("Version"), "info": self.info, "engine": engines.active_meta()}
                 self.broadcast(self.engine)
                 self._dirty.set()
-                backoff = 1.0
+                engine_answers(lost)
+                backoff, lost = 1.0, False
                 async for ev in stream_json_lines("events"):
                     self._on_event(ev)
                 raise ConnectionError("event stream ended")
@@ -196,6 +206,7 @@ class EngineHub:
                 raise
             except Exception as e:
                 log.warning("events loop error: %s", e)
+                lost = True
                 err = engines.error or (engines.tunnel.last_error if engines.tunnel else None) or str(e) or type(e).__name__
                 self.engine = {"type": "engine", "ok": False, "error": err, "engine": engines.active_meta()}
                 self.broadcast(self.engine)
@@ -246,8 +257,8 @@ class EngineHub:
     def _alert(self, problem: dict) -> None:
         from app.services.watch import watch  # late: watch imports this module
 
-        # An engine watched in the background reports its own alerts, over its own connection.
-        if not watch.covers(engines.active_id):
+        # An engine watched in the background reports its own alerts, over its own connection, while that is open.
+        if not watch.hears(engines.active_id):
             watch.emit(engines.active_id, problem)
 
     async def _swarm_watch_loop(self) -> None:

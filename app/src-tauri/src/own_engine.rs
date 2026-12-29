@@ -145,6 +145,12 @@ fn listed() -> Result<Option<wsl::Distro>, String> {
     Ok(wsl::all_distros()?.into_iter().find(|d| d.name.eq_ignore_ascii_case(DISTRO)))
 }
 
+/// An installation that was cut off: WSL lists the distro as still installing, and Pierside never recorded that it finished
+/// (`write_installed`). Nothing has ever run in it.
+fn never_finished(d: &wsl::Distro, dir: &Path) -> bool {
+    d.installing && !installed_file(dir).exists()
+}
+
 /// What stands between this computer and WSL 2, read from WSL's own error (its code, which isn't
 /// translated; else its English words). Pierside never changes Windows itself except through
 /// Microsoft's own `wsl --install` on the user's click (`install_wsl`), and never restarts it.
@@ -246,7 +252,7 @@ pub fn offer() -> Option<Offer> {
             return Some(unavailable(&b.text, Some(&b)));
         }
     };
-    let installed = found.is_some();
+    let installed = found.is_some_and(|d| !never_finished(&d, &dir_hint()));
     if !installed && rf.is_none() {
         return Some(unavailable("This build of Pierside has no engine of its own (a development build: make.ps1 engine-rootfs, then app-dev).", None));
     }
@@ -305,7 +311,7 @@ pub fn dir_hint() -> PathBuf {
 }
 
 fn fail(title: &str, detail: String, hint: Option<&str>) -> Problem {
-    Problem { title: title.into(), detail, hint: hint.map(Into::into), installed: None, retry: false }
+    Problem { title: title.into(), detail, hint: hint.map(Into::into), installed: None, retry: false, undo: false }
 }
 
 /// A WSL failure: when only a change to Windows fixes it, say that (the start screen then offers
@@ -323,8 +329,21 @@ fn wsl_fail(title: &str, detail: String, hint: &str) -> Problem {
 pub fn ensure(report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool, keep: &dyn Fn()) -> Result<(), Problem> {
     let dir = dir_hint();
     let slow = "Setting up and starting Pierside's engine usually takes under a minute. A busy disk, or antivirus software scanning the engine's files, can slow it down.";
-    let there = listed().map_err(|e| wsl_fail("WSL doesn't answer", e, "Check that WSL works (wsl --status in a terminal), then try again."))?;
+    let mut there = listed().map_err(|e| wsl_fail("WSL doesn't answer", e, "Check that WSL works (wsl --status in a terminal), then try again."))?;
     let rf = rootfs();
+    if rf.is_some() && there.as_ref().is_some_and(|d| never_finished(d, &dir)) {
+        // WSL never ends such an installation, and doesn't start the distro. It refuses to remove it while an import really runs.
+        report(Step::new("Removing an engine installation that was cut off").slow(60, slow, false));
+        let out = run_wsl(&["--unregister", DISTRO], Duration::from_secs(180));
+        if !out.ok() {
+            return Err(fail(
+                "Pierside's engine is still being installed",
+                out.problem(),
+                Some("Another installation may be running: wait a minute, then try again. If it stays like this, restart the computer."),
+            ));
+        }
+        there = None;
+    }
     match (&there, &rf) {
         (None, None) => {
             return Err(fail(
@@ -353,6 +372,7 @@ pub fn ensure(report: &dyn Fn(Step), cancelled: &dyn Fn() -> bool, keep: &dyn Fn
         }
     }
     keep();
+    clean_settings(&dir);
     report(Step::new("Starting Pierside's engine").slow(30, slow, false));
     start()
 }
@@ -367,8 +387,8 @@ struct Failed {
 trait UpdateSteps {
     /// This app began to replace the engine's files and hasn't recorded that it finished.
     fn begun(&self) -> bool;
-    /// A whole new engine lies unpacked beside the installed one.
-    fn staged(&self) -> bool;
+    /// A whole new engine lies unpacked beside the installed one. Err: WSL didn't say.
+    fn staged(&self) -> Result<bool, Problem>;
     /// Download and unpack this build's engine beside the installed one.
     fn stage(&mut self) -> Result<(), Failed>;
     /// Put the unpacked one in place, and what it is on record.
@@ -385,7 +405,14 @@ fn update(u: &mut dyn UpdateSteps, mut current: Option<Installed>, rf: Option<&R
         return Ok(None);
     }
     let mut whole = !begun;
-    if u.staged() {
+    let staged = match u.staged() {
+        Ok(s) => s,
+        // Never "no" then: staging again would first delete the one that may be there, and use a shell
+        // that a half replaced engine may not have.
+        Err(p) if whole && !u.cancelled() => return Ok(Some(p.detail)),
+        Err(p) => return Err(p),
+    };
+    if staged {
         current = Some(u.finish()?);
         whole = true;
     } else if begun {
@@ -409,6 +436,16 @@ struct RealUpdate<'a> {
     keep: &'a dyn Fn(),
 }
 
+/// `test`'s answer. 1 is also WSL's when the staged busybox isn't there. None: no answer (a timeout, WSL's
+/// own failures, which are -1).
+fn says_staged(out: &Output) -> Option<bool> {
+    match out.code {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 fn not_updated(e: String) -> Problem {
     fail("Pierside's engine couldn't be updated", e, Some("Its containers, images and volumes are as they were. Try again; if it keeps failing, see Troubleshooting."))
 }
@@ -418,8 +455,9 @@ impl UpdateSteps for RealUpdate<'_> {
         begun_file(self.dir).exists()
     }
 
-    fn staged(&self) -> bool {
-        staged_run(&["test", "-f", "/var/lib/pierside-update/complete"], Duration::from_secs(60)).ok()
+    fn staged(&self) -> Result<bool, Problem> {
+        let out = staged_run(&["test", "-f", "/var/lib/pierside-update/complete"], Duration::from_secs(60));
+        says_staged(&out).ok_or_else(|| not_updated(out.problem()))
     }
 
     fn stage(&mut self) -> Result<(), Failed> {
@@ -566,6 +604,8 @@ pub fn download(url: &str, sha256: &str, dir: &Path, name: &str, text: &str, rep
                 report(at(got, r));
             }
         }
+        // The chunks after the last update above: the bar ends full.
+        report(at(got, rate.add(Instant::now(), got)));
         f.flush().map_err(|e| e.to_string())?;
         drop(f);
         let have = hex(&h.finalize());
@@ -691,11 +731,28 @@ pub fn hold_args() -> Vec<String> {
     ["-d", DISTRO, "-u", "root", "--exec", "sh", "-c", &wait].map(String::from).to_vec()
 }
 
-/// How long `stop_held` waits: the script's own 30 s and some. While Windows shuts down, a
+/// How long a stop may take: a little more than the script's own limit (pierside-engine.sh STOP_MAX;
+/// it waits for the longest stop time among the running containers). While Windows shuts down, a
 /// little more than dockerd gives its containers (--shutdown-timeout 15); Windows shows why it waits
 /// (sessionend.rs) and lets the user shut down anyway.
-const STOP_WAIT: Duration = Duration::from_secs(45);
+pub const STOP_WAIT: Duration = Duration::from_secs(330);
 const STOP_WAIT_SESSION_END: Duration = Duration::from_secs(20);
+
+/// The script's exit code when dockerd didn't stop in time and was killed: it is gone, but its containers
+/// didn't end cleanly.
+const KILLED: i32 = 7;
+
+/// Whether dockerd is gone after a `stop` that ended with this code. After a kill the user is told, on the
+/// next page (when Pierside is quitting, only the engine's log says it).
+fn stopped(code: Option<i32>) -> bool {
+    if code == Some(KILLED) {
+        crate::notices::add(
+            "warning",
+            "Pierside's engine had to be stopped the hard way: a container was still running after the time it asks for to stop, or after 5 minutes. Check the containers that hold data, such as databases. The engine's log: wsl -d pierside-engine cat /var/log/pierside-engine.log".into(),
+        );
+    }
+    matches!(code, Some(0 | KILLED))
+}
 
 /// Ask the holding session to stop dockerd. false: it is gone, or it didn't finish in time.
 pub fn stop_held(child: &mut std::process::Child) -> bool {
@@ -708,7 +765,7 @@ pub fn stop_held(child: &mut std::process::Child) -> bool {
     let asked = std::time::Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(s)) => return s.success(),
+            Ok(Some(s)) => return stopped(s.code()),
             Err(_) => return false,
             Ok(None) => {}
         }
@@ -727,8 +784,8 @@ pub fn stop() -> Result<(), String> {
     if !matches!(listed(), Ok(Some(d)) if d.running) {
         return Ok(());
     }
-    let out = script(&["stop"], Duration::from_secs(45));
-    if out.ok() {
+    let out = script(&["stop"], STOP_WAIT);
+    if stopped(out.code) {
         Ok(())
     } else {
         Err(out.problem())
@@ -798,6 +855,8 @@ pub fn remove() -> Result<(), String> {
     let _ = std::fs::remove_file(installed_file(&dir));
     let _ = std::fs::remove_file(begun_file(&dir));
     let _ = std::fs::remove_file(result_file());
+    let _ = std::fs::remove_file(trial_file(&dir));
+    let _ = std::fs::remove_file(dir.join("settings-checked"));
     let _ = std::fs::remove_file(dir.join("rootfs.tar.gz"));
     let _ = std::fs::remove_file(dir.join("rootfs.tar.gz.part"));
     let _ = std::fs::remove_dir_all(distro_dir(&dir));
@@ -814,6 +873,14 @@ pub fn remove() -> Result<(), String> {
 pub const LOCKED_KEYS: [&str; 10] =
     ["iptables", "ip6tables", "bridge", "bip", "fixed-cidr", "default-address-pools", "labels", "shutdown-timeout", "hosts", "pidfile"];
 
+/// Keys dockerd would take and Pierside then couldn't live with: no published port would answer, so not
+/// Pierside's own page either (userland-proxy, ip-forward: iptables is off here), or every stop would kill
+/// the containers (live-restore). Not flags: dockerd refuses a key given both ways, so an engine that has
+/// one saved wouldn't start any more. `clean_settings` takes them out of a file from before.
+const HARMFUL_KEYS: [&str; 4] = ["userland-proxy", "userland-proxy-path", "ip-forward", "live-restore"];
+/// Another folder: every container and image would seem gone. One saved before this was refused stays.
+const DATA_ROOT: &str = "data-root";
+
 /// dockerd's own log drivers. dockerd starts with any name and fails each container's start
 /// instead, so a name that isn't one of these or a plugin's (name:tag) is refused here.
 const LOG_DRIVERS: [&str; 12] =
@@ -826,6 +893,12 @@ pub fn check_settings(v: &serde_json::Value) -> Result<(), String> {
     if let Some(k) = obj.keys().find(|k| LOCKED_KEYS.contains(&k.as_str())) {
         let more = if k == "default-address-pools" { " Change the address pool instead." } else { "" };
         return Err(format!("\"{k}\" is set by Pierside itself (the engine's network rules and label depend on it) and can't be changed here.{more}"));
+    }
+    if let Some(k) = obj.keys().find(|k| HARMFUL_KEYS.contains(&k.as_str())) {
+        return Err(format!("\"{k}\" can't be changed on Pierside's engine: published ports, Pierside's own page among them, or a clean stop of the containers wouldn't work any more."));
+    }
+    if obj.contains_key(DATA_ROOT) {
+        return Err("\"data-root\" can't be changed here: all containers, images and volumes would seem gone. They are on the engine's own disk.".into());
     }
     let texts = |key: &str| -> Result<Vec<&str>, String> {
         match obj.get(key) {
@@ -1047,7 +1120,17 @@ fn start_error(detail: &str) -> String {
 /// daemon.json, keeping the one before for a revert. Used at dockerd's next start.
 pub fn save_settings(text: &str) -> Result<(), String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("That isn't valid JSON: {e}"))?;
-    check_settings(&v)?;
+    let before = script(&["config", "get"], Duration::from_secs(30));
+    if !before.ok() {
+        return Err(before.problem());
+    }
+    check_settings(&without_same_data_root(v, &before.stdout))?;
+    config_set(text)?;
+    begin_trial(&dir_hint(), &before.stdout, text);
+    Ok(())
+}
+
+fn config_set(text: &str) -> Result<(), String> {
     let body = format!("{}\n", text.trim());
     let out = script_with_stdin(&["config", "set"], Stdio::piped(), Some(body.as_bytes()))?;
     if out.ok() {
@@ -1055,6 +1138,114 @@ pub fn save_settings(text: &str) -> Result<(), String> {
     } else {
         Err(dockerd_says(&out.problem()))
     }
+}
+
+/// The settings to check: a `data-root` that is there already may stay as it is.
+fn without_same_data_root(mut v: serde_json::Value, before: &str) -> serde_json::Value {
+    let old = serde_json::from_str::<serde_json::Value>(before).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        if o.get(DATA_ROOT).is_some_and(|d| Some(d) == old.get(DATA_ROOT)) {
+            o.remove(DATA_ROOT);
+        }
+    }
+    v
+}
+
+// A change of the settings is on trial until Pierside has opened with it: dockerd may run and Pierside
+// still not work. Meanwhile the settings that worked last are in this file, and the start screen offers
+// them when a start fails, also after the app was closed.
+
+fn trial_file(dir: &Path) -> PathBuf {
+    dir.join("settings-before.json")
+}
+
+/// The first of several changes counts: the ones between never worked.
+fn begin_trial(dir: &Path, before: &str, now: &str) {
+    if before.trim() != now.trim() && !trial_file(dir).exists() {
+        let _ = std::fs::write(trial_file(dir), before);
+    }
+}
+
+pub fn on_trial() -> bool {
+    trial_file(&dir_hint()).exists()
+}
+
+/// Pierside opened on its engine: the settings are good.
+pub fn trial_passed() {
+    let _ = std::fs::remove_file(trial_file(&dir_hint()));
+}
+
+/// The settings that worked last go back in (dockerd isn't running).
+fn put_back() -> Result<(), String> {
+    let kept = std::fs::read_to_string(trial_file(&dir_hint())).ok();
+    let done = kept.is_some_and(|t| config_set(harmless(&t).as_ref().map_or(&t, |(h, _)| h)).is_ok());
+    if !done {
+        let out = script(&["config", "revert"], Duration::from_secs(30));
+        if !out.ok() {
+            return Err(dockerd_says(&out.problem()));
+        }
+    }
+    trial_passed();
+    Ok(())
+}
+
+/// The start screen's "Put the earlier settings back". None: the app is ending.
+pub fn undo_settings(report: &dyn Fn(&str), ending: &dyn Fn() -> bool) -> Option<Outcome> {
+    undo(&mut RealRestart { report, ending })
+}
+
+fn undo(r: &mut dyn RestartSteps) -> Option<Outcome> {
+    r.report("Stopping Pierside's engine");
+    let stopped = r.stop();
+    if r.ending() {
+        return None;
+    }
+    if let Err(error) = stopped {
+        return Some(Outcome::Failed { error });
+    }
+    r.report("Putting the earlier settings back");
+    let back = r.put_back();
+    if r.ending() {
+        return None;
+    }
+    if let Err(error) = back {
+        return Some(Outcome::Failed { error });
+    }
+    Some(match started(r)? {
+        Ok(()) => Outcome::Undone,
+        Err(p) => Outcome::Failed { error: start_error(&p.detail) },
+    })
+}
+
+/// The settings without HARMFUL_KEYS, and which were in them. None: nothing to take out.
+fn harmless(text: &str) -> Option<(String, Vec<&'static str>)> {
+    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let o = v.as_object_mut()?;
+    let had: Vec<&str> = HARMFUL_KEYS.into_iter().filter(|k| o.remove(*k).is_some()).collect();
+    if had.is_empty() { None } else { Some((serde_json::to_string_pretty(&v).ok()?, had)) }
+}
+
+/// Once per engine, before dockerd starts: a file saved by a version that took HARMFUL_KEYS.
+fn clean_settings(dir: &Path) {
+    let done = dir.join("settings-checked");
+    if done.exists() {
+        return;
+    }
+    let got = script(&["config", "get"], Duration::from_secs(30));
+    if !got.ok() {
+        return;
+    }
+    if let Some((text, had)) = harmless(&got.stdout) {
+        // It may run with them already (the app was closed, the distro still held by something).
+        if stop().is_err() || config_set(&text).is_err() {
+            return;
+        }
+        crate::notices::add(
+            "warning",
+            format!("Pierside took {} out of its engine's Docker settings: with it, Pierside's own page or a clean stop of the containers doesn't work.", had.iter().map(|k| format!("\"{k}\"")).collect::<Vec<_>>().join(", ")),
+        );
+    }
+    let _ = std::fs::write(done, "");
 }
 
 /// Another address pool is allowed only while dockerd runs and has no networks of its own: their
@@ -1081,6 +1272,8 @@ pub fn check_pool_change(pool: &str) -> Result<(), String> {
 pub enum Outcome {
     /// The new settings are in use (pool: the new address pool, when it changed).
     Applied { pool: Option<String> },
+    /// The user put the earlier settings back on the start screen.
+    Undone,
     /// dockerd didn't start with them: the earlier settings (and pool) are back.
     Reverted { error: String },
     /// The engine didn't start, with the new settings or the earlier ones.
@@ -1111,35 +1304,108 @@ pub fn take_result() -> Option<Outcome> {
     serde_json::from_slice(&b).ok()
 }
 
-/// dockerd again with the saved settings (and the new pool): its containers stop cleanly and come
-/// back by their restart policies. If it doesn't start, the settings before go back in.
-pub fn restart_with(pool: Option<&str>, report: &dyn Fn(&str)) -> Outcome {
-    const SHORT: Duration = Duration::from_secs(30);
-    let old_pool = status().pool;
-    report("Stopping Pierside's engine");
-    if let Err(e) = stop() {
-        return Outcome::Failed { error: e };
+/// What a restart with other settings does, apart from deciding (a stand-in in the tests).
+trait RestartSteps {
+    fn report(&self, text: &str);
+    fn stop(&mut self) -> Result<(), String>;
+    fn start(&mut self) -> Result<(), Problem>;
+    fn set_pool(&mut self, pool: &str) -> Result<(), String>;
+    /// The settings that worked last go back in.
+    fn put_back(&mut self) -> Result<(), String>;
+    /// The app is quitting, or Windows ends the session: `quit` stops the engine beside this. A stop that
+    /// comes from there isn't dockerd's refusal, and what is started now dies with the distro.
+    fn ending(&self) -> bool;
+}
+
+struct RealRestart<'a> {
+    report: &'a dyn Fn(&str),
+    ending: &'a dyn Fn() -> bool,
+}
+
+impl RestartSteps for RealRestart<'_> {
+    fn report(&self, text: &str) {
+        (self.report)(text)
     }
-    if let Some(p) = pool {
-        let out = script(&["set-pool", p], SHORT);
-        if !out.ok() {
-            let _ = start();
-            return Outcome::Failed { error: dockerd_says(&out.problem()) };
+
+    fn stop(&mut self) -> Result<(), String> {
+        stop()
+    }
+
+    fn start(&mut self) -> Result<(), Problem> {
+        start()
+    }
+
+    fn set_pool(&mut self, pool: &str) -> Result<(), String> {
+        let out = script(&["set-pool", pool], Duration::from_secs(30));
+        if out.ok() {
+            Ok(())
+        } else {
+            Err(out.problem())
         }
     }
-    report("Starting Pierside's engine with the new settings");
-    let Err(p) = start() else {
-        return Outcome::Applied { pool: pool.map(String::from) };
-    };
-    report("Putting the earlier settings back");
-    let _ = stop();
-    let _ = script(&["config", "revert"], SHORT);
-    if let (Some(_), Some(old)) = (pool, &old_pool) {
-        let _ = script(&["set-pool", old], SHORT);
+
+    fn put_back(&mut self) -> Result<(), String> {
+        put_back()
     }
-    match start() {
-        Ok(()) => Outcome::Reverted { error: start_error(&p.detail) },
-        Err(p2) => Outcome::Failed { error: start_error(&p2.detail) },
+
+    fn ending(&self) -> bool {
+        (self.ending)()
+    }
+}
+
+/// A start. None: the app began to end meanwhile, and nothing of the engine is left running.
+fn started(r: &mut dyn RestartSteps) -> Option<Result<(), Problem>> {
+    let done = r.start();
+    if !r.ending() {
+        return Some(done);
+    }
+    if done.is_ok() {
+        let _ = r.stop(); // it came up after `quit` had stopped it
+    }
+    None
+}
+
+/// dockerd again with the saved settings (and the new pool): its containers stop cleanly and come
+/// back by their restart policies. If it doesn't start, the settings before go back in. None: the app is
+/// ending; the settings stay on trial for its next start.
+pub fn restart_with(pool: Option<&str>, report: &dyn Fn(&str), ending: &dyn Fn() -> bool) -> Option<Outcome> {
+    let old_pool = pool.and_then(|_| status().pool);
+    restart(&mut RealRestart { report, ending }, pool, old_pool.as_deref())
+}
+
+fn restart(r: &mut dyn RestartSteps, pool: Option<&str>, old_pool: Option<&str>) -> Option<Outcome> {
+    r.report("Stopping Pierside's engine");
+    let stopped = r.stop();
+    if r.ending() {
+        return None;
+    }
+    if let Err(error) = stopped {
+        return Some(Outcome::Failed { error });
+    }
+    if let Some(p) = pool {
+        if let Err(e) = r.set_pool(p) {
+            started(r)?.ok();
+            return Some(Outcome::Failed { error: dockerd_says(&e) });
+        }
+    }
+    r.report("Starting Pierside's engine with the new settings");
+    let Err(p) = started(r)? else {
+        return Some(Outcome::Applied { pool: pool.map(String::from) });
+    };
+    r.report("Putting the earlier settings back");
+    let _ = r.stop();
+    // From here on the end of the app changes only whether it starts again: dockerd did refuse them.
+    let _ = r.put_back();
+    if let (Some(_), Some(old)) = (pool, old_pool) {
+        let _ = r.set_pool(old);
+    }
+    let reverted = Outcome::Reverted { error: start_error(&p.detail) };
+    if r.ending() {
+        return Some(reverted);
+    }
+    match started(r) {
+        Some(Err(p2)) => Some(Outcome::Failed { error: start_error(&p2.detail) }),
+        _ => Some(reverted),
     }
 }
 
@@ -1412,7 +1678,9 @@ pub fn pick_pool(routes: &[(Ipv4Addr, Ipv4Addr)]) -> &'static str {
 }
 
 /// A pool the user typed: `a.b.0.0/16` (what the engine's rules handle) in a private range, and no
-/// route of this computer overlapping it (else containers couldn't reach that network).
+/// route of this computer overlapping it (else containers couldn't reach that network). Not in
+/// 172.16/12 (see POOLS): Windows' routes show neither where WSL's network will be after the next boot
+/// nor the bridge of another distro's Docker, in the same network namespace.
 pub fn check_pool(pool: &str, routes: &[(Ipv4Addr, Ipv4Addr)]) -> Result<(), String> {
     let o = pool
         .strip_suffix("/16")
@@ -1420,9 +1688,11 @@ pub fn check_pool(pool: &str, routes: &[(Ipv4Addr, Ipv4Addr)]) -> Result<(), Str
         .map(|a| a.octets())
         .filter(|o| o[2] == 0 && o[3] == 0)
         .ok_or(format!("\"{pool}\" isn't an address pool like 10.213.0.0/16 (a /16 whose last two numbers are 0)."))?;
-    let private = o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168);
-    if !private {
-        return Err("Use a private range: 10.x.0.0/16, 172.16.0.0/16 to 172.31.0.0/16, or 192.168.0.0/16.".into());
+    if o[0] == 172 && (16..=31).contains(&o[1]) {
+        return Err(format!("{pool} is in the range WSL and other Docker engines take their networks from, which changes when Windows restarts. Use 10.x.0.0/16, for example 10.213.0.0/16."));
+    }
+    if o[0] != 10 && !(o[0] == 192 && o[1] == 168) {
+        return Err("Use a private range: 10.x.0.0/16 or 192.168.0.0/16.".into());
     }
     if let Some((n, m)) = overlapping(pool, &relevant_routes(routes)) {
         return Err(format!(
@@ -1437,6 +1707,18 @@ pub fn check_pool(pool: &str, routes: &[(Ipv4Addr, Ipv4Addr)]) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_installation_that_never_finished_is_removed() {
+        let dir = std::env::temp_dir().join(format!("pierside-half-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = |installing, running| wsl::Distro { name: DISTRO.into(), running, installing };
+        assert!(never_finished(&d(true, false), &dir));
+        assert!(!never_finished(&d(false, false), &dir) && !never_finished(&d(false, true), &dir), "it runs or ran, only the record is gone");
+        std::fs::write(installed_file(&dir), "not json").unwrap();
+        assert!(!never_finished(&d(true, false), &dir), "a finished one was recorded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reads_what_blocks_wsl() {
@@ -1519,6 +1801,16 @@ Trvalé trasy:
             let e = ok(&format!(r#"{{"{k}": 1}}"#)).unwrap_err();
             assert!(e.contains("set by Pierside itself"), "{k}: {e}");
         }
+        for k in HARMFUL_KEYS {
+            assert!(ok(&format!(r#"{{"{k}": true}}"#)).unwrap_err().contains("can't be changed on Pierside's engine"), "{k}");
+        }
+        assert!(ok(r#"{"data-root": "/x"}"#).unwrap_err().contains("would seem gone"));
+        let v = |s: &str| serde_json::from_str(s).unwrap();
+        let (set, other) = (r#"{"data-root": "/x", "debug": true}"#, r#"{"data-root": "/y"}"#);
+        assert!(check_settings(&without_same_data_root(v(set), r#"{"data-root": "/x"}"#)).is_ok(), "saved before it was refused");
+        for before in [other, "{}", ""] {
+            assert!(check_settings(&without_same_data_root(v(set), before)).is_err());
+        }
         assert!(ok(r#"{"default-address-pools": []}"#).unwrap_err().contains("address pool instead"));
         assert!(ok("[]").unwrap_err().contains("JSON object"));
         assert!(ok(r#"{"registry-mirrors": "https://x"}"#).unwrap_err().contains("must be a list"));
@@ -1536,6 +1828,41 @@ Trvalé trasy:
         // A driver picked after the sizes were set, and a value dockerd only refuses at each container's start.
         assert!(ok(r#"{"log-driver": "journald", "log-opts": {"max-size": "10m"}}"#).unwrap_err().contains("has no option \"max-size\""));
         assert!(ok(r#"{"log-opts": {"max-size": "10 MB x"}}"#).unwrap_err().contains("isn't a size"));
+    }
+
+    #[test]
+    fn harmful_settings_are_taken_out() {
+        let (text, had) = harmless(r#"{"live-restore": true, "debug": true, "userland-proxy": false, "data-root": "/x"}"#).unwrap();
+        assert_eq!(had, ["userland-proxy", "live-restore"]);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), serde_json::json!({"debug": true, "data-root": "/x"}));
+        assert!(harmless(r#"{"debug": true}"#).is_none() && harmless("{}").is_none() && harmless("not json").is_none());
+    }
+
+    #[test]
+    fn a_trial_keeps_what_worked_last() {
+        let dir = std::env::temp_dir().join(format!("pierside-trial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kept = || std::fs::read_to_string(trial_file(&dir)).ok();
+        begin_trial(&dir, "{}\n", "{}");
+        assert_eq!(kept(), None, "nothing changed");
+        begin_trial(&dir, "{\"a\": 1}", "{\"a\": 2}");
+        begin_trial(&dir, "{\"a\": 2}", "{\"a\": 3}");
+        assert_eq!(kept().as_deref(), Some("{\"a\": 1}"), "not the one that was never tried");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_killed_engine_has_stopped_and_is_told() {
+        let _alone = crate::notices::TESTING.lock().unwrap();
+        let told = || crate::notices::take().iter().any(|n| n.text.contains("the hard way"));
+        assert!(stopped(Some(0)) && !told());
+        assert!(stopped(Some(KILLED)) && told());
+        assert!(!stopped(Some(1)) && !stopped(None) && !told());
+        // The script and the app agree on the code and on who waits longer.
+        let sh = include_str!("../../engine/pierside-engine.sh");
+        assert!(sh.contains(&format!("return {KILLED}\n")));
+        let max: u64 = sh.lines().find_map(|l| l.strip_prefix("STOP_MAX=")).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!(STOP_WAIT.as_secs() >= max + 15);
     }
 
     /// Each line was tried with dockerd 29.10.2 (`docker run --log-driver … --log-opt …`): `yes` ran.
@@ -1576,7 +1903,9 @@ Trvalé trasy:
         let r = |n: &str, m: &str| (n.parse().unwrap(), m.parse().unwrap());
         let routes = [r("0.0.0.0", "0.0.0.0"), r("192.168.1.0", "255.255.255.0"), r("10.8.0.0", "255.255.0.0")];
         assert!(check_pool("10.77.0.0/16", &routes).is_ok());
-        assert!(check_pool("172.20.0.0/16", &routes).is_ok());
+        for wsl in ["172.16.0.0/16", "172.20.0.0/16", "172.31.0.0/16"] {
+            assert!(check_pool(wsl, &routes).unwrap_err().contains("WSL"), "{wsl}");
+        }
         let e = check_pool("192.168.0.0/16", &routes).unwrap_err();
         assert!(e.contains("192.168.1.0/24"), "{e}");
         assert!(check_pool("10.8.0.0/16", &routes).unwrap_err().contains("10.8.0.0/16"));
@@ -1762,7 +2091,7 @@ Trvalé trasy:
             save_settings("{\"registry-mirrors\": [\"https://mirror.gcr.io\"]}").unwrap();
             let steps = std::cell::RefCell::new(Vec::<String>::new());
             let report = |t: &str| steps.borrow_mut().push(t.to_string());
-            assert_eq!(restart_with(None, &report), Outcome::Applied { pool: None });
+            assert_eq!(restart_with(None, &report, &|| false), Some(Outcome::Applied { pool: None }));
             println!("steps {:?}", steps.borrow());
             let mirrors = || docker(&["info", "--format", "{{json .RegistryConfig.Mirrors}}"]).stdout;
             assert!(mirrors().contains("mirror.gcr.io"), "{}", mirrors());
@@ -1778,7 +2107,7 @@ Trvalé trasy:
 
             // dockerd's check lets an unknown storage driver through; its start doesn't: put back.
             save_settings("{\"storage-driver\": \"nope\"}").unwrap();
-            let o = restart_with(None, &|_| {});
+            let o = restart_with(None, &|_| {}, &|| false).unwrap();
             println!("{o:?}");
             assert!(matches!(o, Outcome::Reverted { .. }), "{o:?}");
             assert!(mirrors().contains("mirror.gcr.io"), "the earlier settings are back");
@@ -1792,7 +2121,7 @@ Trvalé trasy:
             assert!(docker(&["network", "rm", "n1"]).ok());
             check_pool_change(other).unwrap();
             save_settings(&settings().unwrap().daemon_text).unwrap();
-            assert_eq!(restart_with(Some(other), &|_| {}), Outcome::Applied { pool: Some(other.into()) });
+            assert_eq!(restart_with(Some(other), &|_| {}, &|| false), Some(Outcome::Applied { pool: Some(other.into()) }));
             assert_eq!(status().pool.as_deref(), Some(other));
             let prefix = other.trim_end_matches(".0.0/16");
             let addrs = sh("ip -4 -o addr show dev pierside0").stdout;
@@ -1813,7 +2142,7 @@ Trvalé trasy:
 
             // Reset.
             save_settings("{}").unwrap();
-            assert_eq!(restart_with(None, &|_| {}), Outcome::Applied { pool: None });
+            assert_eq!(restart_with(None, &|_| {}, &|| false), Some(Outcome::Applied { pool: None }));
             assert_eq!(status().config_custom, Some(false));
             assert_eq!(mirrors().trim(), "[]");
         }));
@@ -1979,6 +2308,16 @@ Trvalé trasy:
             assert!(b.ok(), "{}", b.problem());
             assert_eq!(dk(&["run", "--rm", "pipe-t:1", "cat", "/built"]).stdout.trim(), "built");
 
+            // Folders of Windows, in run and in Compose.
+            std::fs::create_dir_all(project.join("data")).unwrap();
+            std::fs::write(project.join("data").join("f"), "from windows").unwrap();
+            let m = dk(&["run", "--rm", "-v", &format!(r"{p}\data:/d:ro"), "alpine:3.25", "cat", "/d/f"]);
+            assert_eq!(m.stdout.trim(), "from windows", "{}", m.problem());
+            std::fs::write(project.join("compose.yaml"), "services:\n  s:\n    image: alpine:3.25\n    command: cat /d/f\n    volumes: [./data:/d]\n").unwrap();
+            let m = dk(&["compose", "--project-directory", &p, "-p", "pipe-t", "run", "--rm", "s"]);
+            assert_eq!(m.stdout.trim(), "from windows", "{}", m.problem());
+            assert!(dk(&["compose", "--project-directory", &p, "-p", "pipe-t", "down"]).ok());
+
             // Who may open the pipe.
             let acl = pipe_dacl();
             println!("pipe DACL: {acl}");
@@ -2089,10 +2428,81 @@ Trvalé trasy:
     }
 
     /// An engine whose update can fail at each step; `did` is what `update` made of it.
+    /// A restart with new settings; `ends_at`: the app begins to end during that step, which then fails as
+    /// steps do when `quit` stops the engine beside them (a start may come through all the same).
+    #[derive(Default)]
+    struct Restart {
+        ends_at: Option<usize>,
+        comes_up: bool,
+        refused: usize, // so many starts fail by themselves
+        did: Vec<String>,
+    }
+
+    impl Restart {
+        fn step(&mut self, what: &str) -> Result<(), String> {
+            self.did.push(what.into());
+            if self.ends_at == Some(self.did.len()) && !(what == "start" && self.comes_up) { Err("ended".into()) } else { Ok(()) }
+        }
+    }
+
+    impl RestartSteps for Restart {
+        fn report(&self, _: &str) {}
+        fn stop(&mut self) -> Result<(), String> {
+            self.step("stop")
+        }
+        fn start(&mut self) -> Result<(), Problem> {
+            self.step("start").map_err(|e| fail("no", e, None))?;
+            if self.refused > 0 {
+                self.refused -= 1;
+                return Err(fail("no", "failed to start daemon: bad key".into(), None));
+            }
+            Ok(())
+        }
+        fn set_pool(&mut self, pool: &str) -> Result<(), String> {
+            self.step(&format!("pool {pool}"))
+        }
+        fn put_back(&mut self) -> Result<(), String> {
+            self.step("put back")
+        }
+        fn ending(&self) -> bool {
+            self.ends_at.is_some_and(|n| self.did.len() >= n)
+        }
+    }
+
+    #[test]
+    fn quitting_while_settings_are_applied() {
+        let run = |ends_at, comes_up, refused| {
+            let mut r = Restart { ends_at, comes_up, refused, ..Default::default() };
+            let o = restart(&mut r, Some("new"), Some("old"));
+            (o, r.did.join(", "))
+        };
+        let reverted = || Some(Outcome::Reverted { error: "dockerd didn't start: bad key".into() });
+        assert_eq!(run(None, false, 0), (Some(Outcome::Applied { pool: Some("new".into()) }), "stop, pool new, start".into()));
+        assert_eq!(run(None, false, 1), (reverted(), "stop, pool new, start, stop, put back, pool old, start".into()));
+        // Quit's own stop isn't a refusal: nothing goes back, nothing is started, nothing is told.
+        assert_eq!(run(Some(1), false, 0), (None, "stop".into()));
+        assert_eq!(run(Some(3), false, 0), (None, "stop, pool new, start".into()));
+        // It came up all the same: stopped cleanly, or its containers die with the distro.
+        assert_eq!(run(Some(3), true, 0), (None, "stop, pool new, start, stop".into()));
+        // dockerd refused them before the app was ended: the earlier ones go back, without a start.
+        assert_eq!(run(Some(4), false, 1), (reverted(), "stop, pool new, start, stop, put back, pool old".into()));
+        assert_eq!(run(Some(7), true, 1), (reverted(), "stop, pool new, start, stop, put back, pool old, start, stop".into()));
+
+        let undone = |ends_at, comes_up| {
+            let mut r = Restart { ends_at, comes_up, ..Default::default() };
+            (undo(&mut r), r.did.join(", "))
+        };
+        assert_eq!(undone(None, false), (Some(Outcome::Undone), "stop, put back, start".into()));
+        assert_eq!(undone(Some(1), false), (None, "stop".into()));
+        assert_eq!(undone(Some(2), false), (None, "stop, put back".into()));
+        assert_eq!(undone(Some(3), true), (None, "stop, put back, start, stop".into()));
+    }
+
     #[derive(Default)]
     struct Fake {
         begun: bool,
         staged: Option<&'static str>,
+        no_answer: bool,
         stage_fails: Option<bool>, // Some(the old engine is still whole)
         finish_fails: bool,
         cancelled: bool,
@@ -2103,8 +2513,11 @@ Trvalé trasy:
         fn begun(&self) -> bool {
             self.begun
         }
-        fn staged(&self) -> bool {
-            self.staged.is_some()
+        fn staged(&self) -> Result<bool, Problem> {
+            if self.no_answer {
+                return Err(fail("no", "wsl".into(), None));
+            }
+            Ok(self.staged.is_some())
         }
         fn stage(&mut self) -> Result<(), Failed> {
             self.did.push("stage");
@@ -2151,6 +2564,12 @@ Trvalé trasy:
         assert_eq!(run(Fake { stage_fails: Some(true), begun: true, ..f() }, Some("old"), Some(&rf)), (Err("offline".into()), vec!["stage"]));
         assert_eq!(run(Fake { stage_fails: Some(false), ..f() }, Some("old"), Some(&rf)), (Err("offline".into()), vec!["stage"]));
         assert_eq!(run(Fake { stage_fails: Some(true), cancelled: true, ..f() }, Some("old"), Some(&rf)), (Err("offline".into()), vec!["stage"]));
+        // WSL doesn't say whether one is staged: nothing is deleted. A whole engine is used, a half one never.
+        assert_eq!(run(Fake { no_answer: true, ..f() }, Some("old"), Some(&rf)), (Ok(Some("wsl".into())), vec![]));
+        assert_eq!(run(Fake { no_answer: true, begun: true, staged: Some("new"), ..f() }, Some("old"), Some(&rf)), (Err("wsl".into()), vec![]));
+        assert_eq!(run(Fake { no_answer: true, cancelled: true, ..f() }, Some("old"), Some(&rf)), (Err("wsl".into()), vec![]));
+        let o = |code| Output { code, stdout: String::new(), stderr: String::new() };
+        assert_eq!([Some(0), Some(1), Some(-1), Some(127), None].map(|c| says_staged(&o(c))), [Some(true), Some(false), None, None, None]);
         assert_eq!(run(Fake { finish_fails: true, begun: true, staged: Some("new"), ..f() }, Some("old"), Some(&rf)), (Err("copy".into()), vec!["finish"]));
     }
 
@@ -2214,6 +2633,35 @@ Trvalé trasy:
         if let Err(e) = result {
             std::panic::resume_unwind(e);
         }
+    }
+
+    /// The last chunks come within 250 ms of an update; the bar must still end full.
+    #[test]
+    fn a_download_ends_with_a_full_bar() {
+        use std::io::Read;
+        let body = vec![7u8; 3_000_000];
+        let sha = hex(&Sha256::digest(&body));
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/rootfs.tar.gz", server.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut c, _) = server.accept().unwrap();
+            let _ = c.read(&mut [0u8; 4096]);
+            c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).unwrap();
+            for part in body.chunks(1_000_000) {
+                c.write_all(part).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("pierside-full-bar-test-{}", std::process::id()));
+        let steps = std::cell::RefCell::new(Vec::<Step>::new());
+        let r = download(&url, &sha, &dir, "rootfs.tar.gz", "Downloading", &|s| steps.borrow_mut().push(s), &|| false);
+        served.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        r.unwrap();
+        let steps = steps.into_inner();
+        assert_eq!(steps[0].fraction, Some(0.0));
+        let last = steps.last().unwrap();
+        assert_eq!((last.fraction, last.detail.as_deref()), (Some(1.0), Some("3 of 3 MB")));
     }
 
     /// Live, network: a real HTTPS download (rustls, a redirect) with a wrong checksum is refused and

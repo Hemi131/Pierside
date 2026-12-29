@@ -28,6 +28,7 @@ import { clipboardKeyHandler } from "../logs/clipboardKeys";
 import { terminalKeyHandler } from "./terminalKeys";
 import { PromptTracker } from "./promptTracker";
 import { useFeedback } from "../Feedback";
+import { useOscLinks } from "./useOscLinks";
 import { CommandPalette } from "./CommandPalette";
 import type { ShellTarget } from "../../api/commands";
 import { getSnapshot, listSnapshots, pendingChanges, snapshotSize, type SnapshotInfo } from "../../api/snapshots";
@@ -99,6 +100,7 @@ export function ShellView({
   // Types a palette command into the shell (set up with the terminal below).
   const typeCommand = useRef<(command: string, run: boolean) => void>(() => undefined);
 
+  const oscLinks = useOscLinks();
   // Terminal instance (once).
   useEffect(() => {
     const t = new Terminal({
@@ -106,6 +108,7 @@ export function ShellView({
       fontSize: 13,
       cursorBlink: true,
       allowProposedApi: true,
+      linkHandler: oscLinks,
       scrollback: 5000,
       theme: xtermTheme(theme, theme.palette.mode === "dark" ? "#15191e" : "#ffffff"),
     });

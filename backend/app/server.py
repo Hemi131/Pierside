@@ -54,4 +54,5 @@ async def main() -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    logging.getLogger("asyncssh").setLevel(logging.WARNING)  # at INFO it logs every command, build arguments included
     asyncio.run(main())

@@ -97,6 +97,10 @@ Give Pierside a key of its own (for example `ssh-keygen -t ed25519 -f ~/.ssh/pie
 
 Two-factor logins (a code asked at every SSH login) aren't supported: Pierside reconnects on its own and couldn't answer them.
 
+## When the connection is lost
+
+After a network drop, a VPN change or sleep, Pierside notices within about 25 seconds that the server is gone, says so, and connects again by itself as soon as it can be reached. The same goes for a server that is off when Pierside starts. A shell you had open in a container is ended then, with what ran in it.
+
 ## Signed out
 
 An SSH engine is **Signed out** when Pierside has nothing to log in with (a password or passphrase that wasn't remembered, after a restart; an engine [imported](install.md#move-your-settings) without its key or password) or when the server refused what Pierside had (for example after the password was changed on the server). Pierside then doesn't try to log in at all until you sign in: servers that block an address after a few failed logins would otherwise lock you out, as Pierside connects from several places at once.

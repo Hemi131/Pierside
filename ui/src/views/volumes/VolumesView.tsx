@@ -231,8 +231,9 @@ export function VolumesView() {
     });
     if (!ok) return;
     try {
-      const r = await api.post<{ deleted: string[]; spaceReclaimed: number }>(`/volumes/prune?all=true&extension=${showExtension}`);
-      toast("success", `${r.deleted.length} volume${r.deleted.length === 1 ? "" : "s"} deleted, ${formatBytes(r.spaceReclaimed)} reclaimed`);
+      const r = await api.post<{ deleted: string[]; kept: string[]; spaceReclaimed: number }>(`/volumes/prune?all=true&extension=${showExtension}`);
+      const kept = r.kept.length ? `. ${r.kept.length} couldn't be deleted, probably because ${r.kept.length === 1 ? "it is" : "they are"} in use: ${r.kept.slice(0, 5).join(", ")}${r.kept.length > 5 ? ", …" : ""}` : "";
+      toast(r.kept.length ? "warning" : "success", `${r.deleted.length} volume${r.deleted.length === 1 ? "" : "s"} deleted, ${formatBytes(r.spaceReclaimed)} reclaimed${kept}`);
     } catch (e) {
       toast("error", (e as Error).message);
     }
@@ -293,7 +294,7 @@ export function VolumesView() {
                   color="error"
                   startIcon={<DeleteOutlineIcon />}
                   disabled={selectedInUse.length > 0}
-                  onClick={() => void remove([...selected]).then(() => setSelected(new Set()))}
+                  onClick={() => void remove([...selected]).then((ok) => ok && setSelected(new Set()))}
                 >
                   Delete
                 </Button>

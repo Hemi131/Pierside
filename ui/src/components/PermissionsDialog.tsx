@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, TextField, Typography } from "@mui/material";
 import { MONO } from "../theme";
+import { visible } from "../utils/visible";
 
 /** "-rwxr-sr-t" (ls style) -> "3755"-like octal, with the leading digit only when special bits are set. */
 export function modeToOctal(mode: string): string {
@@ -55,7 +56,7 @@ export function PermissionsDialog({
     <Dialog open={!!target} onClose={() => onClose(null)} maxWidth="xs" fullWidth>
       <DialogTitle>Permissions</DialogTitle>
       <DialogContent>
-        <Typography sx={{ fontFamily: MONO, fontSize: 13, wordBreak: "break-all" }}>{target?.path}</Typography>
+        <Typography sx={{ fontFamily: MONO, fontSize: 13, wordBreak: "break-all" }}>{visible(target?.path ?? "")}</Typography>
         {target?.owner && (
           <Typography variant="body2" color="text.secondary">
             Owner: {target.owner}

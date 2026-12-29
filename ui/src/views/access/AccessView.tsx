@@ -45,7 +45,7 @@ import TerminalIcon from "@mui/icons-material/Terminal";
 import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
 import { api, ApiError } from "../../api/ddclient";
 import { host } from "../../host";
-import { addToAssistant, Assistant, ASSISTANT_LABEL, canSetUp, installedAssistants, removeFromAssistants } from "../../api/assistants";
+import { addToAssistant, Assistant, ASSISTANT_LABEL, canSetUp, forgetConnection, installedAssistants, rememberName, serverName } from "../../api/assistants";
 import { useResource } from "../../hooks/useResource";
 import { EmptyState, PageHeader } from "../../components/common";
 import { useColumnLayout } from "../../components/table/useColumnLayout";
@@ -276,22 +276,23 @@ const lines = (text: string) =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-const slug = (name: string) =>
-  name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "") || "containers";
-
 function scopeText(p: Profile): string {
   if (p.god || p.allContainers) return "All containers";
   const parts = [...p.projects.map((x) => `project ${x}`), ...p.containers];
   return parts.length ? parts.join(", ") : "None yet";
 }
 
+const trusted = (p: Profile) => !!p.trustedUntil && p.trustedUntil * 1000 > Date.now();
+/** The end of a trust; within two days with its time. */
+function untilText(p: Profile): string {
+  const until = new Date((p.trustedUntil ?? 0) * 1000);
+  return until.getTime() - Date.now() < 48 * 3600_000 ? until.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : until.toLocaleDateString();
+}
+
 function trustText(p: Profile): string {
   if (p.auth === "token") return `Access token …${p.tokenHint}`;
   if (p.trustAlways) return "Always trusted";
-  if (p.trustedUntil && p.trustedUntil * 1000 > Date.now()) return `Trusted until ${new Date(p.trustedUntil * 1000).toLocaleDateString()}`;
+  if (trusted(p)) return `Trusted until ${untilText(p)}`;
   return "Asks you each session";
 }
 
@@ -315,7 +316,7 @@ function CopyBlock({ text, label, onCopy }: { text: string; label: string; onCop
  * The command that connects an assistant. With a token it can be shown only once (the token isn't
  * stored); without one it holds no secret and can be shown any time.
  */
-function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profile; token: string | null } | null; container: string; onClose: () => void }) {
+function ConnectDialog({ shown, all, container, onClose }: { shown: { profile: Profile; token: string | null } | null; all: Profile[]; container: string; onClose: () => void }) {
   const [tab, setTab] = useState(0);
   // Whether the Claude Code / Devin CLI command registers the server for all the user's projects or only one.
   // Starts switched on every time the dialog opens: one project is the exception.
@@ -368,7 +369,7 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
     const paths = await host.pickPaths?.({ folder: true });
     if (paths?.[0]) setFolder(paths[0]);
   };
-  const name = `pierside-${slug(shown.profile.name)}`;
+  const name = serverName(shown.profile, all);
   const backend = container || "<pierside backend container>";
   const full = [
     ...prefix,
@@ -394,6 +395,7 @@ function ConnectDialog({ shown, container, onClose }: { shown: { profile: Profil
     setAdding(true);
     try {
       await addToAssistant(assistant, name, full, env, here || undefined);
+      rememberName(shown.profile.id, name);
       setUsed(true);
       setAdded({ assistant, ok: true, text: `Added to ${ASSISTANT_LABEL[assistant]} as ${name}, ${here ? `for ${here}` : "for all your projects"}.` });
     } catch (e) {
@@ -537,7 +539,8 @@ interface Form {
   showEnv: boolean;
   maxLogLines: string;
   auth: "approval" | "token";
-  trust: Trust;
+  /** "running": the period that runs now, left as it is. */
+  trust: Trust | "running";
   confirm: Confirm;
   scriptConfirm: boolean;
   scriptWrites: ScriptWrites;
@@ -593,7 +596,7 @@ function formOf(p: Profile): Form {
     showEnv: p.showEnv,
     maxLogLines: String(p.maxLogLines),
     auth: p.auth,
-    trust: p.trustAlways ? "always" : p.trustedUntil && p.trustedUntil * 1000 > Date.now() ? "month" : "none",
+    trust: p.trustAlways ? "always" : trusted(p) ? "running" : "none",
     confirm: p.confirm,
     scriptConfirm: p.scriptConfirm !== false,
     scriptWrites: p.scriptWrites ?? "plan",
@@ -732,7 +735,7 @@ function EditDialog({
     setBusy(true);
     const body = {
       ...bodyOf(f),
-      ...(f.auth === "approval" && (trustTouched || !editing) ? { trust: f.trust } : {}),
+      ...(f.auth === "approval" && f.trust !== "running" && (trustTouched || !editing) ? { trust: f.trust } : {}),
     };
     try {
       if (editing) {
@@ -1054,7 +1057,7 @@ function EditDialog({
                     label="Trust"
                     value={f.trust}
                     onChange={(e) => {
-                      setF({ ...f, trust: e.target.value as Trust });
+                      setF({ ...f, trust: e.target.value as Form["trust"] });
                       setTrustTouched(true);
                     }}
                     sx={{ minWidth: 340 }}
@@ -1064,6 +1067,7 @@ function EditDialog({
                         : "While trusted, any program on this computer that can run Docker can use this connection without asking."
                     }
                   >
+                    {editing && trusted(editing) && !editing.trustAlways && <MenuItem value="running">Trusted until {untilText(editing)} (as it is)</MenuItem>}
                     {TRUST_LABELS.map((t) => (
                       <MenuItem key={t.value} value={t.value}>
                         {t.label}
@@ -1305,9 +1309,9 @@ export function AccessView() {
     try {
       await api.del(`/mcp-access/${p.id}`);
       toast("success", `${p.name} removed`);
-      // Also take it out of the assistants on this computer that have it under Pierside's name for it.
+      // Also take it out of the assistants on this computer that have it as this connection.
       if (canSetUp) {
-        void removeFromAssistants(`pierside-${slug(p.name)}`)
+        void forgetConnection(p, data?.profiles ?? [])
           .then((from) => from.length && toast("success", `Also removed from ${from.map((a) => ASSISTANT_LABEL[a]).join(" and ")}`))
           .catch(() => undefined);
       }
@@ -1481,6 +1485,7 @@ export function AccessView() {
       />
       {/* The connection as it is now (its trust may have changed since the dialog was opened). */}
       <ConnectDialog
+        all={data?.profiles ?? []}
         shown={connect && { ...connect, profile: data?.profiles.find((p) => p.id === connect.profile.id) ?? connect.profile }}
         container={data?.container ?? ""}
         onClose={() => setConnect(null)}

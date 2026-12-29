@@ -41,7 +41,7 @@ async def _usage() -> dict[str, list[dict]]:
         if labels.get(HELPER_LABEL):
             continue
         out.setdefault(c.get("ImageID"), []).append(
-            {"id": c["Id"], "name": (c.get("Names") or ["/"])[0].lstrip("/"), "state": c.get("State"), "project": labels.get(PROJECT_LABEL)}
+            {"id": c["Id"], "name": hostenv.own_name(c), "state": c.get("State"), "project": labels.get(PROJECT_LABEL)}
         )
     return out
 
@@ -117,13 +117,13 @@ class PullBody(BaseModel):
 @router.post("/pull")
 async def pull_image(body: PullBody):
     """Blocking pull (the UI uses WS /ws/images/pull for progress)."""
-    from app.ws.pull import PullError, pull_with_progress  # late: ws.pull imports this module
+    from app.ws.pull import PullError, pull_here  # late: ws.pull imports this module
 
     async def ignore(_msg: dict) -> None:
         return None
 
     try:
-        await pull_with_progress(body.ref, ignore)
+        await pull_here(body.ref, ignore)
     except PullError as e:
         raise HTTPException(502, str(e)) from None
     return {"ok": True}
@@ -193,10 +193,12 @@ class PushBody(BaseModel):
 
 def _record_push(job: dict) -> None:
     """A push's result in the notification center (read once the dialog showed its end: ref)."""
-    if job["state"] != "done":
+    if job["state"] not in ("done", "lost"):
         return
     link = {"route": ["images", job["image"]], "engineId": job["engine"]}
-    if job["code"] == 0:
+    if job["state"] == "lost":
+        notifications.add("job", "warning", "Push: connection lost", f"docker push {job['image']}: {remotecli.LOST_TEXT}", engine_id=job["engine"], link=link, ref=f"push:{job['id']}")
+    elif job["code"] == 0:
         notifications.add("job", "success", "Image pushed", f"{job['image']} was pushed from {job['where']}.", engine_id=job["engine"], link=link, ref=f"push:{job['id']}")
     else:
         tail = "\n".join(line["m"] for line in job["lines"][-8:])
@@ -296,15 +298,21 @@ async def run_image(body: RunBody):
     for p in body.ports:
         cport = p.container.strip()
         if not cport:
+            if p.host.strip():
+                raise HTTPException(400, f"Give a container port for host port {p.host.strip()}")
             continue
         key = cport if "/" in cport else f"{cport}/tcp"
         exposed[key] = {}
         bindings.setdefault(key, []).append({"HostIp": "", "HostPort": p.host.strip()})
     binds = []
     for v in body.volumes:
-        if not v.source.strip() or not v.target.strip():
-            continue
+        if v.source.strip() and not v.target.strip():
+            raise HTTPException(400, f"Give a container path for {v.source.strip()}")
+        if not v.source.strip():
+            continue  # a VOLUME of the image: Docker makes an unnamed one there
         binds.append(f"{host_path(v.source)}:{v.target.strip()}{':ro' if v.readOnly else ''}")
+    if any(not e.key.strip() and e.value for e in [*body.env, *body.labels]):
+        raise HTTPException(400, "A variable or label has a value but no name")
     policy = body.restart.name if body.restart.name in ("no", "always", "unless-stopped", "on-failure") else "no"
     host_config: dict = {
         "PortBindings": bindings,
@@ -338,6 +346,7 @@ async def run_image(body: RunBody):
         if e.status == 404:
             raise HTTPException(404, f"Image {body.image} not found locally; pull it first")
         raise
+    # busy: just created
     for n in networks[1:]:
         try:
             await docker._query_json(f"networks/{n.name}/connect", method="POST", data=json.dumps({"Container": c.id, "EndpointConfig": {"Aliases": n.aliases}}), headers={"Content-Type": "application/json"})

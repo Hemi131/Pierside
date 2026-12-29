@@ -182,6 +182,7 @@
           <button id="retry">Try again</button>
           <button class="secondary" id="retry-stop" hidden>Stop retrying</button>
           <button class="secondary" id="installed" hidden>Continue with the installed version</button>
+          <button class="secondary" id="undo" hidden>Put the earlier settings back</button>
           <button class="secondary choose-open">Choose another engine</button>
         </div>
         <div class="buttons">
@@ -431,6 +432,8 @@
         const inst = $("installed");
         inst.hidden = s.installed === null || s.installed === undefined;
         inst.textContent = "Continue with the installed version" + (s.installed ? " (" + s.installed + ")" : "");
+        // The engine's settings were changed, and Pierside hasn't opened since.
+        $("undo").hidden = !s.undo;
         $("copied").textContent = "";
         if (s.retry) {
           scheduleRetry();
@@ -460,6 +463,13 @@
         steps.textContent = "";
         problem.classList.remove("shown");
         void invoke("start_installed");
+      };
+
+      $("undo").onclick = () => {
+        stopRetry();
+        steps.textContent = "";
+        problem.classList.remove("shown");
+        void invoke("own_engine_settings_undo");
       };
 
       // ---- choosing the engine ----
@@ -650,7 +660,9 @@
         // The note above the list.
         let note = "";
         let isError = true;
-        if (noCli) {
+        if (c.lost && !back) {
+          note = c.lost;
+        } else if (noCli) {
           note = own ? "No Docker was found on this computer. Pierside's engine sets one up for you, with nothing else to install." : "";
           isError = false;
         } else if (docker && docker.error) {

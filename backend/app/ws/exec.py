@@ -31,8 +31,8 @@ import aiodocker
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.services import debughelper, snapshot
-from app.services.docker_client import get_docker
-from app.services.engines import engines
+from app.services.docker_client import NO_DETACH, get_docker
+from app.services.engines import LOCAL_ID, engines
 from app.ws.common import accept_authorized
 
 router = APIRouter()
@@ -146,36 +146,64 @@ async def _kill_via_container(docker, pid: int, sig: int) -> None:
         log.warning("remote exec cleanup failed for pid %s: %s", pid, e)
 
 
-async def _cleanup(exe, local: bool) -> None:
-    """Stop the exec's process. `local`: whether its engine is the local one (as when it was started)."""
+INSPECT_S = 15
+# Shells whose engine couldn't be reached when they were to be ended: engine -> exec ids. Docker leaves an exec
+# running when its client goes, so each would stay with what runs in it until the container restarts.
+_left: dict[str, set[str]] = {}
+
+
+async def end_left_behind(engine_id: str, docker) -> None:
+    """The engine answers again: end the shells left on it."""
+    for eid in list(_left.get(engine_id) or ()):
+        await _end(docker, engine_id, eid)
+
+
+async def _end(docker, engine_id: str, eid: str) -> None:
+    """Stop an exec's process, later if the engine can't be reached now."""
+    _left.setdefault(engine_id, set()).add(eid)  # also when this is cancelled (an engine switch that took too long)
+    if await _cleanup(docker, eid, engine_id == LOCAL_ID):
+        _left[engine_id].discard(eid)
+
+
+async def _inspect(docker, eid: str) -> dict | None:
+    """The exec; {} when it is gone, None when the engine doesn't say."""
     try:
-        info = await exe.inspect()
+        async with asyncio.timeout(INSPECT_S):
+            return await docker._query_json(f"exec/{eid}/json")
+    except aiodocker.DockerError as e:
+        return {} if e.status == 404 else None
     except Exception:
-        return
-    if not info.get("Running"):
-        return
+        return None
+
+
+async def _cleanup(docker, eid: str, local: bool) -> bool:
+    """Stop the exec's process; False when the engine couldn't be asked. `local`: whether it is the local one."""
+    info = await _inspect(docker, eid)
+    if info is None:
+        return False
     pid = info.get("Pid")
-    if not pid:
-        return
+    if not info.get("Running") or not pid:
+        return True
     for sig, wait in ((signal.SIGHUP, 1.0), (signal.SIGKILL, 0.5)):
         if not local:
             # The process lives on another machine: signal it from a throwaway container there.
-            await _kill_via_container(exe.docker, pid, sig)
+            await _kill_via_container(docker, pid, sig)
         else:
             try:
                 os.kill(pid, sig)
             except ProcessLookupError:
-                return
+                return True
             except PermissionError:
                 log.warning("cannot signal exec pid %s (is the backend running with pid: host?)", pid)
-                return
+                return True
         await asyncio.sleep(wait)
-        try:
-            if not (await exe.inspect()).get("Running"):
-                return
-        except Exception:
-            return
-    log.warning("exec %s still running after SIGKILL", exe.id[:12])
+        info = await _inspect(docker, eid)
+        if info is None:
+            return False
+        if not info.get("Running"):
+            return True
+    log.warning("exec %s still running after SIGKILL", eid[:12])
+    return True
 
 
 @router.websocket("/ws/exec/{cid}")
@@ -199,7 +227,7 @@ async def _serve(ws: WebSocket, cid: str | None, image: str | None):
         _sessions[me] = ws
     # This session's engine, for its whole life: its clean-up must signal and remove there, even when
     # it runs while the active engine is being switched.
-    docker, local = get_docker(), engines.is_local
+    docker, engine_id = get_docker(), engines.active_id
     q = ws.query_params
     cols, rows = _int(q.get("cols"), 80), _int(q.get("rows"), 24)
     exe = None
@@ -245,6 +273,7 @@ async def _serve(ws: WebSocket, cid: str | None, image: str | None):
             user="0" if debug or snap else q.get("user", ""),
             workdir=None if debug or snap else (q.get("workdir") or None),
             environment=env,
+            detach_keys=NO_DETACH,
         )
         _live_execs.add(exe.id)
         stream = exe.start(detach=False)
@@ -333,7 +362,7 @@ async def _serve(ws: WebSocket, cid: str | None, image: str | None):
             if shot is not None:
                 await snapshot.session_ended(shot)
             if exe is not None:
-                await _cleanup(exe, local)
+                await _end(docker, engine_id, exe.id)
                 _live_execs.discard(exe.id)
             if debug_helper is not None:
                 await debughelper.remove(docker, debug_helper)

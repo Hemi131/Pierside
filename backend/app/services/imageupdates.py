@@ -138,7 +138,7 @@ def recreated(engine_id: str, ref: str | None) -> None:
 # ---- the registry's answers ----------------------------------------------------------------------------
 
 
-AUTH_REASONS = {"auth", "authFailed", "noLogin", "noHost", "loginsOff"}
+AUTH_REASONS = {"auth", "authFailed", "noLogin", "noHost", "loginsOff", "plainHttp", "redirected"}
 _auth_misses: dict[tuple[str, str], tuple[dict, int]] = {}  # (engine, ref) -> (answer, credentials generation)
 
 

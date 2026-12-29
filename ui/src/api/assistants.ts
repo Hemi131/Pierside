@@ -5,6 +5,7 @@
  * Rancher Desktop: the standalone window and the dev server can't run programs on the computer.
  */
 import { host } from "../host";
+import { nameFor, namesToRemove, type Conn, type Names } from "./assistantNames";
 import { readPref, writePref } from "./prefs";
 
 export type Assistant = "claude" | "devin";
@@ -58,10 +59,31 @@ export async function addToAssistant(assistant: Assistant, name: string, command
   return r.output ?? "";
 }
 
+const NAMES_PREF = "assistants.names"; // connection id -> the names it was registered under
+const names = () => readPref<Names>(NAMES_PREF) ?? {};
+
+/** The name to register this connection under (`all`: every connection there is). */
+export const serverName = (c: Conn, all: Conn[]) => nameFor(c, all, names());
+
+export function rememberName(id: string, name: string): void {
+  const all = names();
+  writePref(NAMES_PREF, { ...all, [id]: [...new Set([...(all[id] ?? []), name])] });
+}
+
+/** Take a removed connection out of the assistants; resolves with the ones it was in. */
+export async function forgetConnection(c: Conn, all: Conn[]): Promise<Assistant[]> {
+  const known = names();
+  const from: Assistant[] = [];
+  for (const name of namesToRemove(c, all, known)) from.push(...(await removeFromAssistants(name)));
+  const { [c.id]: _gone, ...rest } = names();
+  writePref(NAMES_PREF, rest);
+  return [...new Set(from)];
+}
+
 const FOLDERS_PREF = "assistants.folders"; // server name -> project folders it was registered for
 
 /** Unregister `name` from every installed assistant that has it; resolves with the ones it was removed from. */
-export async function removeFromAssistants(name: string): Promise<Assistant[]> {
+async function removeFromAssistants(name: string): Promise<Assistant[]> {
   const installed = await installedAssistants();
   const removed: Assistant[] = [];
   const all = readPref<Record<string, string[]>>(FOLDERS_PREF) ?? {};

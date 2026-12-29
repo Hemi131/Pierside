@@ -8,7 +8,7 @@
  * Neither can run anything on the user's computer.
  */
 import { ApiError, fromDetail } from "./errors";
-import { backendProves } from "./proof";
+import { backendProves, stillThere } from "./proof";
 import type { Host } from "./types";
 
 export const DEV_BACKEND: string = import.meta.env.VITE_PIERSIDE_BACKEND || "http://127.0.0.1:47811";
@@ -74,7 +74,9 @@ let doubted = false;
 let checking: Promise<boolean> | null = null;
 async function trusted(): Promise<void> {
   if (!standalone || !doubted) return;
-  checking ??= backendProves(currentToken()).finally(() => (checking = null));
+  // The app leaves the page when this fails, so there it is asked for a few seconds.
+  const ask = () => backendProves(currentToken(), window.location.port || "80");
+  checking ??= (onSessionLost ? stillThere(ask) : ask()).finally(() => (checking = null));
   // A plain browser that can't check (no crypto.subtle) goes on as it is; the app looks for itself.
   if ((await checking) || (!onSessionLost && !globalThis.crypto?.subtle)) {
     doubted = false;
@@ -84,7 +86,7 @@ async function trusted(): Promise<void> {
   throw new ApiError(onSessionLost ? "Pierside's backend isn't answering. Reconnecting…" : "Pierside's backend isn't answering.");
 }
 
-async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, url: string, body?: unknown, again = false): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const token = currentToken();
@@ -99,13 +101,12 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
     });
   } catch (e) {
     doubted = true;
-    // Nothing answers at this address. In Pierside's app that means the backend restarted (Docker
-    // gives it a new host port) or stopped: the app finds it again.
-    if (standalone && onSessionLost) {
-      onSessionLost();
-      throw new ApiError("Pierside's backend isn't answering. Reconnecting…");
-    }
-    throw e;
+    if (!standalone || !onSessionLost) throw e;
+    // In Pierside's app: when the backend restarted (Docker gives it a new host port) or stopped, trusted()
+    // tells the app, which finds it again. When it still answers, only this one connection broke.
+    await trusted();
+    if (method === "GET" && !again) return request<T>(method, url, body, true);
+    throw new ApiError(method === "GET" ? "The connection to Pierside's backend broke off. Try again." : "The connection to Pierside's backend broke off, so this may or may not have been done. Look before you try again.");
   }
   const text = await res.text();
   let data: unknown = text;

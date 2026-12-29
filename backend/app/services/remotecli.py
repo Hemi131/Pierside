@@ -3,9 +3,16 @@
 Used where the work needs what is on the server rather than in the engine: Compose files
 (routers/compose.py), the server's own registry logins (`docker push`, routers/images.py) and build
 folders, buildx and BuildKit's build history (routers/builds.py). The
-command runs over the active engine's SSH connection with DOCKER_HOST set to the engine's socket, so it
-talks to the same daemon as the engine (rootless Docker or a custom socket path), not whatever the
-server's docker CLI defaults to.
+command runs over SSH with DOCKER_HOST set to the engine's socket, so it talks to the same daemon as the
+engine (rootless Docker or a custom socket path), not whatever the server's docker CLI defaults to.
+
+A job that changes something has an SSH connection of its own, so it goes on when Pierside switches to another
+engine; forgetting the engine's login or removing the engine ends it. When that connection is lost, nobody knows
+how the command ended, or whether it goes on: state "lost", never "failed".
+
+A command's input is closed: nobody could answer a question of its own, so it must end or take its own "no" (as
+Compose does), never wait for ever with the question unseen. Never answer for the user (`--yes`): one of Compose's
+questions deletes a volume's data.
 """
 
 import asyncio
@@ -16,9 +23,12 @@ from collections.abc import Callable
 
 from fastapi import HTTPException
 
-from app.services.engines import engines
+from app.lazy import asyncssh
+from app.services.engines import SessionRefused, engines
 
 MAX_LINES = 5000
+LOST = -3  # the code of a job in state "lost" (the UI's api/cli.ts LOST)
+LOST_TEXT = "The connection to the server was lost. It may still be running there: look on the server before you start it again."
 JOB_TTL_S = 600
 
 _jobs: dict[str, dict] = {}
@@ -42,10 +52,26 @@ def docker_command(args: list[str], cwd: str = "") -> str:
     return command
 
 
-async def _run(job: dict, tunnel, command: str, record: Callable[[dict], None] | None) -> None:
+async def _run(job: dict, tunnel, command: str, record: Callable[[dict], None] | None, own: bool) -> None:
+    conn, mine = None, None
+
+    async def begin(c):
+        nonlocal conn
+        conn = c
+        return await c.create_process(command, stdin=asyncssh.DEVNULL, encoding="utf-8", errors="replace")
+
+    def lost() -> bool:
+        return conn is not None and conn.is_closed() and (job.get("proc") is None or job["proc"].exit_status is None)
+
+    def note(text: str) -> None:
+        job["lines"].append({"s": "stderr", "m": f"Pierside: {text}", "t": int(time.time() * 1000)})
+
     try:
-        conn = await tunnel._connection()
-        proc = await conn.create_process(command, encoding="utf-8", errors="replace")
+        if own:
+            mine = await engines.connect(tunnel.cfg, patient=True)
+            proc = await begin(mine)
+        else:
+            proc = await tunnel.session(begin)
         job["proc"] = proc
 
         async def pump(stream, kind: str) -> None:
@@ -58,8 +84,12 @@ async def _run(job: dict, tunnel, command: str, record: Callable[[dict], None] |
 
         await asyncio.gather(pump(proc.stdout, "stdout"), pump(proc.stderr, "stderr"))
         result = await proc.wait()
-        job["code"] = result.exit_status if result.exit_status is not None else -1
-        job["state"] = "done"
+        if lost():
+            note(LOST_TEXT)
+            job["code"], job["state"] = LOST, "lost"
+        else:
+            job["code"] = result.exit_status if result.exit_status is not None else -1
+            job["state"] = "done"
     except asyncio.CancelledError:
         job["state"] = "cancelled"
         proc = job.get("proc")
@@ -67,12 +97,14 @@ async def _run(job: dict, tunnel, command: str, record: Callable[[dict], None] |
             proc.close()  # closes the channel, so the command doesn't run on unseen
         raise
     except Exception as e:
-        job["lines"].append({"s": "stderr", "m": f"Pierside: {e}", "t": int(time.time() * 1000)})
-        job["code"] = -1
-        job["state"] = "done"
+        gone = lost()
+        note(LOST_TEXT if gone else str(e) or type(e).__name__)
+        job["code"], job["state"] = (LOST, "lost") if gone else (-1, "done")
     finally:
         job["finished"] = time.monotonic()
         job.pop("proc", None)
+        if mine is not None:
+            mine.close()
         if record is not None:
             record(job)  # before any await: the dialog that sees the end finds its entry to mark read
 
@@ -82,8 +114,10 @@ async def output(command: str, timeout: float = 60.0, max_lines: int = 20000) ->
     {code, stdout, stderr} (lists of lines, the last `max_lines` of each). A short read, not a job."""
     if engines.is_local or engines.tunnel is None:
         raise HTTPException(400, "Only for an SSH engine")
-    conn = await engines.tunnel._connection()
-    proc = await conn.create_process(command, encoding="utf-8", errors="replace")
+    try:
+        proc = await engines.tunnel.session(lambda conn: conn.create_process(command, stdin=asyncssh.DEVNULL, encoding="utf-8", errors="replace"))
+    except SessionRefused as e:
+        raise HTTPException(503, str(e)) from None
 
     async def read(stream) -> list[str]:
         lines: list[str] = []
@@ -103,14 +137,16 @@ async def output(command: str, timeout: float = 60.0, max_lines: int = 20000) ->
     return {"code": result.exit_status if result.exit_status is not None else -1, "stdout": out, "stderr": err}
 
 
-def start(command: str, record: Callable[[dict], None] | None = None, **fields) -> str:
+def start(command: str, record: Callable[[dict], None] | None = None, own: bool = True, **fields) -> str:
     """Starts `command` (from docker_command) on the active SSH engine; `fields` are kept on the job for `record`.
+    `own`: over a connection of its own, which an engine switch leaves alone (all that changes something).
     The server is the one active now, which `command` was made for, also if another one is by the task's first step."""
+    engines.require_signed_in(engines.active_id)
     _prune()
     jid = secrets.token_hex(6)
     job = {**fields, "id": jid, "state": "running", "code": None, "lines": [], "offset": 0, "finished": 0.0, "command": command, "engine": engines.active_id}
     _jobs[jid] = job
-    job["task"] = asyncio.create_task(_run(job, engines.tunnel, command, record), name=f"remotecli-{jid}")
+    job["task"] = asyncio.create_task(_run(job, engines.tunnel, command, record, own), name=f"remotecli-{jid}")
     return jid
 
 
@@ -135,3 +171,10 @@ def cancel(jid: str, kind: str | None = None) -> dict:
         proc.close()
     job["task"].cancel()
     return {"cancelled": True}
+
+
+def close_engine(engine_id: str) -> None:
+    """Its login was forgotten, or the engine removed: its jobs end."""
+    for job in list(_jobs.values()):
+        if job["engine"] == engine_id:
+            cancel(job["id"])

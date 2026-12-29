@@ -231,7 +231,7 @@ export function clearNotifications(readOnly: boolean): void {
 
 // ---- mutes and the pause ------------------------------------------------------------------------------
 
-export function saveSettings(s: { mutes?: Record<string, number>; addMutes?: Record<string, number>; pausedUntil?: number }): Promise<NotificationSettings> {
+export function saveSettings(s: { mutes?: Record<string, number>; addMutes?: Record<string, number>; removeMutes?: string[]; pausedUntil?: number }): Promise<NotificationSettings> {
   return api.put<NotificationSettings>("/notifications/settings", s).then((r) => {
     set({ settings: r });
     return r;
@@ -251,9 +251,7 @@ export function muteAlerts(keys: string[], untilMs: number): Promise<Notificatio
 }
 
 export function unmuteAlert(key: string): Promise<NotificationSettings> {
-  const mutes = { ...state.settings.mutes };
-  delete mutes[key];
-  return saveSettings({ mutes });
+  return saveSettings({ removeMutes: [key] }); // not this window's list: another one may have muted something since
 }
 
 export function pauseAlerts(untilMs: number): Promise<NotificationSettings> {

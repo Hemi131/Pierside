@@ -46,7 +46,9 @@ import { useResource } from "../hooks/useResource";
 import { useEngine } from "../hooks/useEngine";
 import { navigate, parseHash } from "../hooks/useRoute";
 import { MONO } from "../theme";
-import { ContainerSettingsForm, settingsProblem } from "./ContainerSettingsForm";
+import { ContainerSettingsForm } from "./ContainerSettingsForm";
+import { DialogBoundary } from "./ErrorBoundary";
+import { settingsProblem } from "../api/settingsRules";
 import { openCompose } from "./compose/ComposeDialog";
 import { composeUnavailable } from "../views/containers/ComposeRows";
 import { PullLayer, PullProgress } from "./PullProgress";
@@ -77,7 +79,11 @@ const subscribe = (cb: () => void) => {
 
 export function EditContainerHost() {
   const t = useSyncExternalStore(subscribe, () => current);
-  return t ? <EditDialog key={t.seq} t={t} /> : null;
+  return t ? (
+    <DialogBoundary key={t.seq} onClose={closeEdit}>
+      <EditDialog t={t} />
+    </DialogBoundary>
+  ) : null;
 }
 
 const PHASES: Record<string, string> = {
@@ -120,7 +126,7 @@ function EditDialog({ t }: { t: Target }) {
   const [pull, setPull] = useState<{ status: string; layers: Record<string, PullLayer> } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const ws = useRef<WebSocket | null>(null);
-  const stopped = useRef(false);
+  const [stopping, setStopping] = useState<"asked" | "late" | null>(null); // Stop pull: not answered yet, or the pull had already ended
   const images = useResource<ImageRow[]>("/images", ["image"]);
   const composeProjects = useResource<ComposeProjects>(form?.settings.facts.compose ? "/compose/projects" : null, ["container"]);
 
@@ -174,10 +180,17 @@ function EditDialog({ t }: { t: Target }) {
   const composeEngine = composeProjects.data?.engine.type ?? "local";
   const canOpenCompose = !!composeProject && !composeUnavailable(composeEngine, composeProject);
 
-  /** A click beside the dialog or Esc: what was typed isn't thrown away without a question. */
-  const dismiss = async () => {
+  /** A click beside the dialog, Esc, a link that leaves it: what was typed isn't thrown away without a question. */
+  const dismiss = async (then?: () => void) => {
     if (plan && plan.mode !== "none" && !(await confirm({ title: "Discard changes?", message: "Your changes to this container haven't been applied.", confirmLabel: "Discard", destructive: true }))) return;
     closeEdit();
+    then?.();
+  };
+
+  /** Asked, not just cut off: only the backend knows whether the pull was still running. */
+  const stopPull = () => {
+    setStopping("asked");
+    ws.current?.send(JSON.stringify({ type: "stop" }));
   };
 
   const save = async () => {
@@ -185,7 +198,7 @@ function EditDialog({ t }: { t: Target }) {
     setError(null);
     setPull(null);
     setPhase("applying");
-    stopped.current = false;
+    setStopping(null);
     let finished = false;
     try {
       const sock = new WebSocket(await wsUrl("/ws/containers/edit", { id: t.id }));
@@ -193,7 +206,15 @@ function EditDialog({ t }: { t: Target }) {
       sock.onopen = () => sock.send(JSON.stringify({ type: "apply", wanted, generation: form.generation, imageTag: form.settings.facts.imageTag, keepOld: recreate && keepOld }));
       sock.onmessage = (ev) => {
         const m = JSON.parse(ev.data);
-        if (m.type === "phase") setPhase(m.phase);
+        if (m.type === "phase") {
+          setPhase(m.phase);
+          if (m.phase !== "pulling") setStopping((s) => s && "late");
+        } else if (m.type === "stopped") {
+          finished = true;
+          setPhase(null);
+          setStopping(null);
+          setError("The pull was stopped. Nothing was changed.");
+        }
         else if (m.type === "progress") setPull({ status: m.status, layers: m.layers });
         else if (m.type === "done") {
           finished = true;
@@ -204,12 +225,19 @@ function EditDialog({ t }: { t: Target }) {
           finished = true;
           setPhase(null);
           setError(m.message);
+          if (m.form) {
+            // Part of it was done: what is typed stays, and is compared with the container as it is now.
+            setForm(m.form as EditForm);
+            setChanges(null);
+            setChangesError(null);
+          }
         }
       };
       sock.onclose = () => {
         if (!finished) {
           setPhase(null);
-          setError((e) => e ?? (stopped.current ? "The pull was stopped. Nothing was changed." : "The connection closed before the edit finished. Check the container's state before trying again."));
+          setStopping(null);
+          setError((e) => e ?? ("The connection closed before the edit finished. Check the container's state before trying again."));
         }
       };
     } catch (e) {
@@ -282,11 +310,11 @@ function EditDialog({ t }: { t: Target }) {
                 This container belongs to Compose project <b>{compose.project}</b>
                 {compose.service ? <> (service {compose.service})</> : null}. The next <code>docker compose up</code> puts the Compose file's settings back.{" "}
                 {canOpenCompose ? (
-                  <Link component="button" onClick={() => (closeEdit(), openCompose({ project: composeProject!, engine: composeEngine, mode: "config" }))}>
+                  <Link component="button" disabled={busy} onClick={() => void dismiss(() => openCompose({ project: composeProject!, engine: composeEngine, mode: "config" }))}>
                     Open Compose file
                   </Link>
                 ) : (
-                  <Link component="button" onClick={() => (closeEdit(), navigate("projects", compose.project))}>
+                  <Link component="button" disabled={busy} onClick={() => void dismiss(() => navigate("projects", compose.project))}>
                     Open the project
                   </Link>
                 )}
@@ -348,7 +376,7 @@ function EditDialog({ t }: { t: Target }) {
             )}
             {recreate && !rmRecreate && sharersError && (
               <Alert severity="warning" sx={{ mt: 1 }}>
-                Couldn't check which containers share this one's network ({sharersError}). Any that do are recreated too.
+                Couldn't check which containers share this one's network or link to it ({sharersError}). Any that do are recreated too.
               </Alert>
             )}
             {recreate && !rmRecreate && changes && changes.count > 0 && (
@@ -411,6 +439,11 @@ function EditDialog({ t }: { t: Target }) {
             )}
           </Box>
         )}
+        {phase && stopping === "late" && (
+          <Alert severity="info" sx={{ mt: 2 }}>
+            The pull had already ended, so the edit goes on. You can change it back when it is done.
+          </Alert>
+        )}
         {error && (
           <Alert severity="error" sx={{ mt: 2 }}>
             {error}
@@ -425,10 +458,10 @@ function EditDialog({ t }: { t: Target }) {
         )}
         <Button
           variant="outlined"
-          onClick={() => (phase === "pulling" ? ((stopped.current = true), ws.current?.close()) : closeEdit())}
-          disabled={busy && phase !== "pulling"}
+          onClick={() => (phase === "pulling" ? stopPull() : closeEdit())}
+          disabled={busy && (phase !== "pulling" || !!stopping)}
         >
-          {phase === "pulling" ? "Stop pull" : "Cancel"}
+          {phase !== "pulling" ? "Cancel" : stopping ? "Stopping…" : "Stop pull"}
         </Button>
         <Button
           variant="contained"

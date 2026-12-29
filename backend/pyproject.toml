@@ -1,3 +1,6 @@
+# What the backend needs. The image installs requirements.txt: this list with everything below it, each fixed
+# by version and checksum. After a change here (or, with --upgrade, to take updates), in backend/:
+#   uv pip compile --universal --python-version 3.12 --generate-hashes pyproject.toml -o requirements.txt --custom-compile-command "see pyproject.toml"
 [project]
 name = "pierside-backend"
 version = "0.1.0"
@@ -11,10 +14,3 @@ dependencies = [
     "asyncssh>=2.17",
     "bcrypt>=4.1",  # asyncssh: passphrase-protected keys in OpenSSH format (ssh-keygen's default)
 ]
-
-[build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
-
-[tool.setuptools.packages.find]
-include = ["app*"]

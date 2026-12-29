@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, Box, Paper, Stack, Typography } from "@mui/material";
+import { movedTo } from "../../api/pageEngine";
 import { wsUrl } from "../../api/ws";
 import { TimeChart } from "../../components/charts/TimeChart";
 import { formatBytes } from "../../utils/format";
@@ -24,20 +25,32 @@ const pct = (v: number) => `${v.toFixed(v < 10 ? 1 : 0)}%`;
 export function StatsTab({ containerId, running }: { containerId: string; running: boolean }) {
   const [samples, setSamples] = useState<Sample[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [lost, setLost] = useState(false); // the connection ended: what is shown isn't live until it is back
   const buf = useRef<Sample[]>([]);
 
   useEffect(() => {
     if (!running) return;
     let ws: WebSocket | null = null;
     let disposed = false;
-    (async () => {
+    let retry = 0;
+    let timer: number | undefined;
+    let stopped = false; // the container ended (it may be restarting), not the connection
+    const again = () => {
+      if (disposed) return;
+      setLost(!stopped);
+      timer = window.setTimeout(() => void connect(), Math.min(1000 * 2 ** retry++, 10_000));
+    };
+    const connect = async () => {
+      if (movedTo()) return again(); // the backend is on another engine: this container isn't there
       try {
         ws = new WebSocket(await wsUrl(`/ws/stats/${containerId}`));
       } catch (e) {
         setError((e as Error).message);
-        return;
+        return again();
       }
       if (disposed) return ws.close();
+      ws.onclose = again;
+      stopped = false;
       ws.onmessage = (ev) => {
         const m = JSON.parse(ev.data);
         if (m.type === "stats") {
@@ -45,11 +58,17 @@ export function StatsTab({ containerId, running }: { containerId: string; runnin
           buf.current = [...buf.current.filter((s) => s.t > cutoff), m as Sample];
           setSamples(buf.current);
           setError(null);
-        } else if (m.type === "error") setError(m.message);
+          setLost(false);
+          retry = 0;
+        } else if (m.type === "status") stopped = true;
+        else if (m.type === "error") setError(m.message);
       };
-    })();
+    };
+    void connect();
     return () => {
       disposed = true;
+      setLost(false);
+      window.clearTimeout(timer);
       ws?.close();
     };
   }, [containerId, running]);
@@ -73,7 +92,12 @@ export function StatsTab({ containerId, running }: { containerId: string; runnin
           {error}
         </Alert>
       )}
-      <Stack direction="row" spacing={2} sx={{ mb: 2 }} useFlexGap flexWrap="wrap">
+      {lost && !error && (
+        <Alert severity="warning" sx={{ mb: 1 }}>
+          No live stats: the connection was lost. Trying again…{last ? " The values are the last ones that came." : ""}
+        </Alert>
+      )}
+      <Stack direction="row" spacing={2} sx={{ mb: 2, opacity: lost ? 0.5 : 1 }} useFlexGap flexWrap="wrap">
         {[
           ["CPU", last ? `${pct(last.cpu)} of ${last.ncpu * 100}%` : "—"],
           ["Memory", last ? `${formatBytes(last.mem)} / ${formatBytes(last.memLimit)}` : "—"],

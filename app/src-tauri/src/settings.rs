@@ -3,7 +3,9 @@
 //! context (`docker context use`).
 
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::docker::{self, Choice};
@@ -39,9 +41,15 @@ pub struct Settings {
     /// The one-time prompt to make it the terminal's current context was answered (either way).
     #[serde(default, rename = "cliContextOffered", skip_serializing_if = "std::ops::Not::not")]
     pub cli_context_offered: bool,
+    /// It was the terminal's current context when last seen. None: never seen by a version that keeps this.
+    #[serde(default, rename = "cliContextCurrent", skip_serializing_if = "Option::is_none")]
+    pub cli_context_current: Option<bool>,
     /// What closing the window does (tray.rs). None: not asked yet.
     #[serde(default, rename = "onClose", deserialize_with = "tray::lenient", skip_serializing_if = "Option::is_none")]
     pub on_close: Option<OnClose>,
+    /// The version that started last (`updated`).
+    #[serde(default, rename = "lastVersion", skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
 }
 
 impl Default for Settings {
@@ -55,7 +63,9 @@ impl Default for Settings {
             theme: None,
             cli_context: true,
             cli_context_offered: false,
+            cli_context_current: None,
             on_close: None,
+            last_version: None,
         }
     }
 }
@@ -64,13 +74,18 @@ impl Default for Settings {
 /// before `startedOnce` has used its window already (the window-state plugin's file, written when
 /// it closes), so it counts as started; a new one is recorded as not started, once.
 pub fn first_start(config_dir: &Path) -> bool {
-    let mut s = load(config_dir);
+    let s = match read(config_dir) {
+        Read::Is(s) => *s,
+        Read::Damaged(_) | Read::Unreadable(_) => match copy(config_dir) {
+            Some(s) => s,
+            None => return true, // never another engine than the one that was chosen, without asking
+        },
+    };
     match s.started_once {
         Some(done) => !done,
         None => {
             let used = config_dir.join(".window-state.json").exists();
-            s.started_once = Some(used);
-            let _ = save(config_dir, &s);
+            let _ = change(config_dir, |s| s.started_once = Some(used));
             !used
         }
     }
@@ -78,11 +93,19 @@ pub fn first_start(config_dir: &Path) -> bool {
 
 /// A start reached the backend: from now on the app starts on its engine without asking.
 pub fn mark_started(config_dir: &Path) {
-    let mut s = load(config_dir);
-    if s.started_once != Some(true) {
-        s.started_once = Some(true);
-        let _ = save(config_dir, &s);
-    }
+    let _ = change(config_dir, |s| s.started_once = Some(true));
+}
+
+/// Whether this is the first start of another version than the last one, which it records. True also for settings from
+/// before that was kept, never for a new installation.
+pub fn updated(config_dir: &Path, version: &str) -> bool {
+    let known = file(config_dir).exists();
+    let mut other = false;
+    let kept = change(config_dir, |s| {
+        other = s.last_version.as_deref() != Some(version);
+        s.last_version = Some(version.into());
+    });
+    known && other && kept.is_ok()
 }
 
 fn yes() -> bool {
@@ -112,15 +135,132 @@ pub fn file(config_dir: &Path) -> PathBuf {
     config_dir.join("settings.json")
 }
 
-pub fn load(config_dir: &Path) -> Settings {
-    std::fs::read(file(config_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// The settings as they were saved last, for when the file itself is damaged.
+fn good_file(config_dir: &Path) -> PathBuf {
+    config_dir.join("settings.json.good")
 }
 
-pub fn save(config_dir: &Path, s: &Settings) -> Result<(), String> {
+enum Read {
+    /// Also when there is no file: the defaults.
+    Is(Box<Settings>),
+    Damaged(String),
+    /// Another program holds it, its rights are wrong: its contents may be fine.
+    Unreadable(String),
+}
+
+fn read_file(path: &Path) -> Read {
+    match std::fs::read(path) {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(s) => Read::Is(Box::new(s)),
+            Err(e) => Read::Damaged(e.to_string()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Read::Is(Box::default()),
+        Err(e) => Read::Unreadable(e.to_string()),
+    }
+}
+
+fn read(config_dir: &Path) -> Read {
+    read_file(&file(config_dir))
+}
+
+fn copy(config_dir: &Path) -> Option<Settings> {
+    let path = good_file(config_dir);
+    match read_file(&path) {
+        Read::Is(s) if path.exists() => Some(*s),
+        _ => None,
+    }
+}
+
+/// The settings to go by; the copy saved last when the file can't be used. Never for changing them (`change`).
+pub fn load(config_dir: &Path) -> Settings {
+    match read(config_dir) {
+        Read::Is(s) => *s,
+        _ => copy(config_dir).unwrap_or_default(),
+    }
+}
+
+/// Read, changed and saved, one change at a time. Fails, with nothing saved, while the file can't be read: the
+/// defaults would take the place of what is in it.
+pub fn change(config_dir: &Path, with: impl FnOnce(&mut Settings)) -> Result<(), String> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = match read(config_dir) {
+        Read::Is(s) => *s,
+        Read::Damaged(_) => load(config_dir), // from the copy (`check` has set the file aside, unless it broke since)
+        Read::Unreadable(e) => return Err(format!("Pierside's settings can't be read right now, so nothing was saved: {}: {e}", file(config_dir).display())),
+    };
+    let before = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
+    with(&mut s);
+    if file(config_dir).exists() && before == serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    save(config_dir, &s)
+}
+
+fn save(config_dir: &Path, s: &Settings) -> Result<(), String> {
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join("settings.json.part");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, file(config_dir)).map_err(|e| e.to_string())
+    let data = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
+    write(&file(config_dir), &data)?;
+    let _ = write(&good_file(config_dir), &data); // only after the first is whole on the disk
+    Ok(())
+}
+
+/// Whole on the disk before it takes the name: after a power cut a file that was only renamed can be full of zeros.
+fn write(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".part");
+    let put = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    put().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Why the list of engines comes first although an engine was chosen before (`check`).
+static LOST: Mutex<Option<String>> = Mutex::new(None);
+
+/// At the app's start, before anything reads the settings: a damaged file is set aside and the copy takes its place. What
+/// to tell the user when the copy did (without one, the list of engines opens and says it).
+pub fn check(config_dir: &Path) -> Option<String> {
+    let mut found = read(config_dir);
+    for _ in 0..10 {
+        if !matches!(found, Read::Unreadable(_)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100)); // an antivirus or backup program has it for a moment
+        found = read(config_dir);
+    }
+    let path = file(config_dir);
+    match found {
+        Read::Is(s) => {
+            if path.exists() && copy(config_dir).is_none() {
+                let _ = save(config_dir, &s); // from a version that kept no copy
+            }
+            None
+        }
+        Read::Damaged(e) => {
+            let aside = config_dir.join("settings.json.damaged");
+            let _ = std::fs::copy(&path, &aside);
+            let what = format!("Pierside's settings file was damaged ({e})");
+            let kept = format!("The damaged file is kept as {}.", aside.display());
+            if let Some(s) = copy(config_dir) {
+                let _ = save(config_dir, &s);
+                return Some(format!("{what}. The settings are the ones saved last. {kept}"));
+            }
+            let _ = save(config_dir, &Settings { started_once: Some(false), ..Settings::default() });
+            *LOST.lock().unwrap() = Some(format!("{what}, and there is no copy of it: choose the engine again. {kept}"));
+            None
+        }
+        Read::Unreadable(e) => {
+            if copy(config_dir).is_none() {
+                *LOST.lock().unwrap() = Some(format!("Pierside's settings can't be read, so it doesn't know which engine you chose: {}: {e}", path.display()));
+            }
+            None
+        }
+    }
 }
 
 /// One line of `docker context ls --format "{{json .}}"`.
@@ -175,6 +315,8 @@ pub struct ChoicePart {
     pub first_start: bool,
     /// Windows: Pierside's own engine and WSL distros are asked (their parts follow).
     pub wsl_possible: bool,
+    /// The settings are lost, so the engine has to be chosen again: why.
+    pub lost: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -241,6 +383,7 @@ pub fn contexts(dk: Option<&Path>, first_start: bool, send: &(dyn Fn(ContextsPar
         no_cli: dk.is_none() || docker::find_own().is_none(),
         first_start,
         wsl_possible,
+        lost: LOST.lock().unwrap().clone().filter(|_| first_start),
     }));
     std::thread::scope(|s| {
         if wsl_possible {
@@ -359,6 +502,102 @@ not json"#;
         assert_eq!(serde_json::from_str::<Settings>(r#"{"wsl":"a b"}"#).unwrap().choice(), Choice::Context(None));
         // settings.json from before the sign-in start: minimized.
         assert!(serde_json::from_str::<Settings>(r#"{"context":"x"}"#).unwrap().start_minimized);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pierside-{name}-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_damaged_file_is_replaced_by_the_last_good_copy() {
+        let dir = folder("damaged");
+        change(&dir, |s| {
+            s.set(&Choice::Wsl("Ubuntu".into()));
+            s.started_once = Some(true);
+        })
+        .unwrap();
+        // As after a power cut: the right length, all zeros.
+        let len = std::fs::read(file(&dir)).unwrap().len();
+        std::fs::write(file(&dir), vec![0; len]).unwrap();
+        assert_eq!(load(&dir).choice(), Choice::Wsl("Ubuntu".into()));
+        assert!(!first_start(&dir));
+        assert!(check(&dir).is_some_and(|t| t.contains("damaged") && t.contains("settings.json.damaged")));
+        assert_eq!(std::fs::read(dir.join("settings.json.damaged")).unwrap(), vec![0; len]);
+        assert!(matches!(read(&dir), Read::Is(s) if s.choice() == Choice::Wsl("Ubuntu".into())));
+        assert_eq!(check(&dir), None, "said once");
+        // Damaged while the app runs: a change goes on from the copy.
+        std::fs::write(file(&dir), "{").unwrap();
+        change(&dir, |s| s.cli_context = false).unwrap();
+        let s = load(&dir);
+        assert_eq!((s.choice(), s.cli_context), (Choice::Wsl("Ubuntu".into()), false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_file_without_a_copy_opens_the_list() {
+        let dir = folder("lost");
+        std::fs::write(dir.join(".window-state.json"), "{}").unwrap(); // the app was used before
+        std::fs::write(file(&dir), r#"{"wsl":"Ubu"#).unwrap();
+        assert!(first_start(&dir));
+        assert_eq!(check(&dir), None);
+        assert!(LOST.lock().unwrap().take().is_some_and(|t| t.contains("choose the engine again")));
+        assert!(first_start(&dir), "until one is chosen and works");
+        assert!(dir.join("settings.json.damaged").exists());
+        // Settings from before there was a copy get one.
+        std::fs::remove_file(good_file(&dir)).unwrap();
+        std::fs::write(file(&dir), r#"{"context":"x","startedOnce":true}"#).unwrap();
+        assert_eq!(check(&dir), None);
+        assert!(matches!(read_file(&good_file(&dir)), Read::Is(s) if s.choice() == Choice::Context(Some("x".into()))));
+        // No file at all: a new installation, nothing to say.
+        let new = dir.join("new");
+        assert!(check(&new).is_none() && !new.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_overwritten() {
+        let dir = folder("unreadable");
+        std::fs::create_dir_all(file(&dir)).unwrap(); // reading a folder fails, on every system
+        assert!(first_start(&dir), "the engine isn't known");
+        assert!(change(&dir, |s| s.cli_context = false).unwrap_err().contains("nothing was saved"));
+        mark_started(&dir);
+        assert!(!updated(&dir, "2.0.0"));
+        assert!(!good_file(&dir).exists() && file(&dir).is_dir());
+        // With a copy: gone by, and still not written.
+        write(&good_file(&dir), br#"{"context":"x","startedOnce":true}"#).unwrap();
+        assert!(!first_start(&dir));
+        assert_eq!(load(&dir).choice(), Choice::Context(Some("x".into())));
+        assert!(change(&dir, |s| s.cli_context = false).is_err());
+        assert!(load(&dir).cli_context);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changes_side_by_side_are_all_kept() {
+        let dir = folder("changes");
+        std::thread::scope(|s| {
+            s.spawn(|| (0..20).for_each(|_| change(&dir, |s| s.cli_context = !s.cli_context).unwrap()));
+            s.spawn(|| (0..21).for_each(|_| change(&dir, |s| s.start_minimized = !s.start_minimized).unwrap()));
+        });
+        let s = load(&dir);
+        assert_eq!((s.cli_context, s.start_minimized), (true, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_start_of_another_version() {
+        let dir = folder("version");
+        assert!(!updated(&dir, "2.9.0"), "a new installation");
+        assert!(!updated(&dir, "2.9.0"));
+        assert!(updated(&dir, "2.10.0"));
+        assert!(!updated(&dir, "2.10.0"));
+        std::fs::write(file(&dir), r#"{"context":"x"}"#).unwrap(); // from before this was kept
+        assert!(updated(&dir, "2.10.0"));
+        assert_eq!(load(&dir).choice(), Choice::Context(Some("x".into())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

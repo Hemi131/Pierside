@@ -8,9 +8,11 @@
 set -eu
 here=$(dirname "$0")
 rust=$1
-# Pinned: 6.0.0 no longer finds licence files in dist-info/licenses/ (PEP 639) and writes UNKNOWN.
-pip install -q pip-licenses==5.5.5
-skip="pip-licenses prettytable wcwidth pierside-backend"
+# Pinned: 6.0.0 no longer finds licence files in dist-info/licenses/ (PEP 639) and writes UNKNOWN. With what it
+# needs, fixed by checksum: echo "pip-licenses==5.5.5" | uv pip compile --universal --python-version 3.12 \
+#   --generate-hashes - -o licenses-tool.txt --custom-compile-command "see licenses.sh"
+pip install -q --require-hashes --only-binary :all: -r "$here/licenses-tool.txt"
+skip="pip-licenses prettytable wcwidth"
 allowed=$(grep -v '^#' "$here/licenses-allowed.txt" | paste -sd ';')
 # shellcheck disable=SC2086
 pip-licenses --from=mixed --with-system --ignore-packages $skip --allow-only="$allowed" > /dev/null

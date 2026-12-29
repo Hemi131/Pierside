@@ -5,17 +5,18 @@
  *   - Exposed but not published: ports a container declares but nobody can reach; forward them.
  */
 import { useMemo } from "react";
-import { Alert, Box, Button, Chip, IconButton, Link, Paper, Stack, Table, TableBody, TableCell, TableHead, TableRow, Tooltip, Typography } from "@mui/material";
+import { Alert, Box, Button, Chip, CircularProgress, IconButton, Link, Paper, Stack, Table, TableBody, TableCell, TableHead, TableRow, Tooltip, Typography } from "@mui/material";
 import AddIcon from "@mui/icons-material/Add";
 import OpenInNewIcon from "@mui/icons-material/OpenInNew";
 import StopCircleOutlinedIcon from "@mui/icons-material/StopCircleOutlined";
 import CallMadeIcon from "@mui/icons-material/CallMade";
 import { api, openExternal } from "../../api/ddclient";
+import { portAddress } from "../../api/portAddress";
 import type { Container } from "../../api/types";
 import { useEngine, usePortHost } from "../../hooks/useEngine";
 import { useResource } from "../../hooks/useResource";
 import { href } from "../../hooks/useRoute";
-import { EmptyState, PageHeader } from "../../components/common";
+import { EmptyState, LoadProblem, PageHeader } from "../../components/common";
 import { Forward, openForward } from "../../components/ForwardDialog";
 import { useFeedback } from "../../components/Feedback";
 import { MONO } from "../../theme";
@@ -60,7 +61,7 @@ export function PortsView() {
   const remote = engine?.engine?.type === "ssh";
   const { toast, confirm } = useFeedback();
   // Status (e.g. "target stopped") changes without engine events: poll while the page is open.
-  const { data, reload } = useResource<{ forwards: Forward[] }>("/forwards", ["container"], 300, 5000);
+  const { data, error, reload } = useResource<{ forwards: Forward[] }>("/forwards", ["container"], 300, 5000);
 
   const rows = useMemo(() => {
     const out: PortRow[] = [];
@@ -109,7 +110,18 @@ export function PortsView() {
       />
 
       <Section title="Forwarded by Pierside" hint="Reachable at localhost on this computer while Pierside runs; restored after a restart. Stopping a container keeps its forward; removing it removes the forward.">
-        {forwards.length === 0 ? (
+        {error && (
+          <Box sx={{ p: 2, pb: 0 }}>
+            <LoadProblem error={error} what="the forwards" stale={!!data} />
+          </Box>
+        )}
+        {!data ? (
+          !error && (
+            <Box sx={{ p: 2 }}>
+              <CircularProgress size={20} />
+            </Box>
+          )
+        ) : forwards.length === 0 ? (
           <Typography color="text.secondary" sx={{ p: 2 }}>
             No forwards. Use Forward a port, or Forward next to a port below.
           </Typography>
@@ -186,11 +198,18 @@ export function PortsView() {
             </TableHead>
             <TableBody>
               {published.map((r) => {
-                const hostIp = r.ip && !["0.0.0.0", "::", ""].includes(r.ip) ? r.ip : portHost;
+                const { host: hostIp, open } = portAddress(r.ip, portHost, remote);
                 return (
                   <TableRow key={`${r.c.id}-${r.public}-${r.private}-${r.type}`} hover>
                     <TableCell sx={{ fontFamily: MONO, fontSize: 13 }}>
-                      {r.type === "tcp" ? (
+                      {!open ? (
+                        <>
+                          {hostIp}:{r.public}
+                          <Typography variant="body2" color="text.secondary">
+                            only on the server itself
+                          </Typography>
+                        </>
+                      ) : r.type === "tcp" ? (
                         <Link component="button" underline="hover" onClick={() => openExternal(`http://${urlHost(hostIp)}:${r.public}`)} sx={{ fontFamily: MONO, fontSize: 13, display: "inline-flex", alignItems: "center", gap: 0.5 }}>
                           {hostIp}:{r.public}
                           <OpenInNewIcon sx={{ fontSize: 13 }} />

@@ -7,8 +7,9 @@ against its pull limit.
 
 Anonymous by default. A `Credential` (the user's own docker login for that registry, given for one
 request by services/credentials.py, never stored) goes only to the registry's own host or to the
-token realm its challenge names, over https (plain http only to this computer or a registry the engine
-lists as insecure: `Credential.plain_http`), and never across a redirect to another host: every request follows redirects by hand (`_send`). Without one, a private
+token realm its challenge names, over https (plain http only to this computer or a registry the local
+engine lists as insecure, `Credential.plain_http`; never for an SSH engine's login, `https_only`), and never across a
+redirect to another host, nor for a challenge from one: every request follows redirects by hand (`_send`). Without one, a private
 image raises AuthRequired; with one the registry refused, AuthFailed.
 """
 
@@ -61,6 +62,18 @@ class AuthFailed(AuthRequired):
     reason = "authFailed"
 
 
+class NotOverHttp(AuthRequired):
+    """There is a login, but it would go in clear text where the engine wouldn't send it from here."""
+
+    reason = "plainHttp"
+
+
+class Redirected(AuthRequired):
+    """The login was asked for by another address the registry redirected to, which doesn't get it."""
+
+    reason = "redirected"
+
+
 class NotFound(RegistryError):
     reason = "notFound"
 
@@ -84,6 +97,9 @@ class Credential:
     kind: str = "password"
     # Whether the engine sends logins to this host over plain http too (its insecure-registries).
     plain_http: Callable[[str], bool] | None = field(default=None, repr=False, compare=False)
+    # An SSH engine's login: https only, whatever its lists say. They are about the server's own network;
+    # from here an address on them, or localhost, is another computer or program.
+    https_only: bool = field(default=False, repr=False, compare=False)
 
     def __repr__(self) -> str:
         return f"Credential(<{self.kind}>)"
@@ -205,7 +221,13 @@ def _secure(url: str, cred: Credential) -> bool:
     parts = urlsplit(url)
     if parts.scheme != "http" or not parts.netloc:
         return parts.scheme == "https"
-    return is_loopback(parts.netloc) or (cred.plain_http is not None and cred.plain_http(parts.netloc))
+    host = parts.netloc.rpartition("@")[2]  # `127.0.0.1:x@other` is a request to `other`
+    return not cred.https_only and (is_loopback(host) or (cred.plain_http is not None and cred.plain_http(host)))
+
+
+def _origin(url: str) -> tuple:
+    p = urlsplit(url)
+    return p.scheme, p.hostname, p.port or {"https": 443, "http": 80}.get(p.scheme)
 
 
 def _without_auth(headers: dict) -> dict:
@@ -215,16 +237,16 @@ def _without_auth(headers: dict) -> dict:
 MAX_REDIRECTS = 5
 
 
-async def _send(http: aiohttp.ClientSession, method: str, url: str, headers: dict, data=None) -> aiohttp.ClientResponse:
+async def _send(http: aiohttp.ClientSession, method: str, url: str, headers: dict, data=None) -> tuple[aiohttp.ClientResponse, str]:
     """One request, following redirects by hand: the Authorization header goes no further than the
     host it was meant for (a blob or a token answered from a CDN or another host gets none), nor to
-    plain http; a request with a form (an identity token is in it) isn't sent there at all. The caller
-    releases the answer."""
+    plain http; a request with a form (an identity token is in it) isn't sent there at all. The answer
+    (the caller releases it) and the address it came from."""
     for _ in range(MAX_REDIRECTS + 1):
         resp = await http.request(method, url, headers=headers, data=data, allow_redirects=False)
         location = resp.headers.get("Location")
         if resp.status not in (301, 302, 303, 307, 308) or not location:
-            return resp
+            return resp, url
         resp.release()
         nxt = urljoin(url, location)
         here, there = urlsplit(url), urlsplit(nxt)
@@ -256,6 +278,14 @@ async def _body(resp: aiohttp.ClientResponse, limit: int = MANIFEST_BYTES) -> by
     return bytes(out)
 
 
+async def _json(resp: aiohttp.ClientResponse, limit: int = MANIFEST_BYTES):
+    data = await _body(resp, limit)
+    try:
+        return json.loads(data or b"null")
+    except RecursionError:  # thousands of brackets in each other
+        raise Unreachable("the registry's answer can't be read") from None
+
+
 async def bearer(http: aiohttp.ClientSession, headers, cred: Credential | None = None) -> str | None:
     """A pull token for the registry's 401 challenge (anonymous, or for `cred`), or None when it
     offers none. A login goes to the realm only over https (or http where `_secure`)."""
@@ -273,16 +303,16 @@ async def bearer(http: aiohttp.ClientSession, headers, cred: Credential | None =
         # An OAuth refresh token (docker login with a browser / an identity provider): exchanged at
         # the realm the way the docker CLI does.
         form = {"grant_type": "refresh_token", "refresh_token": cred.secret, "client_id": "pierside", **fields}
-        t = await _send(http, "POST", realm, base, data=form)
+        t, _ = await _send(http, "POST", realm, base, data=form)
     else:
         auth = {"Authorization": cred.basic()} if cred is not None else {}
-        t = await _send(http, "GET", realm + ("&" if "?" in realm else "?") + urlencode(fields), {**base, **auth})
+        t, _ = await _send(http, "GET", realm + ("&" if "?" in realm else "?") + urlencode(fields), {**base, **auth})
     try:
         if t.status in (401, 403):
             raise (AuthFailed("the registry refused your login") if cred is not None else AuthRequired("the registry wants a login"))
         if t.status >= 400:
             raise Unreachable(f"the registry's login address answered {t.status}")
-        body = json.loads(await _body(t, TOKEN_BYTES) or b"null")
+        body = await _json(t, TOKEN_BYTES)
     finally:
         t.release()
     if not isinstance(body, dict):
@@ -293,15 +323,19 @@ async def bearer(http: aiohttp.ClientSession, headers, cred: Credential | None =
 async def _ask(http: aiohttp.ClientSession, method: str, url: str, headers: dict, cred: Credential | None = None) -> aiohttp.ClientResponse:
     """One request, with a token (anonymous, or for `cred`) when the registry asks for one. The
     caller releases it. With `cred`, a Basic challenge is answered only on the very host the
-    request went to. No login at all for a challenge that came over plain http (`_secure`): whoever
-    sent it could also name a login address of their own."""
-    resp = await _send(http, method, url, headers)
+    request went to. No login at all for a challenge that came over plain http (`_secure`), or from
+    another host after a redirect: whoever sent it could also name a login address of their own."""
+    resp, answered = await _send(http, method, url, headers)
     if resp.status != 401:
         return resp
     scheme, hdrs = _scheme(resp.headers), resp.headers
     resp.release()
     if cred is not None and not _secure(url, cred):
-        raise AuthRequired("the registry isn't on https, so Pierside doesn't send your login there (unless the engine lists it under insecure-registries)")
+        if cred.https_only:
+            raise NotOverHttp("the registry isn't on https, so Pierside doesn't send the server's login there from this computer")
+        raise NotOverHttp("the registry isn't on https, so Pierside doesn't send your login there (unless the engine lists it, by this name, under insecure-registries)")
+    if cred is not None and _origin(answered) != _origin(url):
+        raise Redirected("the registry redirected to another address, which wants a login; Pierside doesn't send yours there")
     if scheme == "basic":
         if cred is None:
             raise AuthRequired("the registry wants a login")
@@ -313,7 +347,7 @@ async def _ask(http: aiohttp.ClientSession, method: str, url: str, headers: dict
         if token is None:
             raise AuthRequired("the registry wants a login")
         auth = f"Bearer {token}"
-    return await _send(http, method, url, {**headers, "Authorization": auth})
+    return (await _send(http, method, url, {**headers, "Authorization": auth}))[0]
 
 
 def _raise_for(resp: aiohttp.ClientResponse, cred: Credential | None = None) -> None:
@@ -332,7 +366,7 @@ async def get_manifest(http: aiohttp.ClientSession, url: str, accept: str, cred:
     resp = await _ask(http, "GET", url, {"Accept": accept, "User-Agent": USER_AGENT, "Accept-Encoding": "identity"}, cred)
     try:
         _raise_for(resp, cred)
-        return json.loads(await _body(resp))
+        return await _json(resp)
     finally:
         resp.release()
 
@@ -392,7 +426,7 @@ async def list_tags(ref: Ref, http: aiohttp.ClientSession, cred: Credential | No
                     resp = await _ask(http, "GET", url, headers, cred)
                     try:
                         _raise_for(resp, cred)
-                        body = json.loads(await _body(resp))
+                        body = await _json(resp)
                         link = _NEXT.search(resp.headers.get("Link", ""))
                     finally:
                         resp.release()

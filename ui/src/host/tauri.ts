@@ -13,7 +13,7 @@
  */
 import { browserHost } from "./browser";
 import { registryLogins } from "./registryLogins";
-import type { CliContextStatus, CliHandlers, CliRun, Host, OwnEngineOutcome, OwnEngineSettings, OwnEngineStatus, Severity } from "./types";
+import type { AppNotice, CliContextStatus, CliHandlers, CliRun, Host, OwnEngineOutcome, OwnEngineSettings, OwnEngineStatus, Severity } from "./types";
 
 interface TauriChannel<T> {
   onmessage: (message: T) => void;
@@ -109,10 +109,14 @@ export function tauriHost(): Host {
     }
   }
 
+  // One at a time, so the app ends up with the newest.
+  let work: Promise<unknown> = Promise.resolve();
+
   return {
     ...base,
     kind: "app",
     asksBeforeClosing: false,
+    unsavedWork: (edits, uploads) => void (work = work.then(() => invoke("unsaved_work", { edits, uploads })).catch(() => undefined)),
     platform: platform(),
     openExternal: (url) => void invoke("plugin:opener|open_url", { url }).catch(() => undefined),
     // Fails when the system has nowhere to show it (Linux without a notification service, e.g. WSLg):
@@ -149,6 +153,24 @@ export function tauriHost(): Host {
       },
       // An app older than this UI has no such command.
       takeError: () => invoke<string | null>("update_take_error").catch(() => null),
+    },
+    appNotices(show) {
+      let over = false;
+      // An app older than this UI has no such command.
+      const take = () => void invoke<AppNotice[]>("app_notices").then((all) => all.forEach(show), () => undefined);
+      let stop = () => {};
+      void listen<null>("app-notice", take).then(
+        (s) => {
+          stop = s;
+          if (over) s();
+          else take(); // what came before; listening first, so nothing falls between
+        },
+        () => undefined,
+      );
+      return () => {
+        over = true;
+        stop();
+      };
     },
     appLicenses: () => invoke<{ name: string; text: string }[]>("app_licenses"),
     autostart: {

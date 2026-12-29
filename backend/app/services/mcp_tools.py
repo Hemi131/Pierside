@@ -36,7 +36,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
@@ -44,12 +44,15 @@ import aiodocker
 
 from app.services.alerts import _timestamp
 from app.services.composereg import registry as composereg
-from app.services.containers import CONFIG_FILES_LABEL, PROJECT_LABEL, SERVICE_LABEL, WORKDIR_LABEL
+from app.lazy import asyncssh
+from app.services.containers import CONFIG_FILES_LABEL, PROJECT_LABEL, SERVICE_LABEL, WORKDIR_LABEL, finished_one_off
 from app.services.docker_client import STREAM_TIMEOUT
 from app.services.engines import LOCAL_ID, engines
 from app.services.forwards import ForwardError, forwards
 from app.services.fsbrowse import exit_code
-from app.services import composelabels, debughelper, hostenv, mcp_question
+from app.services.logs import PIECE, LogLine, _LineAssembler
+from app.services import busy, composelabels, debughelper, hostenv, mcp_question
+from app.services.mcp_folders import below as _below, folders as remembered, short_name, spelled
 from app.services.helper import HELPER_IMAGE, HELPER_LABEL
 from app.services.hub import cpu_percent, mem_usage
 from app.services.mcp_access import ACTIONS, REFUSAL_PAUSE_S, Profile, approvals, bad_entry, children_allowed, name_allowed, path_allowed, tree_allowed
@@ -69,6 +72,9 @@ SEARCH_MAX_FILES = 20_000
 SEARCH_LIST_CHARS = SEARCH_MAX_FILES * 1024  # the file list read for a search: room for that many long paths
 LOG_SCAN_BYTES = 256 * 1024 * 1024  # most log data read for one request with an end time
 LOG_SCAN_SECONDS = 90
+LOG_LINE_BYTES = 1024 * 1024  # of one log line, searched
+LOG_LINE_CHARS = 40_000  # of one log line, shown (as measured by _size: a whole answer has RESULT_CHARS)
+LOG_PIECES = 4096  # of 16 KB, most asked for when long lines need more than one each
 PULL_WAIT_S = 240
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # Go's os.FileMode type bits as Docker reports them (dir, symlink, device, pipe, socket, char device, irregular).
@@ -106,12 +112,21 @@ class Ctx:
     # time.monotonic() by which the call must answer (mcp_invoke.CALL_S, below the stdio bridge's limit);
     # None = no limit of its own (a check outside a call)
     deadline: float | None = None
+    swappable: dict[str, bool] = field(default_factory=dict)  # by container id, for this call (_on_swappable)
+    up_only: bool = False  # scale_service was taken for adding replicas (scale_level), so it mustn't remove any
 
     def left(self, reserve: float = 0) -> float:
         """Seconds a tool may still wait before it must answer, keeping `reserve` for what comes after."""
         if self.deadline is None:
             return float("inf")
         return max(0.0, self.deadline - time.monotonic() - reserve)
+
+    def free(self, *containers: str) -> None:
+        """Before a change: refused while Pierside replaces one of these or keeps it stopped (services/busy.py)."""
+        try:
+            busy.check_containers(self.engine, *containers)
+        except busy.Busy as e:
+            raise ToolError(str(e)) from None
 
     async def get(self, path: str, **params) -> object:
         return await self.docker._query_json(path, params=params or None)
@@ -390,11 +405,37 @@ def _utc(epoch: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 
-def _int(args: dict, key: str, default: int, low: int, high: int) -> int:
+def _int(args: dict, key: str, default: int, low: int, high: int, cap: bool = False) -> int:
+    """A whole number of the call. One outside its range is refused, never moved into it: replicas -1 would
+    stop a service nobody asked to stop. `cap`: more than the maximum only means "as much as you give", for
+    the sizes of an answer."""
+    value = args.get(key)
+    if value is None:
+        value = default
+    wanted = f"{key} must be a whole number, {f'{low} or more' if cap or high >= 10**9 else f'{low} to {high}'}"
     try:
-        return max(low, min(high, int(args.get(key) if args.get(key) is not None else default)))
-    except (TypeError, ValueError):
-        raise ToolError(f"{key} must be a number")
+        n = int(value)
+        if isinstance(value, bool) or isinstance(value, float) and value != n:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise ToolError(f"{wanted}. Nothing was done.")
+    if n > high and cap:
+        return high
+    if not low <= n <= high:
+        raise ToolError(f"{wanted}, not {n}. Nothing was done.")
+    return n
+
+
+def check_ranges(schema: dict, args: dict) -> None:
+    """The numbers of a call against their tool's `minimum` and `maximum`: before the user is asked about it."""
+    for key, prop in schema["properties"].items():
+        if "minimum" in prop and args.get(key) is not None:
+            _int(args, key, 0, prop["minimum"], prop["maximum"])
+
+
+def _whole(low: int, high: int, description: str = "") -> dict:
+    """The schema of a number that something is done with."""
+    return {"type": "integer", "minimum": low, "maximum": high, "description": f"{description + ', ' if description else ''}{low} to {high}"}
 
 
 def _text(args: dict, key: str, required: bool = True) -> str:
@@ -415,7 +456,7 @@ def _command_words(args: dict, key: str = "command") -> list[str]:
 
 
 def _name(c: dict) -> str:
-    return (c.get("Names") or ["/"])[0].lstrip("/")
+    return hostenv.own_name(c)
 
 
 def _protected_labels(labels: dict | None, name: str = "") -> bool:
@@ -451,8 +492,32 @@ def _name_in_scope(profile: Profile, name: str) -> bool:
     return profile.all_containers() or name_allowed(name, profile.containers)
 
 
+_remembered: dict[str, set[str]] = {}  # engine -> ids of the containers _remember has looked at
+
+
+async def _remember(cx: Ctx, containers: list[dict]) -> None:
+    """Keep the host folders these containers (list rows or inspects) mount writable, before this connection can
+    do anything in them: what one of them did there outlives it (mcp_folders). A container's mounts never
+    change, so each is looked at once. Not for host mounts: that connection may mount any folder anyway."""
+    if cx.profile.host_mounts():
+        return
+    known = _remembered.setdefault(cx.engine, set())
+    new = [c for c in containers if c["Id"] not in known]
+    mounts = [m for c in new for m in c.get("Mounts") or [] if m.get("RW")]
+    volumes = await _folder_volumes(cx) if any(m.get("Type") == "volume" for m in mounts) else {}
+    if found := {f for m in mounts if (f := _mounted_folder(m, volumes))}:
+        remembered.add(cx.engine, found)
+    known.update(c["Id"] for c in new)
+
+
+def _reachable(cx: Ctx, c: dict) -> bool:
+    return _shared(cx.profile, c) or RUN_LABEL in (c.get("Labels") or {})
+
+
 async def _containers(cx: Ctx) -> list[dict]:
     raw = await cx.get("containers/json", all="1")
+    _remembered.get(cx.engine, set()).intersection_update(c["Id"] for c in raw)
+    await _remember(cx, [c for c in raw if _reachable(cx, c)])
     return sorted((c for c in raw if _shared(cx.profile, c)), key=_name)
 
 
@@ -562,62 +627,89 @@ async def bind(cx: Ctx, args: dict, was: Meant) -> None:
     args["container"] = was.id
 
 
-def _demux(data: bytes, tty: bool) -> list[tuple[int, str]]:
-    """Docker log/exec bytes -> (stream, line) pairs. Without a TTY each frame has an 8-byte header."""
-    chunks: list[tuple[int, bytes]] = []
-    if tty:
-        chunks.append((1, data))
-    else:
-        i = 0
-        while i + 8 <= len(data):
-            stream, size = data[i], int.from_bytes(data[i + 4 : i + 8], "big")
-            chunks.append((stream, data[i + 8 : i + 8 + size]))
-            i += 8 + size
-    lines: list[tuple[int, str]] = []
-    for stream, raw in chunks:
-        # Split at \n only (as Docker does when it stamps lines): str.splitlines would also split at
-        # \f, \x1c,  …, leaving a part without its timestamp.
-        parts = raw.decode("utf-8", "replace").split("\n")
-        if parts and parts[-1] == "":
-            parts.pop()
-        for line in parts:
-            lines.append((stream, _ANSI.sub("", line.removesuffix("\r"))))  # colour codes are noise for an assistant
-    return lines
+class _LogReader:
+    """Bytes of a log, read with timestamps -> rows {time, (`extra`), stream, text}. Docker's 16 KB pieces of a
+    longer line are joined again (logs._LineAssembler), however the bytes arrive. A TTY merges stdout and
+    stderr, so its lines are "combined". Private keys of a row, which `_log_out` takes out: `_over` (characters
+    of a very long line left out), `_match` (`grep` is in the line, looked for before that), `_attrs` (with
+    `details`, the task's labels Docker puts before the text)."""
+
+    def __init__(self, tty: bool, grep: str = "", details: bool = False, **extra):
+        self.tty, self.grep, self.details, self.extra = tty, grep, details, extra
+        self.lines = _LineAssembler(most=LOG_LINE_BYTES)
+        self.rest = b""
+        self.pieces = 0  # what Docker counts for `tail`
+
+    def feed(self, chunk: bytes) -> list[dict]:
+        if self.tty:
+            return self._rows(self.lines.feed("stdout", chunk))
+        buf, at, found = self.rest + chunk, 0, []
+        while at + 8 <= len(buf):  # each frame has an 8-byte header
+            end = at + 8 + int.from_bytes(buf[at + 4 : at + 8], "big")
+            if end > len(buf):
+                break
+            stream, data = "stderr" if buf[at] == 2 else "stdout", buf[at + 8 : end]
+            found += [line] if (line := self.lines.whole(stream, data)) else self.lines.feed(stream, data, framed=True)
+            at = end
+        self.rest = buf[at:]
+        return self._rows(found)
+
+    def end(self) -> list[dict]:
+        return self._rows(self.lines.flush())
+
+    def _rows(self, lines: list[LogLine]) -> list[dict]:
+        rows = []
+        for line in lines:
+            text, attrs = line["m"], ""
+            if "\x1b" in text:
+                text = _ANSI.sub("", text)  # colour codes are noise for an assistant
+            if self.details and text.startswith("com.docker.swarm."):
+                attrs, _, text = text.partition(" ")
+            self.pieces += max(1, -(-line["size"] // PIECE))
+            match = not self.grep or self.grep in text.lower()
+            shown = text
+            if len(text) > LOG_LINE_CHARS // 6:  # an escape is 6 characters at most, so a shorter one fits
+                shown = _cut_text(text[:LOG_LINE_CHARS], LOG_LINE_CHARS)
+            over = len(text) - len(shown) + max(0, line["size"] - LOG_LINE_BYTES)
+            rows.append({"time": line["t"] or None, **self.extra, "stream": "combined" if self.tty else line["s"], "text": shown, "_over": over, "_match": match, "_attrs": attrs})
+        return rows
 
 
-async def _log_lines(cx: Ctx, path: str, tty: bool, tail: int, window: tuple[int | None, int | None], timestamps: bool, details: bool = False) -> list[tuple[int, str]]:
-    params = {"stdout": "1", "stderr": "1", "timestamps": "1" if timestamps else "0", "tail": str(tail)}
+async def _log_lines(cx: Ctx, path: str, tty: bool, tail: int, window: tuple[int | None, int | None], grep: str = "", details: bool = False, **extra) -> list[dict]:
+    """The newest `tail` lines of a log as rows (see _LogReader)."""
+    params = {"stdout": "1", "stderr": "1", "timestamps": "1", "tail": str(tail)}
     if details:  # Swarm service logs: each line gets its task's labels (see service_logs)
         params["details"] = "1"
     since, until = window
     if since is not None:
         params["since"] = str(since)
     if until is None:
-        async with cx.docker._query(path, params=params) as resp:
-            return _demux(await resp.read(), tty)
+        # Docker counts the pieces of long lines, so its last `tail` can be the end of one line, and the
+        # oldest can begin in its middle: ask until there is a line before them, or no more.
+        ask = tail + 1
+        while True:
+            reader, rows = _LogReader(tty, grep, details, **extra), []
+            async with cx.docker._query(path, params={**params, "tail": str(ask)}) as resp:
+                async for chunk in resp.content.iter_any():
+                    rows += reader.feed(chunk)
+            rows += reader.end()
+            if len(rows) > tail or reader.pieces + 1 < ask or ask >= LOG_PIECES:
+                return rows[-tail:]
+            ask = min(ask * 4, LOG_PIECES)
     # With an end time the engine would cut to the newest `tail` lines of the whole log first and
     # only then drop what is after `until`, returning too few lines or none. So ask for the whole
     # window and keep its newest `tail` lines here.
     params.update(until=str(until), tail="all")
-    kept: deque[tuple[int, str]] = deque(maxlen=tail)
-    buf, scanned, started = b"", 0, time.monotonic()
+    reader = _LogReader(tty, grep, details, **extra)
+    kept: deque[dict] = deque(maxlen=tail)
+    scanned, started = 0, time.monotonic()
     async with cx.docker._query(path, params=params, timeout=STREAM_TIMEOUT) as resp:
         async for chunk in resp.content.iter_any():
             scanned += len(chunk)
             if scanned > LOG_SCAN_BYTES or time.monotonic() - started > LOG_SCAN_SECONDS:
                 raise ToolError("That time window holds too much log data to go through. Narrow it: give a later `since` (or a smaller since_minutes) together with `until`.")
-            buf += chunk
-            if tty:
-                cut = buf.rfind(b"\n") + 1
-                done, buf = buf[:cut], buf[cut:]
-            else:
-                cut = 0
-                while cut + 8 <= len(buf) and cut + 8 + int.from_bytes(buf[cut + 4 : cut + 8], "big") <= len(buf):
-                    cut += 8 + int.from_bytes(buf[cut + 4 : cut + 8], "big")
-                done, buf = buf[:cut], buf[cut:]
-            kept.extend(_demux(done, tty))
-    if buf and tty:
-        kept.extend(_demux(buf, tty))
+            kept.extend(reader.feed(chunk))
+    kept.extend(reader.end())
     return list(kept)
 
 
@@ -644,7 +736,7 @@ def _when(args: dict, key: str) -> int | None:
 
 def _log_args(cx: Ctx, args: dict) -> tuple[int, tuple[int | None, int | None], str]:
     limit = cx.profile.log_limit()
-    tail = _int(args, "tail", min(200, limit), 1, limit)
+    tail = _int(args, "tail", min(200, limit), 1, limit, cap=True)
     window = (_when(args, "since"), _when(args, "until"))
     if window[0] is not None and window[1] is not None and window[0] >= window[1]:
         raise ToolError("since must be earlier than until")
@@ -664,20 +756,7 @@ _LOG_PROPS = {
     "timestamps": {"type": "boolean", "description": "Prefix each line with its timestamp (UTC)"},
 }
 
-_STAMPED = re.compile(r"\d{4}-\d\d-\d\dT\S+")
 _STAMP = re.compile(r"(.*?T\d\d:\d\d:\d\d)(?:\.(\d+))?(.*)")
-
-
-def _log_rows(lines: list[tuple[int, str]], tty: bool, **extra) -> list[dict]:
-    """Lines read with timestamps -> {time, (service), stream, text}. A TTY merges stdout and stderr,
-    so its lines are "combined"."""
-    rows = []
-    for stream, line in lines:
-        stamp, _, text = line.partition(" ")
-        if not _STAMPED.fullmatch(stamp):
-            stamp, text = None, line
-        rows.append({"time": stamp, **extra, "stream": "combined" if tty else ("stderr" if stream == 2 else "stdout"), "text": text})
-    return rows
 
 
 def _stamp_key(stamp: str | None) -> tuple[str, str, str]:
@@ -709,10 +788,17 @@ def _log_out(data: dict, rows: list[dict], stamps: bool, label: str = "", cap: s
     """Log rows as data (the newest that fit, see _within) and as text the way the tools always showed
     them: `label` names a row field put in front of each line, padded (the service, for a project).
     `cap`: _log_cap's note, when the request was cut to the connection's maximum."""
+    left_out = {}
+    for i, r in enumerate(rows):
+        if r.get("_over"):
+            left_out[i] = f" … ({r['_over']:,} more characters of this line left out)"
+    rows = [{**{k: v for k, v in r.items() if not k.startswith("_")}, "text": r["text"] + left_out.get(i, "")} for i, r in enumerate(rows)]
     rows, omitted = _within(rows, newest_last=True)
     data["lines"] = rows
     if cap:
         data["truncated"] = _truncated("lines", "newest", None, cap)
+    if cut := sum(i >= omitted for i in left_out):
+        _add_truncated(data, _truncated("text", "first", None, f"only the start of {'one very long line' if cut == 1 else f'{cut} very long lines'} is given; `contains` looks through the first {LOG_LINE_BYTES // 1024 // 1024} MB of each"))
     if omitted:
         _add_truncated(data, _truncated("lines", "newest", omitted, f"{omitted} older lines left out to keep the answer small; ask for fewer lines (tail) or a narrower window (since / until)"))
     if not rows:
@@ -755,6 +841,7 @@ async def _sweep_unstarted(cx: Ctx) -> int:
         return 0
     filters = json.dumps({"label": [f"{HELPER_LABEL}=mcp"], "status": ["created"]})
     removed = 0
+    # busy: Pierside's own helpers only
     for c in await cx.get("containers/json", all="1", filters=filters):
         if now - (c.get("Created") or 0) < UNSTARTED_AGE_S:
             continue
@@ -847,6 +934,7 @@ _KILL_TREE_SCAN = False  # tests: find children through /proc/*/stat, as on a ke
 async def _remove_stopper(cx: Ctx, hid: str) -> None:
     """Remove the stopping helper. `stop` first, so a script cut short gets TERM and its EXIT trap lets
     the frozen tree go on before the container goes."""
+    # busy: Pierside's own helper
     try:
         await cx.post(f"containers/{hid}/stop", t=5)
     except aiodocker.DockerError:
@@ -898,6 +986,7 @@ async def _stop_exec(cx: Ctx, cid: str, exe, after_end: bool = False, within: fl
                 "SecurityOpt": ["label=disable", "apparmor=unconfined"],
             },
         }
+        # busy: Pierside's own helper
         hid = (await cx.post("containers/create", config))["Id"]
         # The wait is opened before the start: the engine registers it and sends the headers at once
         # (API >= 1.30), so a script that ends at once can't be removed (AutoRemove) before the wait
@@ -1088,13 +1177,14 @@ class _TooMuchOutput(ToolError):
         self.out = out
 
 
-async def _run_tool(cx: Ctx, c: dict, cmd: list[str], what: str, stop_after: int = 0, limit: int = EXEC_READ_BYTES, name: str = "", stop: bool = False) -> str:
+async def _run_tool(cx: Ctx, c: dict, cmd: list[str], what: str, stop_after: int = 0, limit: int = EXEC_READ_BYTES, name: str = "", stop: bool = False, errors: list[str] | None = None) -> str:
     """Run a small utility (grep, find…) in a container; ToolError with its message if it fails.
     With `stop_after`, the utility is killed inside the container after that many seconds. Output past
     `limit` bytes isn't read: _TooMuchOutput. `name`: the program to name in messages and to judge the
     exit code by, when `cmd` is a script that runs it (`sh -c …`). `stop` (with `stop_after`): no
     watchdog; past the time the exec and everything it started is stopped from outside (_stop_exec),
-    for a script whose children the watchdog's signal can't reach (a `$(…)` blocked on a FIFO)."""
+    for a script whose children the watchdog's signal can't reach (a `$(…)` blocked on a FIFO). What it printed as errors although the call goes on is
+    added to `errors`: only to know that there was something, as the text comes from the container."""
     prog = name or cmd[0]
     if c.get("State") != "running":
         raise ToolError(f"The container must be running to {what}")
@@ -1116,6 +1206,8 @@ async def _run_tool(cx: Ctx, c: dict, cmd: list[str], what: str, stop_after: int
     # grep: 1 = no match. A search (the only caller with `stop_after`) also goes on past files it may not open (1 or 2).
     if code != 0 and not (prog in ("grep", "find") and ((code == 1 and not err.strip()) or (stop_after and code in (1, 2)))):
         raise ToolError(err.strip() or f"{prog} exited with {code}")
+    if errors is not None and err.strip():
+        errors.append(err)
     return out
 
 
@@ -1256,14 +1348,56 @@ def _go_mode(st_mode: int) -> int:
     return mode
 
 
+async def _on_swappable(cx: Ctx, cid: str) -> bool:
+    """Whether this running container mounts a host folder that a container this connection can reach could
+    have replaced by a link since: the archive API would follow it. (Not running: _check_stopped.)"""
+    if cid not in cx.swappable:
+        info = await cx.get(f"containers/{cid}/json")
+        cx.swappable[cid] = bool((info.get("State") or {}).get("Running") and await _swappable(cx, [info]))
+    return cx.swappable[cid]
+
+
+async def _stat_inside(cx: Ctx, cid: str, path: str) -> dict | None | str:
+    """_stat inside a running container, whose own mounts stay what they were. "nosh" when it has no `sh` or
+    `stat`, "stopped" when it isn't running (as _read_live)."""
+    async def look(user: str):
+        try:
+            return await _exec_raw(cx, cid, ["sh", "-c", _STAT_ONE, "sh", path], user=user, env=_ROOT_ENV)
+        except aiodocker.DockerError as e:
+            if e.status == 409:
+                return "stopped"
+            if _NO_SH.search(str(e.message or "")):
+                return "nosh"
+            raise ToolError(f"Couldn't look at {path} in the container ({e.message})")
+
+    def nosh(got) -> bool:
+        code, out, _err, _cut, _ = got
+        return code == 127 or (out.startswith(b"OCI runtime exec failed") and bool(_NO_SH.search(out.decode("utf-8", "replace"))))
+
+    got = await look("0")
+    if not isinstance(got, str) and got[0] in (1, 2) and not nosh(got):
+        # Not there, or root may not look (--cap-drop ALL): what the container's own user sees.
+        own = await look("")
+        if not isinstance(own, str) and own[0] == 0:
+            got = own
+    if isinstance(got, str):
+        return got
+    return "nosh" if nosh(got) else _stat_said(path, got)
+
+
 async def _stat_via_helper(cx: Ctx, cid: str, path: str) -> dict | None:
     """_stat inside the container, as root, through its helper: the same fields the archive API gives."""
-    code, out, err, _cut, _ = await _exec_raw(cx, cid, ["sh", "-c", _STAT_ONE, "sh", path], user="0", env=_ROOT_ENV)
+    return _stat_said(path, await _exec_raw(cx, cid, ["sh", "-c", _STAT_ONE, "sh", path], user="0", env=_ROOT_ENV))
+
+
+def _stat_said(path: str, got: tuple) -> dict | None:
+    """What _STAT_ONE printed, as the archive API gives it; None: nothing is there."""
+    code, out, err, _cut, _ = got
     if code == 2:
         return None
     first, _, link = out.decode("utf-8", "surrogateescape").partition("\n")
     parts = first.split()
-    if code != 0 or len(parts) != 3:
+    if code not in (0, None) or len(parts) != 3:
         raise ToolError(f"Couldn't look at {path}: {err.decode('utf-8', 'replace').strip() or 'no answer'}")
     raw, size, mtime = parts
     st_mode = int(raw, 16)
@@ -1282,6 +1416,13 @@ async def _stat_via_helper(cx: Ctx, cid: str, path: str) -> dict | None:
 async def _stat(cx: Ctx, cid: str, path: str) -> dict | None:
     if cid in _VIA_HELPER.get():
         return await _stat_via_helper(cx, cid, path)
+    if await _on_swappable(cx, cid):
+        stat = await _stat_inside(cx, cid, path)
+        if not isinstance(stat, str):
+            return stat
+        if stat == "stopped":
+            await _not_running(cx, cid)
+        await _check_archive(cx, cid, path)
     try:
         async with cx.docker._query(f"containers/{cid}/archive", method="HEAD", params={"path": path}) as resp:
             header = resp.headers.get("X-Docker-Container-Path-Stat")
@@ -1410,6 +1551,40 @@ async def _refuse_hidden(cx: Ctx, cid: str, path: str) -> None:
         )
 
 
+async def _check_archive(cx: Ctx, cid: str, path: str) -> None:
+    """Before the archive API is used on `path`: it mounts the container's host folders again, by their path,
+    for every call, and follows a symbolic link there. Looking for a link isn't enough while a container this
+    connection can reach is running and could put one there at any moment: then `path` is refused, else a link
+    that is there already. The running ones are looked at last, since the search for links takes a while."""
+    info = await cx.get(f"containers/{cid}/json")
+    on = [m for m in info.get("Mounts") or [] if path == (at := (m.get("Destination") or "/").rstrip("/")) or path.startswith(at + "/")]
+    folders = await _swappable(cx, [{"Mounts": on}])
+    if not folders:
+        return
+
+    async def nobody_can() -> None:
+        writable, _, _ = await _reachable_folders(cx, running=True)
+        for f in folders:
+            if w := next((w for w in writable if _below(f, w)), None):
+                raise Denied(
+                    f"{path} is on the mounted folder {f}, and a running container this connection can reach may write to {w} above it, so it could replace that folder by a link. "
+                    "Docker's file copy, the only way into this container now, would follow it. Use the file through that container, or start this one first if it is stopped"
+                )
+
+    await nobody_can()
+    for source, link in await _links(cx, folders):
+        raise Denied(
+            f"{path} can't be used: it is on the mounted folder {source}, and {link} is a symbolic link on the engine's host now, {_LEFT_LINK}"
+        )
+    await nobody_can()
+
+
+async def _check_stopped(cx: Ctx, c: dict, path: str) -> None:
+    """_check_archive for a container that isn't running, before anything about `path` is looked at."""
+    if c.get("State") in _ENDED:
+        await _check_archive(cx, c["Id"], path)
+
+
 def _refuse_paused(c: dict) -> None:
     """Early, from the container list (the exec's 409 is checked again at the time): a clear answer
     before any path is checked through the archive API, which sees the wrong folder under a mount."""
@@ -1510,7 +1685,7 @@ async def _read_text(cx: Ctx, cid: str, path: str, args: dict, root: str = "", l
     archive API when the exec says it isn't running).
     `helper`: `cid` is Pierside's own helper (its programs can be trusted with a privileged exec)."""
     start = _int(args, "start_line", 1, 1, 10**9)
-    count = _int(args, "max_lines", 2000, 1, 5000)
+    count = _int(args, "max_lines", 2000, 1, 5000, cap=True)
     stat = await _no_symlinks(cx, cid, path, root)
     if stat["mode"] & MODE_TYPE:
         raise ToolError(f"{path} is a folder, not a file" if stat["mode"] & MODE_DIR else f"{path} is not a regular file")
@@ -1525,6 +1700,7 @@ async def _read_text(cx: Ctx, cid: str, path: str, args: dict, root: str = "", l
         state = await _not_running(cx, cid) if data == "stopped" else None
         if data == "nosh":
             await _refuse_hidden(cx, cid, root + path)
+        await _check_archive(cx, cid, root + path)
         async with cx.docker._query(f"containers/{cid}/archive", params={"path": root + path}) as resp:
             blob = await resp.read()
         if state is not None:
@@ -1605,11 +1781,18 @@ async def _put_tar(cx: Ctx, cid: str, directory: str, info: tarfile.TarInfo, dat
 # ---- engines -----------------------------------------------------------------------------------------
 
 
-def engine_name(engine_id: str) -> str:
+def _plain_name(engine_id: str) -> str:
     if engine_id == LOCAL_ID:
         return hostenv.local_engine_name()
     cfg = engines.registry.engines.get(engine_id)
     return cfg.name if cfg else engine_id
+
+
+def engine_name(engine_id: str) -> str:
+    """How an engine is called in answers and questions: with its id when another one has the same name."""
+    name = _plain_name(engine_id)
+    twins = sum(_plain_name(e).strip().lower() == name.strip().lower() for e in known_engines())
+    return f"{name} ({engine_id})" if twins > 1 else name
 
 
 def known_engines() -> list[str]:
@@ -1618,12 +1801,14 @@ def known_engines() -> list[str]:
 
 
 def find_engine(ref, among: list[str]) -> str | None:
-    """The engine of `among` that `ref` names (id, name, or `local`; case doesn't matter)."""
+    """The engine of `among` that `ref` names (id, name, or `local`; case doesn't matter). An id comes first;
+    a name that several of Pierside's engines have is refused, also when only one of them is in `among`."""
     wanted = str(ref).strip().lower()
-    for engine_id in among:
-        if wanted in (engine_id.lower(), engine_name(engine_id).lower()) or (engine_id == LOCAL_ID and wanted == "local"):
-            return engine_id
-    return None
+    known = list(dict.fromkeys([*among, *known_engines()]))
+    found = [e for e in known if wanted == e.lower()] or [e for e in known if wanted == engine_name(e).lower()] or [e for e in known if wanted == _plain_name(e).strip().lower()]
+    if len(found) > 1:
+        raise ToolError(f"{len(found)} engines are called {str(ref).strip()!r}. Nothing was done; name one by its id: {', '.join(found)} (list_engines says which is which)")
+    return found[0] if found and found[0] in among else None
 
 
 _ACTION_TEXT = {
@@ -1989,7 +2174,7 @@ async def disk_usage(cx: Ctx, args: dict) -> Out:
     "read",
     "Recent engine events: containers starting, stopping, dying (with exit code), running out of memory, health changes; image, volume and network changes. "
     "Only for the containers this connection covers, and for images, volumes and networks only with the permission to see them.",
-    {"since_minutes": {"type": "number", "description": "How far back to look (default 60, at most 1440)"}, "limit": {"type": "integer", "description": "Newest N events (default 200)"}},
+    {"since_minutes": {"type": "number", "description": "How far back to look (default 60, at most 1440)"}, "limit": {"type": "integer", "description": "Newest N events (default 200, at most 2000)"}},
     out=_obj(
         events=_arr(_obj(time=_S, type=_null(_S), action=_null(_S), name=_S, exitCode=_opt(_S), image=_opt(_S), signal=_opt(_S))),
         truncated=_TRUNCATED,
@@ -2000,7 +2185,7 @@ async def engine_events(cx: Ctx, args: dict) -> Out:
         minutes = max(1.0, min(1440.0, float(args.get("since_minutes") or 60)))
     except (TypeError, ValueError):
         raise ToolError("since_minutes must be a number")
-    limit = _int(args, "limit", 200, 1, 2000)
+    limit = _int(args, "limit", 200, 1, 2000, cap=True)
     now = int(time.time())
     async with cx.docker._query("events", params={"since": str(int(now - minutes * 60)), "until": str(now)}) as resp:
         data = await resp.read()
@@ -2041,10 +2226,12 @@ async def engine_events(cx: Ctx, args: dict) -> Out:
             if attrs.get(key):
                 row[key] = attrs[key]
         rows.append(row)
-    rows, omitted = _within(rows[-limit:], newest_last=True)
+    found = len(rows)
+    rows, _ = _within(rows[-limit:], newest_last=True)
+    omitted = found - len(rows)  # beyond `limit` too: an old crash left out silently would look as if it hadn't happened
     data: dict = {"events": rows}
     if omitted:
-        data["truncated"] = _truncated("events", "newest", omitted, f"{omitted} older events left out to keep the answer small; ask for fewer (limit) or a shorter period (since_minutes)")
+        data["truncated"] = _truncated("events", "newest", omitted, f"{omitted} older events left out; for those ask with a higher limit (at most 2000), for a smaller answer with a shorter period (since_minutes)")
     return _json_out(data, "events", "No events in that period.")
 
 
@@ -2089,9 +2276,8 @@ async def container_logs(cx: Ctx, args: dict) -> Out:
     info = await cx.get(f"containers/{c['Id']}/json")
     limit = cx.profile.log_limit()
     tty = bool((info.get("Config") or {}).get("Tty"))
-    rows = _log_rows(await _log_lines(cx, f"containers/{c['Id']}/logs", tty, limit if grep else tail, window, True), tty)
-    if grep:
-        rows = [r for r in rows if grep in r["text"].lower()][-tail:]
+    rows = await _log_lines(cx, f"containers/{c['Id']}/logs", tty, limit if grep else tail, window, grep)
+    rows = [r for r in rows if r["_match"]][-tail:]
     return _log_out({"container": _name(c)}, rows, bool(args.get("timestamps")), cap=_log_cap(cx, args, len(rows)))
 
 
@@ -2316,6 +2502,26 @@ async def container_run_command(cx: Ctx, args: dict) -> Out:
     return Out({"container": _name(c), "command": command}, command)
 
 
+ANSWER_S = 5  # what a stop or start leaves of the call's time to say how far it got
+
+
+class StillGoing(ToolError):
+    """The call's time is over; what was begun goes on in the engine and here."""
+
+
+async def _in_time(cx: Ctx, coro) -> None:
+    """A stop, start or restart within the call's time: a container that ignores the stop signal is waited for
+    by its own stop timeout, which can be longer. Cut off here, it would go on in the engine all the same,
+    and a restart could end stopped; so it goes on, and the answer says so."""
+    task = _in_background(cx, coro)
+    left = cx.left(ANSWER_S)
+    done, _ = await asyncio.wait({task}, timeout=None if left == float("inf") else left)
+    if not done:
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # nobody asks for it any more
+        raise StillGoing("still going on when the call's time was over; check with list_containers")
+    task.result()
+
+
 _DELETE_OK = {"type": "boolean", "description": "Allow stopping or killing a container that was started with --rm: Docker deletes it then, with its unnamed volumes"}
 
 
@@ -2354,7 +2560,15 @@ async def control_container(cx: Ctx, args: dict) -> Out:
         params["signal"] = signal
     if action in ("stop", "kill") and not args.get("delete_ok"):
         await _refuse_auto_removed(cx, [c], action)
-    await cx.post(f"containers/{c['Id']}/{'unpause' if action == 'resume' else action}", **params)
+    going = False
+    try:
+        if action in ("start", "restart"):
+            await _in_time(cx, _start(cx, c, action == "restart"))
+        else:
+            cx.free(c["Id"])
+            await _in_time(cx, cx.post(f"containers/{c['Id']}/{'unpause' if action == 'resume' else action}", **params))
+    except StillGoing:
+        going = True
 
     async def state_now() -> str | None:
         try:
@@ -2365,6 +2579,8 @@ async def control_container(cx: Ctx, args: dict) -> Out:
             raise
 
     state = await state_now()
+    if going:
+        return Out({"container": _name(c), "action": action, "state": state}, f"{_name(c)}: the {action} is still going on (the container takes its time to stop); state is now {state}. Check again with list_containers.")
     # A signal other than KILL leaves the process to end in its own time: give it a moment, so the state
     # told isn't the one read before it had a chance to.
     deadline = time.monotonic() + 3
@@ -2375,6 +2591,18 @@ async def control_container(cx: Ctx, args: dict) -> Out:
     if action == "kill" and state == "running":
         text += f" (it got {params['signal']} and may still be shutting down, or it handles that signal and goes on; check again with list_containers)"
     return Out({"container": _name(c), "action": action, "state": state}, text)
+
+
+async def _check_new_name(cx: Ctx, c: dict, new: str) -> None:
+    """A renamed container answers to its new name on each of its networks."""
+    for name, net in ((c.get("NetworkSettings") or {}).get("Networks") or {}).items():
+        try:
+            n = await cx.get(f"networks/{net.get('NetworkID') or name}")  # never started: no id yet
+        except aiodocker.DockerError as e:
+            if e.status == 404:  # a stopped container's network, deleted since
+                continue
+            raise
+        await _check_names(cx, n, [new], c["Id"])
 
 
 @tool(
@@ -2393,6 +2621,8 @@ async def rename_container(cx: Ctx, args: dict) -> Out:
         raise ToolError("Not a valid container name")
     if not _shared(cx.profile, {**c, "Names": ["/" + new]}):
         raise Denied(f"A container named {new!r} would no longer be shared with this connection")
+    await _check_new_name(cx, c, new)
+    cx.free(c["Id"])
     renames.add(cx.engine, c["Id"], _name(c))
     await cx.post(f"containers/{c['Id']}/rename", name=new)
     return Out({"container": _name(c), "newName": new}, f"{_name(c)} is now named {new}")
@@ -2409,6 +2639,7 @@ async def rename_container(cx: Ctx, args: dict) -> Out:
 )
 async def delete_container(cx: Ctx, args: dict) -> Out:
     c = await _resolve(cx, args.get("container"))
+    cx.free(c["Id"])
     await cx.docker._query_json(f"containers/{c['Id']}", method="DELETE", params={"force": "true" if args.get("force") else "false", "v": "true" if args.get("remove_volumes") else "false"})
     return Out({"container": _name(c), "deleted": True}, f"{_name(c)} deleted")
 
@@ -2428,42 +2659,78 @@ def _bind_path(source: str) -> str:
     return posixpath.normpath("/" + source.lstrip("/"))  # also folds //, /./ and /../
 
 
-def _bind_refused(source: str) -> bool:
+def _bind_refused(source: str, more: tuple[str, ...] = ()) -> bool:
     """Whether a host path may not be mounted: a system folder, anything inside one, or a folder that
-    contains one."""
+    contains one. `more`: the engine's own folders (_engine_folders)."""
     path = _bind_path(source)
     if path == "/" or "docker.sock" in path:
         return True
-    return any(path == p or path.startswith(p + "/") or p.startswith(path + "/") for p in _NO_BIND)
-
-
-def _below(path: str, folder: str) -> bool:
-    """Strictly inside `folder`. The folder itself is safe to mount again: a container that mounts it
-    can't turn its own mount point into a link, only what is inside."""
-    return path != folder and (folder == "/" or path.startswith(folder.rstrip("/") + "/"))
+    return any(path == p or path.startswith(p + "/") or p.startswith(path + "/") for p in (*_NO_BIND, *more))
 
 
 # Prints each given host path (as seen under /host) that has a symbolic link in it, with the link.
 _LINK_PROBE = 'set -f; for p; do q=""; IFS=/; for part in $p; do [ -n "$part" ] || continue; q="$q/$part"; if [ -L "/host$q" ]; then printf "%s\\t%s\\n" "$p" "$q"; break; fi; done; unset IFS; done'
 
 
-async def _check_binds(cx: Ctx, sources: list[str]) -> None:
-    """Refuse host paths that could lead somewhere else than they say. Docker follows symbolic links in a
-    bind source, so a link made in an allowed folder (e.g. /tmp/x -> /run) would hand over the Docker
-    socket. Refused: any source with a symbolic link in it (checked on the engine's host), and any source
-    below a folder that a container this connection can reach mounts writable (it could put a link there
-    between this check and the start)."""
-    if not sources:
-        return
-    writable: list[str] = []
+async def _engine_folders(cx: Ctx) -> tuple[str, ...]:
+    """Where this engine keeps its data and its socket, wherever the user put them. An engine that doesn't
+    say leaves the fixed list (_NO_BIND)."""
+    try:
+        root = (await cx.get("info")).get("DockerRootDir")
+    except aiodocker.DockerError:
+        root = None
+    cfg = engines.registry.engines.get(cx.engine)
+    return tuple(_bind_path(p) for p in (root, getattr(cfg, "socketPath", None)) if p)
+
+
+def _volume_folder(v: dict | None) -> str | None:
+    """The host folder that a volume really is (the local driver's o=bind, device=/x), or None."""
+    options = (v or {}).get("Options") or {}
+    device = str(options.get("device") or "")
+    return _bind_path(device) if device.startswith("/") and {"bind", "rbind"} & set(str(options.get("o") or "").split(",")) else None
+
+
+async def _folder_volumes(cx: Ctx) -> dict[str, str]:
+    """The engine's volumes that are host folders: name -> folder."""
+    return {v["Name"]: folder for v in (await cx.get("volumes")).get("Volumes") or [] if (folder := _volume_folder(v))}
+
+
+def _mounted_folder(m: dict, volumes: dict[str, str]) -> str | None:
+    """The host folder of one entry of a container's Mounts, also when it is mounted as a volume."""
+    if m.get("Type") == "bind" and m.get("Source"):
+        return _bind_path(m["Source"])
+    return volumes.get(m.get("Name") or "") if m.get("Type") == "volume" else None
+
+
+_ENDED = ("created", "exited", "dead")
+
+
+async def _reachable_folders(cx: Ctx, running: bool = False) -> tuple[set[str], set[str], dict[str, str]]:
+    """The host folders that containers this connection can reach mount: (writable ones, all of them),
+    and _folder_volumes. `running`: only of those that could do something right now, with those it can't
+    reach (any more) that write to a remembered folder: what the assistant left running there goes on."""
+    known = remembered.of(cx.engine) if running else set()
+    volumes = await _folder_volumes(cx)
+    writable: set[str] = set()
+    mounted: set[str] = set()
     for c in await cx.get("containers/json", all="1"):
-        if not (_shared(cx.profile, c) or RUN_LABEL in (c.get("Labels") or {})):
+        reachable = _reachable(cx, c)
+        if (running and c.get("State") in _ENDED) or (not reachable and (not known or _protected(c))):
             continue
-        writable += [m["Source"] for m in c.get("Mounts") or [] if m.get("Type") == "bind" and m.get("RW") and m.get("Source")]
-    for source in sources:
-        hit = next((w for w in writable if _below(source, _bind_path(w))), None)
-        if hit:
-            raise Denied(f"Mounting {source} isn't allowed: it lies in {hit}, which a container this connection can reach mounts writable")
+        for m in c.get("Mounts") or []:
+            if folder := _mounted_folder(m, volumes):
+                if not reachable and not any(_overlap(folder, k) and not _below(k, folder) for k in known):
+                    continue
+                mounted.add(folder)
+                if m.get("RW"):
+                    writable.add(folder)
+    return writable, mounted, volumes
+
+
+async def _links(cx: Ctx, sources: list[str]) -> list[tuple[str, str]]:
+    """The given host paths that have a symbolic link in them, on the engine's host: (path, link)."""
+    if not sources:
+        return []
     await _ensure_helper_image(cx)
     config = {
         "Image": HELPER_IMAGE,
@@ -2472,6 +2739,7 @@ async def _check_binds(cx: Ctx, sources: list[str]) -> None:
         "NetworkDisabled": True,
         "HostConfig": {"AutoRemove": True, "NetworkMode": "none", "Mounts": [{"Type": "bind", "Source": "/", "Target": "/host", "ReadOnly": True}]},
     }
+    # busy: Pierside's own helper
     cid = (await cx.post("containers/create", config))["Id"]
     try:
         await cx.post(f"containers/{cid}/start")
@@ -2483,31 +2751,125 @@ async def _check_binds(cx: Ctx, sources: list[str]) -> None:
             pass
     if code != 0:
         raise ToolError(f"Couldn't check the mount paths on the engine's host ({err.strip() or code}); nothing was started")
-    for line in out.splitlines():
-        source, _, link = line.partition("\t")
-        if source:
-            raise Denied(f"Mounting {source} isn't allowed: {link} is a symbolic link on the engine's host; give the real path (it must be allowed too)")
+    return [(source, link) for source, _, link in (line.partition("\t") for line in out.splitlines()) if source]
+
+
+async def _check_binds(cx: Ctx, sources: list[str], writes: list[str]) -> None:
+    """Refuse host paths that could lead somewhere else than they say. Docker follows symbolic links in a
+    bind source, at every start of the container, so a link made in an allowed folder (e.g. /tmp/x -> /run)
+    would hand over the Docker socket. Refused: any source with a symbolic link in it (checked on the
+    engine's host), any source below a folder that a container this connection can reach mounts writable
+    (it could put a link there later), and the other way round: writing (`writes`, those of `sources`
+    mounted writable) to a folder that holds one that such a container, or this same call, mounts."""
+    if not sources:
+        return
+    for source in sources:
+        if short_name(source):
+            raise Denied(f"Mounting {source} isn't allowed: it has a Windows short name (~1) in it; give the folder's full name")
+    writable, mounted, _ = await _reachable_folders(cx)
+    for source in sources:
+        if hit := next((w for w in writable if _below(source, w)), None):
+            raise Denied(f"Mounting {source} isn't allowed: it lies in {hit}, which a container this connection can reach mounts writable")
+    for source in writes:
+        if hit := next((s for s in sources if _below(s, source)), None):
+            raise Denied(f"Mounting {source} writable together with {hit} in it isn't allowed: the container could put a symbolic link in its place. Mounting {source} with :ro works")
+        if hit := next((s for s in mounted if _below(s, source)), None):
+            raise Denied(f"Mounting {source} writable isn't allowed: a container this connection can reach mounts {hit}, which lies in it, and a symbolic link could be put in its place. Mounting it with :ro works")
+    for source, link in await _links(cx, sources):
+        raise Denied(f"Mounting {source} isn't allowed: {link} is a symbolic link on the engine's host; give the real path (it must be allowed too)")
+
+
+async def _swappable(cx: Ctx, containers: list[dict]) -> list[str]:
+    """The host folders these containers (list rows or inspects) mount that a container this connection can
+    reach, or one a connection could reach before (mcp_folders), could have replaced by a link since.
+    Ordinary Compose projects have such pairs (.:/app and ./data:/data), so only a link that is really
+    there is refused (_check_start)."""
+    if cx.profile.host_mounts() or not any(m.get("Type") in ("bind", "volume") for c in containers for m in c.get("Mounts") or []):
+        return []
+    writable, _, volumes = await _reachable_folders(cx)
+    writable |= remembered.of(cx.engine)
+    folders = {f for c in containers for m in c.get("Mounts") or [] if (f := _mounted_folder(m, volumes))}
+    return sorted(f for f in folders if any(_below(f, w) for w in writable))
+
+
+_LEFT_LINK = (
+    "in a folder that a container this connection can reach mounts writable, or one that an AI connection could reach did before. "
+    "Docker would follow the link. The user should look at that folder first. If the link is the user's own, "
+    "the container can be made with the real path instead, or the user can start it in Pierside."
+)
+
+
+async def _refuse_swapped(cx: Ctx, folders: list[str]) -> None:
+    for source, link in await _links(cx, folders):
+        raise Denied(
+            f"Starting it isn't allowed: it mounts {source}, and {link} is a symbolic link on the engine's host now, {_LEFT_LINK}"
+        )
+
+
+async def _check_start(cx: Ctx, containers: list[dict]) -> None:
+    """Before containers are started: Docker looks up a mounted folder's path again at every start."""
+    await _refuse_swapped(cx, await _swappable(cx, containers))
+
+
+async def _start(cx: Ctx, c: dict, restart: bool) -> None:
+    """Start or restart a container, after _check_start. A restart waits for the stop, which the container
+    itself can use to tell another one to put the link there: then stop, look, start. Docker deletes a
+    --rm container at a stop, so that one is restarted in one go."""
+    folders = await _swappable(cx, [c])
+    await _refuse_swapped(cx, folders)
+    cx.free(c["Id"])
+    if not restart or not folders or ((await cx.get(f"containers/{c['Id']}/json")).get("HostConfig") or {}).get("AutoRemove"):
+        await cx.post(f"containers/{c['Id']}/{'restart' if restart else 'start'}")
+        return
+    await cx.post(f"containers/{c['Id']}/stop")
+    try:
+        await _refuse_swapped(cx, folders)
+    except Denied as e:
+        raise Denied(f"{e} It was stopped for the restart and stays stopped.") from e
+    await cx.post(f"containers/{c['Id']}/start")
+
+
+def _before_start(cx: Ctx):
+    """recreate.replace's `before_start`: the finished new container, looked at just before its start."""
+    from app.services.recreate import RecreateError, Unsafe
+
+    async def look(docker: aiodocker.Docker, cid: str) -> None:
+        own = replace(cx, docker=docker)  # the replacement's own connection: it outlives this call
+        info = await own.get(f"containers/{cid}/json")
+        if _protected_labels((info.get("Config") or {}).get("Labels")):
+            raise RecreateError(f"the image {(info.get('Config') or {}).get('Image')} isn't available to this connection")
+        await _remember(own, [info])
+        folders = await _swappable(own, [info])
+        try:
+            await _refuse_swapped(own, folders)
+        except (Denied, ToolError, aiodocker.DockerError) as e:
+            raise Unsafe(str(e)) from e
+
+    return look
 
 
 async def _checked_volumes(cx: Ctx, specs: list) -> list[dict]:
     """Mounts a new container may get (run_container, edit_container), each "name:/path" or
     "/host/path:/path", optionally :ro / :rw: host folders by _bind_refused and _check_binds (unless the
-    user switched host mounts on), volumes by their labels and scope. Returns {spec, kind, source,
-    target, readOnly} per spec; Denied / ToolError for the first that isn't allowed."""
+    user switched host mounts on), volumes by their labels and scope, and as host folders when they are
+    one (_volume_folder). Returns {spec, kind, source, folder, target, readOnly} per spec; Denied / ToolError for the first that isn't allowed."""
     if not isinstance(specs, list):
         raise ToolError("volumes must be a list of name:/path or /host/path:/path")
     out: list[dict] = []
     host_sources: list[str] = []
+    writes: list[str] = []
+    more = await _engine_folders(cx) if specs and not cx.profile.host_mounts() else ()
     for spec in specs:
         parts = str(spec).split(":")
         if len(parts) not in (2, 3) or not parts[1].startswith("/") or (len(parts) == 3 and parts[2] not in ("ro", "rw")):
             raise ToolError(f"Bad volume {spec!r}; use name:/path or /host/path:/path, optionally :ro")
         source = parts[0]
-        if source.startswith("/"):
+        folder = _bind_path(source) if source.startswith("/") else None
+        read_only = parts[2:] == ["ro"]
+        if folder:
             if not cx.profile.host_mounts():
-                if _bind_refused(source):
+                if _bind_refused(source, more):
                     raise Denied(f"Mounting {source} isn't allowed: it is, holds or lies inside a system folder, which would give the container control over Docker or the host")
-                host_sources.append(_bind_path(source))
         elif not _NAME.fullmatch(source):
             raise ToolError(f"Bad volume {spec!r}; the source is a volume name or an absolute host path")
         else:
@@ -2524,14 +2886,21 @@ async def _checked_volumes(cx: Ctx, specs: list) -> list[dict]:
                 raise Denied(f"Mounting the existing volume {source} needs the See volumes permission; a new volume name works without it")
             if existing and not await _volume_in_scope(cx, source):
                 raise Denied(f"The volume {source} is used by containers this connection doesn't cover")
-        out.append({"spec": str(spec), "kind": "bind" if source.startswith("/") else "volume", "source": source, "target": parts[1], "readOnly": len(parts) == 3 and parts[2] == "ro"})
-    await _check_binds(cx, list(dict.fromkeys(host_sources)))
+            folder = _volume_folder(existing)
+            if folder and not cx.profile.host_mounts() and _bind_refused(folder, more):
+                raise Denied(f"Mounting the volume {source} isn't allowed: it is the host's folder {folder}, which is, holds or lies inside a system folder")
+        if folder and not cx.profile.host_mounts():
+            host_sources.append(folder)
+            if not read_only:
+                writes.append(folder)
+        out.append({"spec": str(spec), "kind": "bind" if source.startswith("/") else "volume", "source": source, "folder": folder, "target": parts[1], "readOnly": read_only})
+    await _check_binds(cx, list(dict.fromkeys(host_sources)), list(dict.fromkeys(writes)))
     await _guard_shared_mounts(cx, [m for m in out if not m["readOnly"]])
     return out
 
 
 def _overlap(a: str, b: str) -> bool:
-    a, b = a.rstrip("/") + "/", b.rstrip("/") + "/"
+    a, b = spelled(a).rstrip("/") + "/", spelled(b).rstrip("/") + "/"
     return a.startswith(b) or b.startswith(a)
 
 
@@ -2541,11 +2910,13 @@ async def _guard_shared_mounts(cx: Ctx, mounts: list[dict]) -> None:
     if not mounts or cx.profile.show_env() or cx.profile.allows("exec"):
         return
     volumes = {m["source"] for m in mounts if m["kind"] == "volume"}
-    folders = [_bind_path(m["source"]) for m in mounts if m["kind"] == "bind"]
+    folders = [m["folder"] for m in mounts if m["folder"]]
+    known = await _folder_volumes(cx) if folders else {}
     for c in await _containers(cx):
         for has in c.get("Mounts") or []:
-            source = has.get("Name") if has.get("Type") == "volume" else _bind_path(has["Source"]) if has.get("Type") == "bind" and has.get("Source") else None
-            if not source or not (source in volumes if has["Type"] == "volume" else any(_overlap(source, f) for f in folders)):
+            folder = _mounted_folder(has, known)
+            source = has.get("Name") if has.get("Type") == "volume" else folder
+            if not source or not ((has["Type"] == "volume" and source in volumes) or (folder and any(_overlap(folder, f) for f in folders))):
                 continue
             info = await cx.get(f"containers/{c['Id']}/json")
             try:
@@ -2560,6 +2931,70 @@ async def _guard_shared_mounts(cx: Ctx, mounts: list[dict]) -> None:
                 )
 
 
+async def _usable_image(cx: Ctx, ref: str) -> None:
+    """Refuse Pierside's own images (snapshots of stopped containers) and extensions' for a container or a
+    service: with their labels it would be hidden from this connection, which then couldn't remove it.
+    One that isn't on the engine passes; the caller says so."""
+    try:
+        info = await cx.get(f"images/{ref}/json")
+    except aiodocker.DockerError as e:
+        if e.status == 404:
+            return
+        raise
+    if _protected_labels((info.get("Config") or {}).get("Labels")):
+        raise Denied(f"The image {ref} isn't available to this connection")
+
+
+def _on_network(c: dict, n: dict) -> bool:
+    """Whether a container (list row) is on the network, a stopped one too. Not the list's own network
+    filter: it misses containers that were never started, whose networks have no id yet."""
+    return any(name == n["Name"] or net.get("NetworkID") == n["Id"] for name, net in ((c.get("NetworkSettings") or {}).get("Networks") or {}).items())
+
+
+async def _joinable(cx: Ctx, n: dict) -> None:
+    """Refuse a network that others are on and none of this connection's containers, unless the connection
+    may see or connect networks: a new container there reaches what they don't publish."""
+    if n.get("Name") == "bridge" or cx.profile.allows("networks") or cx.profile.allows("netconnect"):
+        return
+    there = [c for c in await cx.get("containers/json", all="1") if _on_network(c, n)]
+    if any(_shared(cx.profile, c) for c in there) or (not there and n.get("Scope") != "swarm"):  # a swarm's other nodes aren't seen
+        return
+    raise Denied(f"Putting a container on the network {n['Name']} needs the See networks or Connect networks permission: none of the containers this connection covers is on it, and others are or can be")
+
+
+async def _check_names(cx: Ctx, n: dict, names: list[str], own: str = "") -> None:
+    """Refuse names that something else on the network already answers to: this container (`own`, its id)
+    would get part of its traffic. Stopped containers count: they come back with their names."""
+    if n.get("Name") in ("bridge", "host", "none"):  # no names there
+        return
+    wanted = {x.lower(): x for x in names if x}
+    taken: set[str] = set()
+    for c in await cx.get("containers/json", all="1"):
+        if c["Id"] == own or not _on_network(c, n):
+            continue
+        taken.add(hostenv.own_name(c))
+        try:
+            info = await cx.get(f"containers/{c['Id']}/json")
+        except aiodocker.DockerError as e:
+            if e.status == 404:
+                continue
+            raise
+        for name, net in ((info.get("NetworkSettings") or {}).get("Networks") or {}).items():
+            if name == n["Name"] or net.get("NetworkID") == n["Id"]:
+                taken.update([*(net.get("Aliases") or []), *(net.get("DNSNames") or [])])
+    if n.get("Scope") == "swarm":
+        try:
+            services = await cx.get("services")
+        except aiodocker.DockerError:  # not a manager: it can't know
+            services = []
+        for spec in (s.get("Spec") or {} for s in services):
+            for net in (spec.get("TaskTemplate") or {}).get("Networks") or spec.get("Networks") or []:
+                if net.get("Target") in (n["Id"], n["Name"]):
+                    taken.update([spec.get("Name") or "", *(net.get("Aliases") or [])])
+    if hit := next((wanted[t.lower()] for t in taken if t.lower() in wanted), None):
+        raise Denied(f"Something on the network {n['Name']} already answers to {hit}, and would share its traffic with this. Choose another name.")
+
+
 @tool(
     "run_container",
     "manage",
@@ -2568,8 +3003,8 @@ async def _guard_shared_mounts(cx: Ctx, mounts: list[dict]) -> None:
     "Host paths in `volumes` are paths on the machine the engine runs on, not necessarily the user's desktop: for Rancher Desktop on Windows that is "
     "its Linux VM, where the Windows drives are usually found under /mnt/<drive letter>/. They are not limited by the connection's allowed file paths "
     "(those apply to the file tools); the Docker socket, system folders (/, /etc, /root, /usr, /boot, /bin, /sbin, /lib, /var/run, /run, /proc, /sys, /dev, /var/lib/docker, /mnt/wsl) and folders that contain them (/var, /var/lib, /mnt) are refused, "
-    "and so are paths with a symbolic link in them and paths inside a folder that a container you can reach mounts writable, unless the user switched host mounts on for the connection (see connection_info). "
-    "`network` is a network's name or `none`; the host's network and another container's (`container:…`) are refused.",
+    "and so are paths with a symbolic link in them and paths inside a folder that a container you can reach mounts writable (nor can a folder that holds one such a container mounts be mounted writable), unless the user switched host mounts on for the connection (see connection_info). "
+    "`network` is a network's name or `none`; without the See networks or Connect networks permission only one that a container you can reach is on, or nothing; the host's network and another container's (`container:…`) are refused, and so is a `name` something on that network already answers to.",
     {
         "image": {"type": "string"},
         "name": {"type": "string", "description": "Container name"},
@@ -2589,6 +3024,7 @@ async def run_container(cx: Ctx, args: dict) -> Out:
         raise ToolError("Not a valid container name")
     if not _name_in_scope(cx.profile, name):
         raise Denied(f"A container named {name!r} wouldn't be shared with this connection; choose a name it covers ({', '.join(cx.profile.containers) or 'no name patterns are set'})")
+    await _usable_image(cx, image)
     config: dict = {"Image": image, "Env": [], "ExposedPorts": {}, "Labels": {RUN_LABEL: "run"}, "HostConfig": {"PortBindings": {}, "Binds": []}}
     if args.get("command"):
         config["Cmd"] = _command_words(args)
@@ -2621,6 +3057,8 @@ async def run_container(cx: Ctx, args: dict) -> Out:
             if n.get("Driver") in ("host", "null"):
                 raise Denied("That network mode isn't allowed for containers started here; name a network from list_networks, or `none`")
             network = n["Name"]
+            await _joinable(cx, n)
+            await _check_names(cx, n, [name])
         config["HostConfig"]["NetworkMode"] = network
     try:
         created = await cx.post("containers/create", config, name=name)
@@ -2628,9 +3066,36 @@ async def run_container(cx: Ctx, args: dict) -> Out:
         if e.status == 404:
             raise ToolError(f"The image {image} isn't on this engine yet; pull it first")
         raise
-    await cx.post(f"containers/{created['Id']}/start")
+    # The labels it really got: the image's name can have moved to another image since it was looked at.
+    made = await cx.get(f"containers/{created['Id']}/json")
+    if _protected_labels((made.get("Config") or {}).get("Labels")):
+        # busy: just created
+        await cx.docker._query_json(f"containers/{created['Id']}", method="DELETE", params={"force": "true", "v": "true"})
+        raise Denied(f"The image {image} isn't available to this connection")
+    await _remember(cx, [made])
+    # busy: just created
+    try:
+        await cx.post(f"containers/{created['Id']}/start")
+    except aiodocker.DockerError as e:
+        raise ToolError(f"The container couldn't start: {str(e.message).rstrip('.')}. {await _drop_unstarted(cx, created['Id'], name)}") from e
     info = await cx.get(f"containers/{created['Id']}/json")
     return Out({"name": name, "id": created["Id"][:12], "state": (info.get("State") or {}).get("Status"), "ports": (info.get("NetworkSettings") or {}).get("Ports")})
+
+
+async def _drop_unstarted(cx: Ctx, cid: str, name: str) -> str:
+    """After a failed start of a container just created: deleted when it never ran, or the same call with another
+    port would find its name taken. What became of it, for the answer."""
+    try:
+        state = (await cx.get(f"containers/{cid}/json")).get("State") or {}
+        if state.get("Status") == "created" and str(state.get("StartedAt") or "").startswith("0001-"):
+            # busy: just created. Not by force: Docker refuses if it runs after all.
+            await cx.docker._query_json(f"containers/{cid}", method="DELETE", params={"v": "true"})
+            return "It never ran and was deleted, so the name is free again."
+    except aiodocker.DockerError as e:
+        if e.status == 404:
+            return "Nothing is left of it."
+        log.warning("can't delete container %s that didn't start: %s", cid[:12], e)
+    return f"It is still there as {name}: delete it, or start it with control_container."
 
 
 @tool(
@@ -2647,7 +3112,7 @@ async def run_container(cx: Ctx, args: dict) -> Out:
         "command": {"type": "string", "description": "The command line"},
         "user": {"type": "string", "description": "User to run as: name or uid, optionally :group (e.g. root, 1000:1000)"},
         "workdir": {"type": "string", "description": "Working folder inside the container (absolute path)"},
-        "timeout_seconds": {"type": "integer", "description": "Time limit, 1 to 120 (default 30)"},
+        "timeout_seconds": _whole(1, 120, "Time limit (default 30)"),
     },
     ("container", "command"),
     out=_obj(container=_S, exitCode=_null(_I), stdout=_S, stderr=_S, note=_opt(_S), truncated=_TRUNCATED),
@@ -2871,7 +3336,7 @@ _FILE_TEXT = _obj(path=_S, **_TEXT_FIELDS)
     "files",
     "read",
     "Read a text file inside a shared container (running or stopped, not paused). Only paths the user has allowed; up to 1 MB.",
-    {"container": _CONTAINER, "path": _PATH, "start_line": {"type": "integer", "description": "First line to return (default 1)"}, "max_lines": {"type": "integer", "description": "How many lines to return (default 2000)"}},
+    {"container": _CONTAINER, "path": _PATH, "start_line": {"type": "integer", "description": "First line to return (default 1)"}, "max_lines": {"type": "integer", "description": "How many lines to return (default 2000, at most 5000)"}},
     ("container", "path"),
     out=_FILE_TEXT,
 )
@@ -2885,6 +3350,7 @@ async def _read_file_in(cx: Ctx, c: dict, args: dict) -> Out:
     _refuse_paused(c)
     path = _norm_path(args.get("path"))
     _can_read(cx, path)
+    await _check_stopped(cx, c, path)
     # Always tried live: whether the container runs is decided when the read starts (exec 409 = not
     # running, then the archive API once inspect agrees; paused is refused), not from the list this
     # call started with.
@@ -2968,7 +3434,7 @@ def _grep_match(line: str, files: set[str], longest: int | None = None) -> dict 
     "files",
     "read",
     "Search the text files under an allowed folder of a running container for a pattern (like `grep -rn`). Returns matching lines with file and line number.",
-    {"container": _CONTAINER, "path": _PATH, "pattern": {"type": "string", "description": "Text or basic regular expression"}, "ignore_case": {"type": "boolean"}, "max_results": {"type": "integer", "description": "Default 200"}},
+    {"container": _CONTAINER, "path": _PATH, "pattern": {"type": "string", "description": "Text or basic regular expression"}, "ignore_case": {"type": "boolean"}, "max_results": {"type": "integer", "description": "Default 200, at most 2000"}},
     ("container", "path", "pattern"),
     out=_obj(
         container=_S,
@@ -2990,8 +3456,9 @@ async def search_files(cx: Ctx, args: dict) -> Out:
 async def _search_files_in(cx: Ctx, c: dict, args: dict) -> Out:
     _refuse_paused(c)
     path = _norm_path(args.get("path"))
-    pattern = _text(args, "pattern")
-    limit = _int(args, "max_results", 200, 1, 2000)
+    _text(args, "pattern")
+    pattern = args["pattern"].strip("\r\n")  # spaces at its ends count
+    limit = _int(args, "max_results", 200, 1, 2000, cap=True)
     _can_list(cx, path)
     stat = await _no_symlinks(cx, c["Id"], path)
     if not stat["mode"] & MODE_DIR:
@@ -3002,8 +3469,9 @@ async def _search_files_in(cx: Ctx, c: dict, args: dict) -> Out:
     patterns = cx.profile.file_patterns()
     skip = [a for p in ("/proc", "/sys", "/dev") if p != path for a in ("-path", p, "-o")][:-1]
     deadline = time.monotonic() + SEARCH_SECONDS
+    unread: list[str] = []  # find's and grep's errors: something couldn't be opened
     try:
-        listing = await _run_tool(cx, c, ["find", path, "(", *skip, ")", "-prune", "-o", "-type", "f", "-print0"], "search files", SEARCH_SECONDS, SEARCH_LIST_CHARS)
+        listing = await _run_tool(cx, c, ["find", path, "(", *skip, ")", "-prune", "-o", "-type", "f", "-print0"], "search files", SEARCH_SECONDS, SEARCH_LIST_CHARS, errors=unread)
     except ExecTimeout:
         raise ToolError(f"Listing the files under {path} took more than {SEARCH_SECONDS} seconds; search a smaller folder")
     except _TooMuchOutput as e:
@@ -3039,7 +3507,7 @@ async def _search_files_in(cx: Ctx, c: dict, args: dict) -> Out:
                 break
             fargs, groups = _folder_groups(token, batch)
             try:
-                found = await _run_tool(cx, c, ["sh", "-c", _IN_FOLDERS, "sh", token, "grep", flags, pattern, *fargs], "search files", left, name="grep")
+                found = await _run_tool(cx, c, ["sh", "-c", _IN_FOLDERS, "sh", token, "grep", flags, pattern, *fargs], "search files", left, name="grep", errors=unread)
             except ExecTimeout:
                 timed_out = True
                 break
@@ -3101,8 +3569,10 @@ async def _search_files_in(cx: Ctx, c: dict, args: dict) -> Out:
         reasons.append(f"{len(changed)} folder{'s' if len(changed) > 1 else ''} changed while being searched (now a symbolic link, or moved) and {'were' if len(changed) > 1 else 'was'} left out")
     if closed:
         reasons.append(f"{len(closed)} folder{'s' if len(closed) > 1 else ''} couldn't be entered (no permission for the container's user, or removed meanwhile) and {'were' if len(closed) > 1 else 'was'} left out")
+    if unread:
+        reasons.append("some files or folders couldn't be opened (usually no permission for the container's user), so they weren't searched")
     if reasons:
-        count = omitted if omitted and not (more or timed_out or skipped or changed or closed) else None
+        count = omitted if omitted and not (more or timed_out or skipped or changed or closed or unread) else None
         data["truncated"] = _truncated("matches", "first", count, "; ".join(reasons))
     text = "\n".join(f"{m['path']}:{m['line']}:{m['text']}" for m in kept) if kept else "No matches."
     return Out(data, _noted(text, data))
@@ -3365,6 +3835,7 @@ async def _write_file_in(cx: Ctx, c: dict, args: dict) -> Out:
     _can_read(cx, path)
     if path == "/":
         raise ToolError("/ is a folder, not a file")
+    await _check_stopped(cx, c, path)
     stat = await _no_symlinks(cx, c["Id"], path, last_may_be_missing=True)
     existed = stat is not None
     if existed and stat["mode"] & MODE_TYPE:
@@ -3382,6 +3853,7 @@ async def _write_file_in(cx: Ctx, c: dict, args: dict) -> Out:
         state = await _not_running(cx, c["Id"]) if status == "stopped" else None
         if status == "nosh":
             await _refuse_hidden(cx, c["Id"], path)
+        await _check_archive(cx, c["Id"], path)
         await _write_archive(cx, c, path, raw, stat)
         if state is not None:
             await _still_stopped(cx, c["Id"], state, f"{path} was being written (it may be written)")
@@ -3424,6 +3896,7 @@ async def _make_folder_in(cx: Ctx, c: dict, args: dict) -> Out:
     _refuse_paused(c)
     path = _norm_path(args.get("path"))
     _can_read(cx, path)
+    await _check_stopped(cx, c, path)
     missing = await _missing_folders(cx, c["Id"], path)
     if not missing:
         raise ToolError(f"{path} already exists")
@@ -3445,6 +3918,7 @@ async def _make_folder_in(cx: Ctx, c: dict, args: dict) -> Out:
         if status == "nosh":
             for folder in missing:
                 await _refuse_hidden(cx, c["Id"], folder)
+        await _check_archive(cx, c["Id"], path)
         for folder in missing:
             info = tarfile.TarInfo(posixpath.basename(folder))
             info.type, info.mode, info.mtime = tarfile.DIRTYPE, 0o755, int(time.time())
@@ -3505,7 +3979,7 @@ async def _delete_path_in(cx: Ctx, c: dict, args: dict) -> Out:
     "filewrite",
     "change",
     "Change the permission bits of a file or folder inside a shared running container (chmod). Recursively, links and special files (FIFOs, sockets, devices) are left as they are.",
-    {"container": _CONTAINER, "path": _PATH, "mode": {"type": "string", "description": "Octal, e.g. 644 or 0755"}, "recursive": {"type": "boolean"}},
+    {"container": _CONTAINER, "path": _PATH, "mode": {"type": "string", "description": "Octal, e.g. 644 or 0755"}, "recursive": {"type": "boolean", "description": "Everything in the folder too: the modes it had can't be brought back"}},
     ("container", "path", "mode"),
     out=_obj(container=_S, path=_S, mode=_S, recursive=_B, specialFilesLeftOut=_opt(_I)),
 )
@@ -3657,9 +4131,7 @@ async def project_logs(cx: Ctx, args: dict) -> Out:
         info = await cx.get(f"containers/{c['Id']}/json")
         service = (c.get("Labels") or {}).get(SERVICE_LABEL) or _name(c)
         tty = bool((info.get("Config") or {}).get("Tty"))
-        merged += _log_rows(await _log_lines(cx, f"containers/{c['Id']}/logs", tty, limit if grep else tail, window, True), tty, service=service)
-    if grep:
-        merged = [r for r in merged if grep in r["text"].lower()]
+        merged += [r for r in await _log_lines(cx, f"containers/{c['Id']}/logs", tty, limit if grep else tail, window, grep, service=service) if r["_match"]]
     merged.sort(key=lambda r: _stamp_key(r["time"]))  # stable: a service's own lines keep their order
     return _log_out({"project": name}, merged[-tail:], bool(args.get("timestamps")), label="service", cap=_log_cap(cx, args, len(merged[-tail:])))
 
@@ -3718,7 +4190,7 @@ async def project_details(cx: Ctx, args: dict) -> Out:
     "control_project",
     "control",
     "change",
-    "Start, stop or restart all containers of a Compose project. Stopping one that was started with --rm deletes it: that needs delete_ok=true.",
+    "Start, stop or restart the containers of a Compose project (finished `docker compose run` containers aren't started again). Stopping one that was started with --rm deletes it: that needs delete_ok=true.",
     {"project": {"type": "string"}, "delete_ok": _DELETE_OK, "action": {"type": "string", "enum": ["start", "stop", "restart"]}},
     ("project", "action"),
     out=_obj(project=_S, action=_S, failed=_I, results=_arr(_obj(container=_S, ok=_B, error=_opt(_S))), truncated=_TRUNCATED),
@@ -3730,13 +4202,22 @@ async def control_project(cx: Ctx, args: dict) -> Out:
     name, members = await _project_containers(cx, args.get("project"))
     if action == "stop" and not args.get("delete_ok"):
         await _refuse_auto_removed(cx, members, action)
+    if action != "stop":
+        members = [c for c in members if not finished_one_off(c)]  # their command must not run again
+        await _check_start(cx, members)  # all of them, before the first one is touched
+    cx.free(*(c["Id"] for c in members))
     results: list[dict] = []
     for c in members:
+        if results and cx.left(ANSWER_S) <= 0:
+            results.append({"container": _name(c), "ok": False, "error": "not reached in the time a call has; call again for the rest"})
+            continue
         try:
-            await cx.post(f"containers/{c['Id']}/{action}")
+            await _in_time(cx, cx.post(f"containers/{c['Id']}/stop") if action == "stop" else _start(cx, c, action == "restart"))
             results.append({"container": _name(c), "ok": True})
         except aiodocker.DockerError as e:
             results.append({"container": _name(c), "ok": False, "error": _docker_message(e)})
+        except (Denied, ToolError) as e:
+            results.append({"container": _name(c), "ok": False, "error": str(e)})
     data = {"project": name, "action": action, "failed": sum(not r["ok"] for r in results), "results": results}
     _bound(data, "results", "containers' results (failed counts them all)")
     text = f"{action} of project {name}:\n" + "\n".join(f"{r['container']}: {'ok' if r['ok'] else r['error']}" for r in data["results"])
@@ -3760,14 +4241,21 @@ async def list_images(cx: Ctx, args: dict) -> Out:
     rows = [
         {"tags": [t for t in i.get("RepoTags") or [] if t != "<none>:<none>"], "id": i["Id"].removeprefix("sha256:")[:12], "sizeBytes": i.get("Size"), "created": _utc(i.get("Created", 0)), "inUse": i["Id"] in used}
         for i in images
+        if not _own_image(i.get("Labels"))
     ]
     return _list_out(sorted(rows, key=lambda r: ((r["tags"] or ["~"])[0], r["id"])), args, "images")
 
 
-_NAME = r"[A-Za-z_][A-Za-z0-9_.-]*"
-_SETS_VALUE = re.compile(rf"(\s*(?:/bin/sh -c #\(nop\)\s+)?(?:ENV|ARG)\s+)({_NAME})(.*)", re.S)
+_ENV_NAME = r"[A-Za-z_][A-Za-z0-9_.-]*"
+_SETS_VALUE = re.compile(rf"(\s*(?:/bin/sh -c #\(nop\)\s+)?(?:ENV|ARG)\s+)({_ENV_NAME})(.*)", re.S)
 # The build arguments a RUN line starts with (BuildKit: `RUN |2 A=b C=d /bin/sh -c …`), up to its shell.
-_BUILD_ARGS = re.compile(rf"((?:RUN )?\|\d+ )({_NAME})(=.*?)(?= /[\w./-]+ -\w*c |$)", re.S)
+_BUILD_ARGS = re.compile(rf"((?:RUN )?\|\d+ )({_ENV_NAME})(=.*?)(?= /[\w./-]+ -\w*c |$)", re.S)
+_SHELL_CALL = re.compile(r" /[\w./-]+ -\w*c ")
+
+
+def _own_image(labels: dict | None) -> bool:
+    """One Pierside made for itself (a snapshot of a stopped container): not shown to a connection."""
+    return any(k.startswith(HELPER_LABEL) for k in labels or {})
 
 
 def _names_set(lines: list[str], env: list[str]) -> set[str]:
@@ -3778,15 +4266,19 @@ def _names_set(lines: list[str], env: list[str]) -> set[str]:
 def _layer_text(created_by: str, show_values: bool, names: set[str] = frozenset()) -> str:
     """A history line. With values hidden, ENV and ARG lines, and the build arguments of a RUN line,
     keep the names only. Docker writes values without quotes, so one with spaces can't be told from the
-    next assignment: only `names` are shown after the first one, everything else is a value."""
+    next assignment: only `names` are shown after the first one, everything else is a value. Nor can the
+    command of a RUN line whose text has more than one place where it could begin: then it is hidden too."""
     if show_values:
         return created_by
     m = _SETS_VALUE.match(created_by) or _BUILD_ARGS.match(created_by)
     if not m:
         return created_by
-    more = [x for x in re.findall(rf"\s({_NAME})=", m[3]) if x in names]
-    masked = " ".join(f"{n}=***" for n in dict.fromkeys([m[2], *more])) if m[3].strip() else m[2]
-    return m[1] + masked + created_by[m.end() :]
+    values, rest = m[3], created_by[m.end() :]
+    if m.re is _BUILD_ARGS and _SHELL_CALL.search(rest, 1):
+        values, rest = values + rest, " (the command is hidden: it can't be told from the values)"
+    more = [x for x in re.findall(rf"\s({_ENV_NAME})=", values) if x in names]
+    masked = " ".join(f"{n}=***" for n in dict.fromkeys([m[2], *more])) if values.strip() else m[2]
+    return m[1] + masked + rest
 
 
 LAYER_TEXT_CHARS = 300  # the start of each layer's command in the text (the data has all of it)
@@ -3841,6 +4333,8 @@ async def inspect_image(cx: Ctx, args: dict) -> Out:
             raise ToolError(f"No image {ref!r} on this engine (see list_images)")
         raise
     cfg = info.get("Config") or {}
+    if _own_image(cfg.get("Labels")):
+        raise ToolError(f"No image {ref!r} on this engine (see list_images)")
     env = cfg.get("Env") or []
     if not cx.profile.show_env():
         env = [e.split("=", 1)[0] + "=***" for e in env]
@@ -3932,16 +4426,21 @@ def _in_background(cx: Ctx, coro) -> asyncio.Task:
     out=_obj(image=_S, done=_B, status=_S),
 )
 async def pull_image(cx: Ctx, args: dict) -> Out:
+    return await _pull_image(cx, args)
+
+
+async def _pull_image(cx: Ctx, args: dict, platform: str | None = None) -> Out:
+    """`platform`: what recreate_container needs for a container that isn't of the engine's own."""
     ref = _text(args, "image")
     if not re.fullmatch(r"[\w][\w.\-/:@]*", ref):
         raise ToolError("Not a valid image name")
     last = ref.rsplit("/", 1)[-1]
     name, tag = (ref.rsplit(":", 1) if ":" in last and "@" not in ref else (ref, "" if "@" in ref else "latest"))
-    key = f"{cx.engine}:{ref}"
+    key = f"{cx.engine}:{ref}" + (f" {platform}" if platform else "")
     state = {"status": "starting"}
 
     async def pull():
-        params = {"fromImage": name, **({"tag": tag} if tag else {})}
+        params = {"fromImage": name, **({"tag": tag} if tag else {}), **({"platform": platform} if platform else {})}
         async with cx.docker._query("images/create", method="POST", params=params, timeout=STREAM_TIMEOUT) as resp:
             async for raw in resp.content:
                 try:
@@ -3987,6 +4486,8 @@ async def _image_for_scan(cx: Ctx, args: dict) -> tuple[str, str]:
         if e.status == 404:
             raise ToolError(f"No image {ref!r} on this engine (see list_images)")
         raise
+    if _own_image((info.get("Config") or {}).get("Labels")):
+        raise ToolError(f"No image {ref!r} on this engine (see list_images)")
     tags = [t for t in info.get("RepoTags") or [] if t != "<none>:<none>"]
     shown = ref if ref in tags or not re.fullmatch(r"(sha256:)?[0-9a-f]{12,64}", ref) else (tags[0] if tags else info["Id"].removeprefix("sha256:")[:12])
     return info["Id"], shown
@@ -4025,13 +4526,13 @@ async def _image_for_scan(cx: Ctx, args: dict) -> tuple[str, str]:
     ),
 )
 async def image_vulnerabilities(cx: Ctx, args: dict) -> Out:
-    from app.services import scanstore
+    from app.services import scanner, scanstore
 
     image_id, shown = await _image_for_scan(cx, args)
     worst = args.get("severity") or "unknown"
     if worst not in _SEVERITIES:
         raise ToolError(f"severity must be one of {', '.join(_SEVERITIES)}")
-    result = await asyncio.to_thread(scanstore.load, image_id)
+    result = await asyncio.to_thread(scanstore.load, image_id, await scanner.engine_arch(cx.docker, cx.engine))
     data: dict = {"image": shown, "id": image_id.removeprefix("sha256:")[:12], "scanned": result is not None}
     if result is None:
         data.update(scannedAt=None, databaseFrom=None, outdated=None, os=None, packages=None, counts=None, fixable=None, javaArchives=None, javaChecked=None, matching=0, vulnerabilities=[])
@@ -4235,6 +4736,7 @@ async def _volume_helper(cx: Ctx, volume: str):
         "NetworkDisabled": True,
         "HostConfig": {"AutoRemove": True, "NetworkMode": "none", "Mounts": [{"Type": "volume", "Source": volume, "Target": VOLUME_ROOT, "ReadOnly": True}]},
     }
+    # busy: Pierside's own helper, read-only
     created = await cx.post("containers/create", config)
     cid = created["Id"]
     try:
@@ -4373,7 +4875,7 @@ async def inspect_network(cx: Ctx, args: dict) -> Out:
     "netconnect",
     "change",
     "Connect a shared container to a network, or disconnect it.",
-    {"network": {"type": "string"}, "container": _CONTAINER, "action": {"type": "string", "enum": ["connect", "disconnect"]}, "alias": {"type": "string", "description": "For connect: an extra DNS name on that network"}},
+    {"network": {"type": "string"}, "container": _CONTAINER, "action": {"type": "string", "enum": ["connect", "disconnect"]}, "alias": {"type": "string", "description": "For connect: an extra DNS name on that network; refused when something there already answers to it"}},
     ("network", "container", "action"),
     out=_obj(container=_S, network=_S, action=_S),
 )
@@ -4386,6 +4888,9 @@ async def connect_network(cx: Ctx, args: dict) -> Out:
     body: dict = {"Container": c["Id"]}
     if action == "connect" and args.get("alias"):
         body["EndpointConfig"] = {"Aliases": [_text(args, "alias")]}
+    if action == "connect":
+        await _check_names(cx, n, [_name(c), *body.get("EndpointConfig", {}).get("Aliases", [])], c["Id"])
+    cx.free(c["Id"])
     async with cx.docker._query(f"networks/{n['Id']}/{action}", method="POST", data=json.dumps(body), headers={"Content-Type": "application/json"}) as resp:
         await resp.read()
     return Out({"container": _name(c), "network": n["Name"], "action": action}, f"{_name(c)} {'connected to' if action == 'connect' else 'disconnected from'} {n['Name']}")
@@ -4463,7 +4968,7 @@ async def list_ports(cx: Ctx, args: dict) -> Out:
     "forward",
     "change",
     "Make a shared container's port reachable at localhost:<local_port> on the user's computer, without recreating the container. Works for remote (SSH) engines too.",
-    {"container": _CONTAINER, "container_port": {"type": "integer"}, "local_port": {"type": "integer", "description": "Port on the user's computer (default: the same number, or the next free one)"}},
+    {"container": _CONTAINER, "container_port": _whole(1, 65535), "local_port": _whole(1, 65535, "Port on the user's computer (default: the same number, or the next free one)")},
     ("container", "container_port"),
     out=_obj(container=_S, containerPort=_I, localPort=_I, id=_S),
 )
@@ -4630,24 +5135,19 @@ async def service_logs(cx: Ctx, args: dict) -> Out:
         raise ToolError(f"No Swarm service named {name!r} (see list_swarm)")
     tty = bool((((service.get("Spec") or {}).get("TaskTemplate") or {}).get("ContainerSpec") or {}).get("TTY"))
     lines, tasks, nodes = await asyncio.gather(
-        _log_lines(cx, f"services/{service['ID']}/logs", tty, limit if grep else tail, window, True, details=True),
+        _log_lines(cx, f"services/{service['ID']}/logs", tty, limit if grep else tail, window, grep, details=True),
         _swarm(cx, "tasks", filters=json.dumps({"service": [service["ID"]]})),
         _swarm(cx, "nodes"),
     )
     hosts = {n.get("ID"): (n.get("Description") or {}).get("Hostname") for n in nodes}
     names = {t.get("ID"): f"{name}.{t['Slot']}" if t.get("Slot") else f"{name}.{hosts.get(t.get('NodeID')) or (t.get('NodeID') or '?')[:12]}" for t in tasks}
     rows = []
-    for r in _log_rows(lines, tty):
-        task = "?"
-        attrs, sep, rest = r["text"].partition(" ")
-        if attrs.startswith("com.docker.swarm."):  # details=1: the task's labels come before the text
-            labels = dict(kv.split("=", 1) for kv in attrs.split(",") if "=" in kv)
-            tid = labels.get("com.docker.swarm.task.id", "")
-            task = names.get(tid) or (f"{name}.{tid[:12]}" if tid else "?")
-            r["text"] = rest if sep else ""
-        rows.append({"time": r["time"], "task": task, "stream": r["stream"], "text": r["text"]})
-    if grep:
-        rows = [r for r in rows if grep in r["text"].lower()]
+    for r in lines:
+        labels = dict(kv.split("=", 1) for kv in r["_attrs"].split(",") if "=" in kv)
+        tid = labels.get("com.docker.swarm.task.id", "")
+        task = names.get(tid) or (f"{name}.{tid[:12]}" if tid else "?")
+        if r["_match"]:
+            rows.append({"time": r["time"], "task": task, "stream": r["stream"], "text": r["text"], "_over": r["_over"]})
     rows = rows[-tail:]
     return _log_out({"service": name}, rows, bool(args.get("timestamps")), label="task", cap=_log_cap(cx, args, len(rows)))
 
@@ -4661,25 +5161,27 @@ async def list_swarm_secrets(cx: Ctx, args: dict) -> Out:
 # ---- recreate a container ----------------------------------------------------------------------------
 
 
-_ALSO = {"type": "array", "items": {"type": "string"}, "description": "The containers that share this one's network, PID or IPC namespace: they stop working when it is replaced, so they are recreated too. The refusal names them when there are any"}
+_ALSO = {"type": "array", "items": {"type": "string"}, "description": "The containers that share this one's network, PID or IPC namespace or link to it (--link): they stop working when it is replaced, so they are recreated too. The refusal names them when there are any"}
 
 
-async def _check_sharers(cx: Ctx, info: dict, args: dict) -> None:
-    """A recreate replaces the containers that share this one's namespaces too: the call (and so the
-    question the user gets) must name each, and each must be shared with this connection."""
+async def _check_replace(cx: Ctx, info: dict, args: dict) -> None:
+    """What a recreate needs besides its own arguments. It replaces the containers that share this one's
+    namespaces or link to it too: the call (and so the question the user gets) must name each, and each must be shared
+    with this connection. And all of them are started again (_check_start)."""
     from app.services.recreate import sharers
 
     named = set(_edit_names(args, "also"))
     found = await sharers(cx.docker, info["Id"])
-    ids = {c["Id"] for c in await _containers(cx)}
-    if any(s["id"] not in ids for s in found):
-        raise Denied("Containers that aren't shared with this connection use this container's network or process namespace, and would have to be recreated with it. Nothing was changed; the user can do this in Pierside.")
+    rows = {c["Id"]: c for c in await _containers(cx)}
+    if any(s["id"] not in rows for s in found):
+        raise Denied("Containers that aren't shared with this connection use this container's network or process namespace or link to it, and would have to be recreated with it. Nothing was changed; the user can do this in Pierside.")
     names = [s["name"] for s in found]
     if set(names) != named:
         if not names:
-            raise ToolError("No container shares this one's network or process namespace; leave `also` out. Nothing was changed.")
-        cannot = "".join(f" {s['name']} can't be recreated ({s['why']}) and will have no network." for s in found if s["why"])
-        raise ToolError(f"{', '.join(names)} share{'s' if len(names) == 1 else ''} this container's network or process namespace and must be recreated with it.{cannot} Nothing was changed; if the user wants that, call again with also={json.dumps(names)}.")
+            raise ToolError("No container shares this one's network or process namespace or links to it; leave `also` out. Nothing was changed.")
+        cannot = "".join(f" {s['name']} can't be recreated ({s['why']}) and will stop working." for s in found if s["why"])
+        raise ToolError(f"{', '.join(names)} {'uses' if len(names) == 1 else 'use'} this container's network or process namespace, or {'links' if len(names) == 1 else 'link'} to it, and must be recreated with it.{cannot} Nothing was changed; if the user wants that, call again with also={json.dumps(names)}.")
+    await _check_start(cx, [info, *(rows[s["id"]] for s in found)])
 
 
 @tool(
@@ -4687,13 +5189,13 @@ async def _check_sharers(cx: Ctx, info: dict, args: dict) -> None:
     "manage",
     "destroy",
     "Replace a shared container with a fresh one that has the same settings (name, command, environment, ports, mounts, networks, labels), for example to pick up a newer image. "
-    "The data in its writable layer is lost; volumes are kept. Containers that share its network or process namespace are recreated too, and must be named in `also`. With pull=true the image is pulled first (needs the Pull images permission). If the new container can't be created or started, the old one is put back.",
+    "The data in its writable layer is lost; volumes are kept. Containers that share its network or process namespace or link to it are recreated too, and must be named in `also`. With pull=true the image is pulled first (needs the Pull images permission). If the new container can't be created or started, the old one is put back.",
     {"container": _CONTAINER, "pull": {"type": "boolean", "description": "Pull the container's image tag before recreating"}, "also": _ALSO},
     ("container",),
     out=_obj(container=_S, image=_S, id=_S, state=_null(_S), alsoRecreated=_strs(), problems=_strs()),
 )
 async def recreate_container(cx: Ctx, args: dict) -> Out:
-    from app.services.recreate import RecreateError, SWARM_TASK_LABEL, auto_removed, recreate, start
+    from app.services.recreate import RecreateError, SWARM_TASK_LABEL, auto_removed, platform_of, recreate, start
 
     c = await _resolve(cx, args.get("container"))
     info = await cx.get(f"containers/{c['Id']}/json")
@@ -4702,12 +5204,12 @@ async def recreate_container(cx: Ctx, args: dict) -> Out:
         raise ToolError("This container is a Swarm task; Swarm recreates those itself. Use restart_service instead.")
     if why := auto_removed(info):  # before a pull
         raise ToolError(why)
-    await _check_sharers(cx, info, args)  # before a pull, too
+    await _check_replace(cx, info, args)  # before a pull, too
     name, image = info["Name"].lstrip("/"), config.get("Image")
     if args.get("pull"):
         if not cx.profile.allows("imagepull"):
             raise Denied("pull=true needs the Pull images permission, which the user hasn't allowed for this connection")
-        pulled = await pull_image(cx, {"image": image})
+        pulled = await _pull_image(cx, {"image": image}, await platform_of(cx.docker, info))
         if not pulled.data["done"]:
             # Recreating now would use the image the container already has.
             raise ToolError(f"{image} is still being pulled in the background (last status: {pulled.data['status']}); nothing was recreated. Call recreate_container again once the pull is done.")
@@ -4719,15 +5221,17 @@ async def recreate_container(cx: Ctx, args: dict) -> Out:
             raise ToolError(f"{name} was changed to another image while {image} was pulled; nothing was recreated.")
         if why := auto_removed(info):
             raise ToolError(why)
-        await _check_sharers(cx, info, args)
+        await _check_replace(cx, info, args)
+    await _usable_image(cx, image)
 
     def created(old: str, new: str) -> None:
         renames.recreated(cx.engine, old, new)
         forwards.retarget(cx.engine, old, new)
 
+    look = _before_start(cx)
     try:
         # Once started, the replacement goes on to the end.
-        done = await asyncio.shield(start(cx.engine, info["Id"], lambda own: recreate(own, info, on_created=created, engine=cx.engine)))
+        done = await asyncio.shield(start(cx.engine, info["Id"], lambda own: recreate(own, info, on_created=created, engine=cx.engine, before_start=look)))
     except RecreateError as e:
         raise ToolError(str(e))
     from app.services import imageupdates
@@ -4745,7 +5249,7 @@ async def recreate_container(cx: Ctx, args: dict) -> Out:
 # Arguments that change nothing by themselves, and those whose change always applies live.
 _EDIT_FLAGS = ("container", "engine", "compose_ok", "discard_changes", "recreate", "also")
 _EDIT_LIVE = ("name", "restart", "add_networks", "remove_networks")
-_PORT_SPEC = re.compile(r"(?:(\d{1,5}):)?(\d{1,5})(?:/(tcp|udp))?")
+_PORT_SPEC = re.compile(r"(?:(\d{1,5}(?:-\d{1,5})?):)?(\d{1,5})(?:/(tcp|udp))?")
 
 
 def _edit_is_live(args: dict) -> bool:
@@ -4775,7 +5279,7 @@ def _edit_names(args: dict, key: str) -> list[str]:
     return [v.strip() for v in value]
 
 
-async def _edit_networks(cx: Ctx, args: dict, wanted: dict, facts: dict) -> None:
+async def _edit_networks(cx: Ctx, args: dict, wanted: dict, facts: dict, cid: str) -> None:
     add, remove = _edit_names(args, "add_networks"), _edit_names(args, "remove_networks")
     if not (add or remove):
         return
@@ -4795,6 +5299,8 @@ async def _edit_networks(cx: Ctx, args: dict, wanted: dict, facts: dict) -> None
             raise Denied("That network mode isn't allowed; name a network from list_networks")
         if any(x["name"] == n["Name"] for x in nets):
             raise ToolError(f"The container is already on {n['Name']}")
+        await _joinable(cx, n)
+        await _check_names(cx, n, [wanted["name"].strip()], cid)
         nets.append({"name": n["Name"], "aliases": []})
 
 
@@ -4875,6 +5381,9 @@ _HIDDEN_ENV = (
 )
 
 
+_VOLUME_DATA = "mounts volumes ({names}), and {what} could read what is in them. It needs the See volumes or the Run commands permission. Nothing was changed."
+
+
 def _some(names: list[str]) -> str:
     return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
 
@@ -4885,37 +5394,49 @@ async def _guard_privileged(cx: Ctx, info: dict, args: dict, current: dict, imag
     rights (the Docker socket: the whole engine; privileged or the host's PID namespace: the host) and
     show it the environment values the profile hides. That is what `exec` in it gives, so it needs exec.
     The hidden values alone need it on any container, or the right to see them: a variable such as
-    BASH_ENV is enough to have them printed to the log."""
+    BASH_ENV is enough to have them printed to the log. So is the data of its volumes, which run_container
+    asks See volumes for (Z3-5)."""
     opening = [k for k in ("set_env", "add_volumes") if args.get(k)]
     ref = _text(args, "image", required=False)
     if ref and (ref != current["image"] or current["facts"]["imageTag"] != "same"):
         opening.insert(0, "image")
     if not opening or cx.profile.allows("exec"):
         return
-    reasons = _elevated(info)
+    more = await _engine_folders(cx)
+    reasons = _elevated(info, more)
     for m in info.get("Mounts") or []:
         if m.get("Type") == "volume" and m.get("Name"):
-            try:
-                labels = (await cx.get(f"volumes/{m['Name']}")).get("Labels")
-            except aiodocker.DockerError:
-                labels = None
-            if _protected_labels(labels, m["Name"]):
-                reasons.append(f"mounts the volume {m['Name']}, which isn't available to this connection")
+            reasons += await _volume_rights(cx, m["Name"], more)
     if reasons:
         raise Denied(
             f"Changing {', '.join(opening)} here isn't allowed: the container {'; '.join(dict.fromkeys(reasons))}, and the recreated container keeps that, "
             "so the change could run code with those rights. It needs the Run commands permission (exec). Nothing was changed."
         )
+    volumes = [] if cx.profile.allows("volumes") else [m["Name"] for m in info.get("Mounts") or [] if m.get("Type") == "volume" and m.get("Name")]
+    if volumes:
+        raise Denied(f"Changing {', '.join(opening)} here isn't allowed: the container " + _VOLUME_DATA.format(names=_some(volumes), what="the change"))
     hidden = [] if cx.profile.show_env() else _hidden_env(info, image)
     if hidden:
         raise Denied(f"Changing {', '.join(opening)} here isn't allowed: the container " + _HIDDEN_ENV.format(names=_some(hidden), what="the change"))
+
+
+async def _volume_rights(cx: Ctx, name: str, more: tuple[str, ...]) -> list[str]:
+    """What mounting this volume gives that run_container would refuse (see _elevated)."""
+    try:
+        v = await cx.get(f"volumes/{name}")
+    except aiodocker.DockerError:
+        v = {}
+    if _protected_labels(v.get("Labels"), name):
+        return [f"mounts the volume {name}, which isn't available to this connection"]
+    folder = _volume_folder(v)
+    return [f"mounts {folder} from the host (the volume {name})"] if folder and _bind_refused(folder, more) else []
 
 
 # Capabilities beyond what a container's own namespaces contain: any one of them reaches the host.
 _HOST_CAPS = {"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_RAWIO", "SYS_PTRACE", "SYS_BOOT", "SYS_TIME", "DAC_READ_SEARCH", "BPF", "PERFMON", "MAC_ADMIN", "MAC_OVERRIDE", "SYSLOG", "LINUX_IMMUTABLE"}
 
 
-def _elevated(info: dict) -> list[str]:
+def _elevated(info: dict, more: tuple[str, ...] = ()) -> list[str]:
     """What a container has that run_container would never give it (pure; see _guard_privileged)."""
     host = info.get("HostConfig") or {}
     out: list[str] = []
@@ -4937,7 +5458,7 @@ def _elevated(info: dict) -> list[str]:
         if o.endswith("=unconfined") or o in ("label=disable", "no-new-privileges=false"):
             out.append(f"runs with security-opt {opt}")
     for m in info.get("Mounts") or []:
-        if m.get("Type") == "bind" and m.get("Source") and _bind_refused(m["Source"]):
+        if m.get("Type") == "bind" and m.get("Source") and _bind_refused(m["Source"], more):
             out.append(f"mounts {m['Source']} from the host")
     return out
 
@@ -4950,7 +5471,7 @@ def _elevated(info: dict) -> list[str]:
     "The restart policy, a memory or CPU limit set or changed, networks added or removed and the name apply live, without a restart. Anything else (image, environment, ports, volumes, a limit taken away) "
     "recreates the container: it is replaced by a new one with the same settings plus the change, its volumes kept and published ports without a fixed host port kept on the same port; if the new one "
     "can't be created or started, the old one is put back. When the old container's own writable layer holds changed files (outside its volumes), it is kept, stopped, as <name>-before-edit, "
-    "unless discard_changes=true. The image must already be on the engine (see pull_image). When the container's tag names another image by now, a recreate needs `image`, to say which one. Containers that share its network or process namespace are recreated with it and must be named in `also`. Volumes follow run_container's rules. "
+    "unless discard_changes=true. The image must already be on the engine (see pull_image). When the container's tag names another image by now, a recreate needs `image`, to say which one. Containers that share its network or process namespace are recreated with it and must be named in `also`. Volumes, images and names follow run_container's rules. "
     "A new image, environment variables or volumes for a container with more rights than run_container gives (privileged, host capabilities, devices or namespaces, the Docker socket or a system folder mounted) need the Run commands permission; for one with environment values hidden from this connection, that or the permission to see them. "
     "Compose containers are refused unless compose_ok=true: the change would drift from the Compose file. Swarm tasks are refused (change their service).",
     {
@@ -4959,14 +5480,14 @@ def _elevated(info: dict) -> list[str]:
         "image": {"type": "string", "description": "Another image (or tag) for the container; must be on the engine"},
         "set_env": {"type": "object", "description": "Environment variables to set or change", "additionalProperties": {"type": "string"}},
         "unset_env": {"type": "array", "items": {"type": "string"}, "description": "Environment variables to remove (not ones the image defines)"},
-        "add_ports": {"type": "array", "items": {"type": "string"}, "description": 'Ports to publish, each "hostPort:containerPort" (optionally /udp), or just "containerPort" for a random host port'},
+        "add_ports": {"type": "array", "items": {"type": "string"}, "description": 'Ports to publish, each "hostPort:containerPort" (optionally /udp), or just "containerPort" for a random host port. A range ("8000-8010:80") takes a free one of it'},
         "remove_ports": {"type": "array", "items": {"type": "string"}, "description": 'Published ports to remove: "containerPort[/udp]" (all its bindings) or "hostPort:containerPort[/udp]"'},
         "add_volumes": {"type": "array", "items": {"type": "string"}, "description": 'Mounts to add, each "volumeName:/path" or "/host/path:/path", optionally ":ro" (rules as for run_container)'},
         "remove_volumes": {"type": "array", "items": {"type": "string"}, "description": "Container paths whose mount to remove (the volume itself is kept)"},
         "add_networks": {"type": "array", "items": {"type": "string"}, "description": "Networks to connect to, by name"},
         "remove_networks": {"type": "array", "items": {"type": "string"}, "description": "Networks to disconnect from"},
         "restart": {"type": "string", "enum": ["no", "always", "unless-stopped", "on-failure"]},
-        "memory_mb": {"type": "integer", "description": "Memory limit in MB; 0 removes the limit (that recreates the container)"},
+        "memory_mb": _whole(0, 10**7, "Memory limit in MB; 0 removes the limit (that recreates the container)"),
         "cpus": {"type": "number", "description": "CPU limit in CPUs (e.g. 1.5); 0 removes the limit (that recreates the container)"},
         "compose_ok": {"type": "boolean", "description": "Allow editing a container that Compose manages"},
         "discard_changes": {"type": "boolean", "description": "On a recreate, remove the old container even when its writable layer has changed files"},
@@ -5021,15 +5542,18 @@ async def edit_container(cx: Ctx, args: dict) -> Out:
             raise ToolError(f"Not a valid container name. {edit.NAME_RULE}")
         if not _shared(cx.profile, {**c, "Names": ["/" + new_name]}):
             raise Denied(f"A container named {new_name!r} would no longer be shared with this connection")
+        await _check_new_name(cx, info, new_name)
         wanted["name"] = new_name
     ref = _text(args, "image", required=False)
     if ref and ref != current["image"]:
         if await edit.image_of(cx.docker, ref) is None:
             raise ToolError(f"The image {ref} isn't on this engine yet; pull it first with pull_image. Nothing was changed.")
         wanted["image"] = ref
+    if ref:  # also the same name: it can mean another image by now
+        await _usable_image(cx, ref)
     _edit_env(args, wanted, image)
     _edit_ports(args, wanted)
-    await _edit_networks(cx, args, wanted, facts)
+    await _edit_networks(cx, args, wanted, facts, info["Id"])
     if args.get("restart") is not None:
         r = _text(args, "restart")
         wanted["restart"] = {"name": r, "maxRetries": current["restart"].get("maxRetries") or 0}
@@ -5052,6 +5576,7 @@ async def edit_container(cx: Ctx, args: dict) -> Out:
         return Out(data, f"Nothing to change: {old_name} already has these settings.")
     if p["mode"] == "recreate" and _edit_is_live(args):
         raise ToolError(f"This change ({', '.join(edit.LABELS[f] for f in p['recreate'])}) needs the container to be recreated. Nothing was changed; call again with recreate=true to allow that.")
+    cx.free(info["Id"])
     if p["mode"] == "live" and data["newName"]:
         renames.add(cx.engine, info["Id"], old_name)
     if p["mode"] == "live":
@@ -5070,7 +5595,7 @@ async def edit_container(cx: Ctx, args: dict) -> Out:
         raise ToolError(f"This change recreates the container, and its image {current['image']} {how}. Nothing was changed; call again with image={current['image']!r} for the {'newer' if facts['imageTag'] == 'moved' else 'pulled'} one{keep_it}.")
     if facts["imageTag"] == "gone" and wanted["image"] == current["image"]:
         raise ToolError(f"The image {ref} isn't on this engine; pull it first with pull_image. Nothing was changed.")
-    await _check_sharers(cx, info, args)
+    await _check_replace(cx, info, args)
     layer = edit.layer_changes(info, await cx.get(f"containers/{info['Id']}/changes"))
     keep = layer["count"] > 0 and not args.get("discard_changes")
     data["layerChanges"] = layer["count"]
@@ -5083,9 +5608,10 @@ async def edit_container(cx: Ctx, args: dict) -> Out:
         renames.recreated(cx.engine, old, new)
         forwards.retarget(cx.engine, old, new, name if old == info["Id"] else None)
 
+    look = _before_start(cx)
     try:
         # Once started, the replacement goes on to the end.
-        done = await asyncio.shield(start(cx.engine, info["Id"], lambda own: edit.apply_recreate(own, info, image, current, wanted, keep, on_created=created, engine=cx.engine)))
+        done = await asyncio.shield(start(cx.engine, info["Id"], lambda own: edit.apply_recreate(own, info, image, current, wanted, keep, on_created=created, engine=cx.engine, before_start=look)))
     except edit.EditError as e:
         raise ToolError(str(e))
     except RecreateError as e:
@@ -5118,7 +5644,7 @@ COMPOSE_TIMEOUT_S = 240
 
 def _meta(name: str, entry: dict) -> dict:
     return {"name": name, "workingDir": entry.get("workingDir") or "", "configFiles": list(entry.get("configFiles") or []), "envFiles": list(entry.get("envFiles") or []),
-            "unconfirmed": bool(entry.get("configFiles")) and composelabels.needs_confirm(entry)}
+            "unconfirmed": bool(entry.get("configFiles")) and composelabels.place_needs_confirm(entry)}
 
 
 async def _project_meta(cx: Ctx, ref) -> dict:
@@ -5126,9 +5652,12 @@ async def _project_meta(cx: Ctx, ref) -> dict:
     name = ref.strip() if isinstance(ref, str) else ""
     if not name or hostenv.is_extension_project(name):
         raise ToolError("Give the project's name (see list_projects)")
-    members = [c for c in await _containers(cx) if (c.get("Labels") or {}).get(PROJECT_LABEL) == name]
+    every = [c for c in await cx.get("containers/json", all="1") if (c.get("Labels") or {}).get(PROJECT_LABEL) == name]
+    members = [c for c in every if _shared(cx.profile, c)]
+    if members and len(members) < len(every):
+        raise Denied(f"Compose works on the whole project {name}, and this connection covers only some of its containers. The user can add the project to the connection")
     if members:
-        found = [(c.get("Created") or 0, loc) for c in members if (loc := await composelabels.location(cx.get, c))]
+        found = [(c.get("Created") or 0, loc) for c in members if (loc := await composelabels.location(cx.get, c, cx.engine))]
         loc = composelabels.best(found)
         known = composereg.projects(cx.engine).get(name)
         if loc and loc["verified"]:
@@ -5153,7 +5682,7 @@ async def _on_host_raw(cx: Ctx, command: str, timeout: float) -> tuple[int, byte
     # The SSH connection of the client this call (or its Compose run left going) holds, so a drop after
     # another call's failure only retires it instead of cutting the command off.
     conn = await clients.ssh(cx.engine, cx.docker)
-    proc = await conn.create_process(command, encoding=None)
+    proc = await conn.create_process(command, stdin=asyncssh.DEVNULL, encoding=None)  # a question ends it instead of waiting unseen
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
@@ -5197,12 +5726,18 @@ async def _compose(cx: Ctx, meta: dict, args: list[str], timeout: float = COMPOS
     return await _on_host(cx, command, timeout)
 
 
+def _compose_said(cx: Ctx, text: str) -> str:
+    """Compose's words for the assistant: without the values it quotes from the project's files, when those are hidden."""
+    text = _ANSI.sub("", text).strip()
+    return text if cx.profile.show_env() else composelabels.without_values(text)
+
+
 COMPOSE_OUTPUT_CHARS = 6000  # about this much of the end of `docker compose up / down` output is returned (measured as JSON)
 _COMPOSE_RUN = _obj(project=_S, message=_S, output=_S, running=_opt(_B), truncated=_TRUNCATED)
 
 
-def _compose_result(code: int, out: str, err: str, project: str, done: str) -> Out:
-    text = "\n".join(x for x in (out.strip(), _ANSI.sub("", err).strip()) if x)
+def _compose_result(cx: Ctx, code: int, out: str, err: str, project: str, done: str) -> Out:
+    text = _compose_said(cx, "\n".join(x for x in (out.strip(), err.strip()) if x))
     if code != 0:
         raise ToolError(f"docker compose exited with {code}:\n{text[-4000:]}")
     kept, omitted = _bounded_text(text, COMPOSE_OUTPUT_CHARS, keep_end=True)
@@ -5221,6 +5756,9 @@ _composes: dict[str, tuple[tuple[str, ...], asyncio.Task]] = {}
 async def _compose_run(cx: Ctx, meta: dict, args: list[str], done: str) -> Out:
     """`docker compose <args>` for compose_up / compose_down. A call while the project's run is still
     going waits for that run when it asks for the same, and is refused otherwise."""
+    rows = await cx.get("containers/json", all="1", filters=json.dumps({"label": [f"{PROJECT_LABEL}={meta['name']}"]}))
+    cx.free(*(c["Id"] for c in rows))
+    await _remember(cx, rows)
     key = f"{cx.engine}:{meta['name']}"
     running = _composes.get(key)
     if running is not None and not running[1].done():
@@ -5231,7 +5769,16 @@ async def _compose_run(cx: Ctx, meta: dict, args: list[str], done: str) -> Out:
             )
         task = running[1]
     else:
-        task = _in_background(cx, _compose(cx, meta, args))
+        async def run():
+            try:
+                return await _compose(cx, meta, args)
+            finally:
+                try:
+                    await _containers(cx)  # _remember what Compose has made
+                except aiodocker.DockerError as e:
+                    log.warning("can't look at the containers of %s after Compose: %s", meta["name"], e)
+
+        task = _in_background(cx, run())
         _composes[key] = (tuple(args), task)
 
         def ended(t: asyncio.Task) -> None:
@@ -5249,7 +5796,7 @@ async def _compose_run(cx: Ctx, meta: dict, args: list[str], done: str) -> Out:
             f"docker compose {args[0]} for {meta['name']} is still running on the server; this call had to answer before it ended. "
             "Check project_details or list_containers in a while; calling this tool again with the same arguments waits for the same run.",
         )
-    return _compose_result(*task.result(), meta["name"], done)
+    return _compose_result(cx, *task.result(), meta["name"], done)
 
 
 _START_LINE = {"type": "integer", "description": "First line to return (default 1); see `truncated.next` when an answer stops early"}
@@ -5268,7 +5815,7 @@ async def _merged_config(cx: Ctx, meta: dict, show: bool) -> tuple[str, str]:
     if show:
         code, out, err = await _compose(cx, meta, ["config"], 60)
         if code != 0:
-            raise ToolError(f"docker compose exited with {code}:\n{_ANSI.sub('', err).strip()[-4000:]}")
+            raise ToolError(f"docker compose exited with {code}:\n{_compose_said(cx, err)[-4000:]}")
         return "yaml", out
     return "json", json.dumps(await _masked_config(cx, meta), indent=2, ensure_ascii=False) + "\n"
 
@@ -5298,7 +5845,7 @@ async def compose_config(cx: Ctx, args: dict) -> Out:
 
 _HIDDEN_NOTE = (
     "(environment values hidden: variables are left as ${NAME}, and values written into the files are shown as *** "
-    "in environment, build arguments, driver options, inline config / secret contents and x-… extension blocks)\n"
+    "in environment, build arguments, driver and logging options, logins in addresses, inline config / secret contents and x-… extension blocks)\n"
 )
 
 
@@ -5306,7 +5853,7 @@ async def _masked_config(cx: Ctx, meta: dict) -> dict:
     """The project's configuration as Compose merges it, without filling in variables, values masked."""
     code, out, err = await _compose(cx, meta, ["config", "--no-interpolate", "--format", "json"], 60)
     if code != 0:
-        raise ToolError(f"docker compose exited with {code}:\n{_ANSI.sub('', err).strip()[-4000:]}")
+        raise ToolError(f"docker compose exited with {code}:\n{_compose_said(cx, err)[-4000:]}")
     try:
         config = json.loads(out)
     except ValueError:
@@ -5315,12 +5862,20 @@ async def _masked_config(cx: Ctx, meta: dict) -> dict:
 
 
 _SECRET_KEYS = ("environment", "args", "driver_opts", "content")
+_LOGIN = re.compile(r"(\b[a-z][a-z0-9+.-]*://)([^\s/?#]+)(@)", re.I)  # up to the last @ before the path
+_ONLY_VARIABLES = re.compile(r"(?:\$(?:\w+|\{\w+\})|:)+")
+
+
+def without_logins(text: str) -> str:
+    """The text without the logins in its addresses (`https://user:pw@host`); one that is only variables stays."""
+    return _LOGIN.sub(lambda m: m[0] if _ONLY_VARIABLES.fullmatch(m[2]) else f"{m[1]}***{m[3]}", text)
 
 
 def _mask_compose(config) -> dict:
     """A Compose configuration with the values that usually hold secrets replaced by ***: anything under
-    an environment / args / driver_opts / content key, wherever it is, and every value in the top-level
-    x-… extension blocks (often a shared environment, `x-env: &env {…}`)."""
+    an environment / args / driver_opts / content key, wherever it is, a logging driver's options (a Splunk
+    token), logins in addresses, and every value in the top-level x-… extension blocks (often a shared
+    environment, `x-env: &env {…}`)."""
 
     def mask_all(value):
         if isinstance(value, dict):
@@ -5335,10 +5890,12 @@ def _mask_compose(config) -> dict:
             return [f"{x.partition('=')[0]}=***" if isinstance(x, str) and "=" in x else x if isinstance(x, str) else mask_all(x) for x in value]
         return mask_all(value)
 
-    def walk(value):
+    def walk(value, logging=False):
+        if isinstance(value, str):
+            return without_logins(value)
         if isinstance(value, dict):
             return {
-                k: mask_env(v) if k == "environment" else mask_all(v) if k in _SECRET_KEYS or str(k).startswith("x-") else walk(v)
+                k: mask_env(v) if k == "environment" else mask_all(v) if k in _SECRET_KEYS or str(k).startswith("x-") or (logging and k == "options") else walk(v, k == "logging")
                 for k, v in value.items()
             }
         if isinstance(value, list):
@@ -5462,7 +6019,7 @@ async def read_compose_files(cx: Ctx, args: dict) -> Out:
     {
         "project": {"type": "string"},
         "services": {"type": "array", "items": {"type": "string"}, "description": "Only these services (default: all)"},
-        "pull": {"type": "boolean", "description": "Pull newer images first (`--pull always`)"},
+        "pull": {"type": "boolean", "description": "Pull newer images first (`--pull always`; needs the Pull images permission)"},
         "build": {"type": "boolean", "description": "Build images before starting (`--build`)"},
         "force_recreate": {"type": "boolean"},
         "remove_orphans": {"type": "boolean"},
@@ -5473,6 +6030,8 @@ async def read_compose_files(cx: Ctx, args: dict) -> Out:
 async def compose_up(cx: Ctx, args: dict) -> Out:
     meta = await _project_meta(cx, args.get("project"))
     _only_remote(cx, meta, "run Compose")
+    if args.get("pull") and not cx.profile.allows("imagepull"):
+        raise Denied("pull=true needs the Pull images permission, which the user hasn't allowed for this connection")
     services = args.get("services") or []
     if not isinstance(services, list) or not all(isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", x) for x in services):
         raise ToolError("services must be a list of service names")
@@ -5482,6 +6041,8 @@ async def compose_up(cx: Ctx, args: dict) -> Out:
     for key, flag in (("build", "--build"), ("force_recreate", "--force-recreate"), ("remove_orphans", "--remove-orphans")):
         if args.get(key):
             flags.append(flag)
+    # What the Compose file mounts is the user's choice; what became of those folders since isn't.
+    await _check_start(cx, await cx.get("containers/json", all="1", filters=json.dumps({"label": [f"{PROJECT_LABEL}={meta['name']}"]})))
     return await _compose_run(cx, meta, [*flags, *services], f"Project {meta['name']} is up.")
 
 
@@ -5490,13 +6051,15 @@ async def compose_up(cx: Ctx, args: dict) -> Out:
     "compose",
     "destroy",
     "Take a Compose project down on the server (`docker compose down`): its containers and networks are removed; named volumes only with volumes=true. SSH engines only.",
-    {"project": {"type": "string"}, "volumes": {"type": "boolean", "description": "Also delete the project's named volumes (`-v`)"}, "remove_orphans": {"type": "boolean"}},
+    {"project": {"type": "string"}, "volumes": {"type": "boolean", "description": "Also delete the project's named volumes (`-v`; needs the Delete and clean up permission)"}, "remove_orphans": {"type": "boolean"}},
     ("project",),
     out=_COMPOSE_RUN,
 )
 async def compose_down(cx: Ctx, args: dict) -> Out:
     meta = await _project_meta(cx, args.get("project"))
     _only_remote(cx, meta, "run Compose")
+    if args.get("volumes") and not cx.profile.allows("cleanup"):
+        raise Denied("volumes=true needs the Delete and clean up permission, which the user hasn't allowed for this connection")
     flags = ["down"] + (["-v"] if args.get("volumes") else []) + (["--remove-orphans"] if args.get("remove_orphans") else [])
     return await _compose_run(cx, meta, flags, f"Project {meta['name']} is down.")
 
@@ -5582,6 +6145,10 @@ async def delete_image(cx: Ctx, args: dict) -> Out:
 @tool("delete_volume", "cleanup", "destroy", "Delete a volume and everything stored in it. A volume in use can't be deleted.", {"volume": {"type": "string"}}, ("volume",), out=_obj(volume=_S, deleted=_B))
 async def delete_volume(cx: Ctx, args: dict) -> Out:
     v = await _volume(cx, args.get("volume"))
+    try:
+        busy.check_volume(cx.engine, v["Name"])
+    except busy.Busy as e:
+        raise ToolError(str(e)) from None
     await cx.docker._query_json(f"volumes/{v['Name']}", method="DELETE")
     return Out({"volume": v["Name"], "deleted": True}, f"Volume {v['Name']} deleted")
 
@@ -5602,7 +6169,7 @@ _PRUNE_PROPS = {
 async def _prune_plan(cx: Ctx, what, everything: bool) -> list[tuple[str, str]]:
     """What a prune would delete, as (api path, label). Images and the build cache are pruned by the engine itself."""
     if what == "containers":
-        return [(f"containers/{c['Id']}", _name(c)) for c in await _containers(cx) if c.get("State") in ("exited", "dead", "created")]
+        return [(f"containers/{c['Id']}", _name(c)) for c in await _containers(cx) if c.get("State") in ("exited", "dead", "created") and not busy.held(cx.engine, c["Id"])]
     if what == "volumes":
         data, containers = await asyncio.gather(cx.get("volumes"), cx.get("containers/json", all="1"))
         used = {m.get("Name") for c in containers for m in c.get("Mounts") or [] if m.get("Type") == "volume"}
@@ -5785,6 +6352,9 @@ async def prune(cx: Ctx, args: dict) -> Out:
     deleted: list[str] = []
     kept: list[str] = []
     for path, label in await _prune_plan(cx, what, everything):
+        if what == "containers" and busy.held(cx.engine, path.rpartition("/")[2]):  # since the plan was made
+            kept.append(f"{label} (Pierside is working with it right now)")
+            continue
         try:
             await cx.docker._query_json(path, method="DELETE")
             deleted.append(label)
@@ -5823,6 +6393,36 @@ async def _update_service(cx: Ctx, service: dict, spec: dict, **params) -> None:
         await resp.read()
 
 
+async def _service_rights(cx: Ctx, spec: dict) -> list[str]:
+    """What a service has that another image could give away and create_service never gives (as _elevated)."""
+    task = spec.get("TaskTemplate") or {}
+    has = task.get("ContainerSpec") or {}
+    out = [f"has {what}" for key, what in (("Secrets", "secrets"), ("Configs", "configs")) if has.get(key)]
+    caps = sorted({str(c).upper().removeprefix("CAP_") for c in has.get("CapabilityAdd") or []} & _HOST_CAPS)
+    if caps:
+        out.append(f"has the capabilities {', '.join(caps)}")
+    more = await _engine_folders(cx) if has.get("Mounts") else ()
+    for m in has.get("Mounts") or []:
+        source = m.get("Source") or ""
+        if m.get("Type") == "bind" and _bind_refused(source, more):
+            out.append(f"mounts {source} from the host")
+        elif m.get("Type") == "volume":
+            # The service can say itself what its volume is; it is made where the task runs.
+            folder = _volume_folder({"Options": ((m.get("VolumeOptions") or {}).get("DriverConfig") or {}).get("Options")})
+            if folder and _bind_refused(folder, more):
+                out.append(f"mounts {folder} from the host")
+            elif source:
+                out += await _volume_rights(cx, source, more)
+    for target in {n.get("Target") for n in [*(task.get("Networks") or []), *(spec.get("Networks") or [])]}:
+        try:
+            driver = "host" if target == "host" else (await cx.get(f"networks/{target}")).get("Driver")
+        except aiodocker.DockerError:
+            continue
+        if driver == "host":
+            out.append("uses the host's network")
+    return out
+
+
 @tool(
     "create_service",
     "swarmctl",
@@ -5831,7 +6431,7 @@ async def _update_service(cx: Ctx, service: dict, spec: dict, **params) -> None:
     {
         "name": {"type": "string"},
         "image": {"type": "string"},
-        "replicas": {"type": "integer", "description": "Default 1"},
+        "replicas": _whole(0, 1000, "Default 1"),
         "command": {"type": "string", "description": "Command line to run instead of the image's default"},
         "env": {"type": "object", "additionalProperties": {"type": "string"}},
         "ports": {"type": "array", "items": {"type": "string"}, "description": 'Each "publishedPort:containerPort", optionally /udp'},
@@ -5845,6 +6445,7 @@ async def create_service(cx: Ctx, args: dict) -> Out:
     name, image = _new_name(args), _text(args, "image")
     if not re.fullmatch(r"[\w][\w.\-/:@]*", image):
         raise ToolError("Not a valid image name")
+    await _usable_image(cx, image)
     container: dict = {"Image": image}
     if args.get("command"):
         container["Args"] = _command_words(args)
@@ -5866,6 +6467,8 @@ async def create_service(cx: Ctx, args: dict) -> Out:
         n = await _network(cx, net)
         if n.get("Driver") in ("host", "null"):  # as for run_container: never the host's network
             raise Denied("That network mode isn't allowed for services created here; name a network from list_networks")
+        await _joinable(cx, n)
+        await _check_names(cx, n, [name])
         networks.append({"Target": n["Id"]})
     spec = {
         "Name": name,
@@ -5884,13 +6487,28 @@ async def create_service(cx: Ctx, args: dict) -> Out:
     return Out({"service": name, "id": sid, "note": note}, f"Service {name} created (id {sid}). {note}")
 
 
-@tool("scale_service", "swarmctl", "change", "Set how many replicas a Swarm service runs.", {"service": {"type": "string"}, "replicas": {"type": "integer"}}, ("service", "replicas"), out=_obj(service=_S, replicas=_I))
+def _replicas(service: dict) -> int | None:
+    n = ((service["Spec"].get("Mode") or {}).get("Replicated") or {}).get("Replicas")
+    return n if isinstance(n, int) else None
+
+
+async def scale_level(cx: Ctx, args: dict) -> str:
+    """scale_service's level (call_level can't look): "change" when it only adds replicas, else "destroy".
+    ToolError when there is no such service."""
+    now = _replicas(await _service(cx, args.get("service")))
+    return "change" if now is not None and _int(args, "replicas", 1, 0, 1000) >= now else "destroy"
+
+
+@tool("scale_service", "swarmctl", "destroy", "Set how many replicas a Swarm service runs. Fewer than now removes tasks, with the files written in them.", {"service": {"type": "string"}, "replicas": _whole(0, 1000)}, ("service", "replicas"), out=_obj(service=_S, replicas=_I))
 async def scale_service(cx: Ctx, args: dict) -> Out:
     service = await _service(cx, args.get("service"))
     replicas = _int(args, "replicas", 1, 0, 1000)
     spec = service["Spec"]
     if "Replicated" not in (spec.get("Mode") or {}):
         raise ToolError("This service runs in global mode (one task per node) and can't be scaled")
+    now = _replicas(service)
+    if cx.up_only and (now is None or replicas < now):
+        raise ToolError(f"{spec['Name']} has {now} replicas by now, so this would remove some, which the user has to be asked about. Nothing was done; call the tool again.")
     spec["Mode"]["Replicated"]["Replicas"] = replicas
     await _update_service(cx, service, spec)
     return Out({"service": spec["Name"], "replicas": replicas}, f"{spec['Name']} scaled to {replicas}")
@@ -5899,7 +6517,7 @@ async def scale_service(cx: Ctx, args: dict) -> Out:
 @tool(
     "restart_service",
     "swarmctl",
-    "change",
+    "destroy",
     "Restart a Swarm service: all its tasks are replaced, following its update settings (`docker service update --force`).",
     {"service": {"type": "string"}},
     ("service",),
@@ -5917,8 +6535,8 @@ async def restart_service(cx: Ctx, args: dict) -> Out:
 @tool(
     "update_service_image",
     "swarmctl",
-    "change",
-    "Change the image a Swarm service runs; its tasks are replaced following its update settings. For a service with environment values hidden from this connection it needs the permission to see them, or Run commands.",
+    "destroy",
+    "Change the image a Swarm service runs; its tasks are replaced following its update settings. For a service with environment values hidden from this connection it needs the permission to see them, or Run commands; for one with secrets, configs or access to the host it needs Run commands.",
     {"service": {"type": "string"}, "image": {"type": "string"}},
     ("service", "image"),
     out=_obj(service=_S, image=_S),
@@ -5933,12 +6551,18 @@ async def update_service_image(cx: Ctx, args: dict) -> Out:
     hidden = sorted(e.partition("=")[0] for e in container.get("Env") or [] if e.partition("=")[2])
     if hidden and not cx.profile.show_env() and not cx.profile.allows("exec"):
         raise Denied("This isn't allowed: the service " + _HIDDEN_ENV.format(names=_some(hidden), what="another image"))
+    if not cx.profile.allows("exec") and (reasons := await _service_rights(cx, spec)):
+        raise Denied(f"This isn't allowed: the service {'; '.join(dict.fromkeys(reasons))}, and another image could use that. It needs the Run commands permission (exec). Nothing was changed.")
+    volumes = [str(m["Source"]) for m in container.get("Mounts") or [] if (m.get("Type") or "volume") == "volume" and m.get("Source")]
+    if volumes and not cx.profile.allows("volumes") and not cx.profile.allows("exec"):
+        raise Denied("This isn't allowed: the service " + _VOLUME_DATA.format(names=_some(volumes), what="another image"))
+    await _usable_image(cx, image)
     container["Image"] = image
     await _update_service(cx, service, spec)
     return Out({"service": spec["Name"], "image": image}, f"{spec['Name']} is updating to {image}")
 
 
-@tool("rollback_service", "swarmctl", "change", "Roll a Swarm service back to its previous definition.", {"service": {"type": "string"}}, ("service",), out=_obj(service=_S, rollingBack=_B))
+@tool("rollback_service", "swarmctl", "destroy", "Roll a Swarm service back to its previous definition.", {"service": {"type": "string"}}, ("service",), out=_obj(service=_S, rollingBack=_B))
 async def rollback_service(cx: Ctx, args: dict) -> Out:
     service = await _service(cx, args.get("service"))
     if not service.get("PreviousSpec"):
@@ -5994,15 +6618,18 @@ _ENGINE_PROP = {"type": "string", "description": "Engine name or id from list_en
 
 def call_level(name: str, args: dict) -> str:
     """A call's level for the confirm setting: a container with a host folder mounted can change the real
-    machine (a writable bind of e.g. the home folder), so run_container counts as destructive then."""
+    machine, and one with a writable volume what is stored in it (whether the volume exists already isn't
+    known here), so run_container counts as destructive then."""
     level = TOOLS[name].level
-    if name == "run_container" and any(str(spec).startswith("/") for spec in args.get("volumes") or []):
+    if name == "run_container" and any(str(spec).startswith("/") or not str(spec).endswith(":ro") for spec in args.get("volumes") or []):
         return "destroy"
     if name == "edit_container":
         # A recreate replaces the container (as recreate_container); a live change doesn't.
         return "change" if _edit_is_live(args) else "destroy"
     if name == "compose_up" and (args.get("remove_orphans") or args.get("force_recreate")):
         return "destroy"  # deletes containers, or replaces them all with what is in their own files
+    if name == "change_permissions" and args.get("recursive"):
+        return "destroy"  # every mode in the folder is overwritten, and nothing keeps the old ones
     if name in ("control_container", "control_project") and args.get("delete_ok"):
         return "destroy"
     return level

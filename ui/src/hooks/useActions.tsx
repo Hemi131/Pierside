@@ -184,9 +184,13 @@ export function useActions() {
         destructive: true,
       });
       if (!ok) return false;
-      return run(projectKey(name), "delete", () => api.del(`/projects/${encodeURIComponent(name)}?${all.map((c) => `seen=${c.id.slice(0, 12)}`).join("&")}`), `Project ${name} deleted`);
+      return run(projectKey(name), "delete", async () => {
+        const { networksLeft: left = [] } = await api.del<{ networksLeft?: { name: string; error: string }[] }>(`/projects/${encodeURIComponent(name)}?${all.map((c) => `seen=${c.id.slice(0, 12)}`).join("&")}`);
+        if (left.length) toast("warning", `Project ${name} deleted, but not its network${left.length > 1 ? "s" : ""} ${left.map((n) => n.name).join(", ")}: ${left[0].error}`);
+        else toast("success", `Project ${name} deleted`);
+      });
     },
-    [confirm, run],
+    [confirm, run, toast],
   );
 
   const copyRunCommand = useCallback(

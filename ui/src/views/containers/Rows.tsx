@@ -22,7 +22,7 @@ import { href, navigate } from "../../hooks/useRoute";
 import { projectKey, useActions } from "../../hooks/useActions";
 import { formatPercent, relativeTime, onWindows } from "../../utils/format";
 import { displayImage, isActive, ProjectGroup, projectStatus, statusLabel } from "./model";
-import type { ComposeProject } from "../../api/compose";
+import { type ComposeProject, pullText } from "../../api/compose";
 import { composeMenu, EngineType } from "./ComposeRows";
 import { openForward } from "../../components/ForwardDialog";
 import CallMadeIcon from "@mui/icons-material/CallMade";
@@ -323,7 +323,7 @@ export function ProjectRow({ g, expanded, onToggleExpand, checked, indeterminate
     if (why || !compose) return void toast("error", why ?? "", { keep: false });
     const ok = await confirm({
       title: `Update ${g.name}?`,
-      message: `Pulls the newest images of every service and recreates the ones that changed (docker compose up -d --pull always). They are down for a moment.`,
+      message: `Pulls the newest images of every service and recreates the ones that changed (${pullText(compose, compose.options.up ?? {})}). They are down for a moment.`,
       confirmLabel: "Pull and recreate",
     });
     if (ok) openCompose({ project: compose, engine: engineType, mode: "pull", direct: true });

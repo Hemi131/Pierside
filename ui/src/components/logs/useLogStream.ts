@@ -40,6 +40,7 @@ export function useLogStream(path: string, params: Record<string, string>, handl
   const [state, setState] = useState<StreamState>("connecting");
   const [error, setError] = useState<string | null>(null);
   const [dropped, setDropped] = useState(0);
+  const [unreadable, setUnreadable] = useState<{ svc: string; message: string }[]>([]);
   const h = useRef(handlers);
   h.current = handlers;
   const paramKey = JSON.stringify(params);
@@ -80,6 +81,7 @@ export function useLogStream(path: string, params: Record<string, string>, handl
         if (retry > 0) h.current.onReset();
         retry = 0;
         setError(null);
+        setUnreadable([]);
       };
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
@@ -93,6 +95,9 @@ export function useLogStream(path: string, params: Record<string, string>, handl
             break;
           case "dropped":
             setDropped((d) => d + msg.count);
+            break;
+          case "unreadable":
+            setUnreadable(msg.services);
             break;
           case "error":
             terminal = true;
@@ -121,5 +126,5 @@ export function useLogStream(path: string, params: Record<string, string>, handl
     };
   }, [path, paramKey, feed]);
 
-  return { state, error, dropped };
+  return { state, error, dropped, unreadable };
 }

@@ -2,7 +2,7 @@
  * The arguments of the `docker compose` commands Pierside runs for a project. Apart from ./cliArgs without
  * imports, so tests can load it alone (dev/tests/test_compose_args.mjs).
  */
-import { resolveIn, splitArgs } from "./cliArgs";
+import { quoteArg, resolveIn, splitArgs } from "./cliArgs";
 
 export interface UpOptions {
   build?: boolean;
@@ -71,6 +71,47 @@ export function upArgs(p: ComposeLocation & { name: string }, o: UpOptions): str
   args.push(...splitArgs(o.extra ?? ""));
   args.push(...(o.services ?? []));
   return args;
+}
+
+/** The `--scale x=n` among the user's extra arguments, of these services or of all. */
+function scalesOf(extra: string | undefined, services?: string[]): string[] {
+  const words = splitArgs(extra ?? "");
+  const all = words.flatMap((w, i) => (w.startsWith("--scale=") ? [w.slice(8)] : w === "--scale" && words[i + 1] ? [words[i + 1]] : []));
+  return all.filter((s) => !services || services.includes(s.split("=")[0]));
+}
+
+/** What an update is about: a whole project, or one service with those that have to come along. */
+export interface PullTarget {
+  service?: string;
+  /** In its network, process or IPC namespace. */
+  followers?: string[];
+  /** They link to it, or come after one that does. */
+  linked?: string[];
+}
+
+/**
+ * Pull & recreate. Of the options saved for Up it takes only what says which project this is (env files, profiles)
+ * and the scale of what it updates, without which Compose deletes the other copies: `--remove-orphans`, `--build`
+ * and the like are for an Up, and an update must not do more than its question says (`pullText`).
+ *
+ * One service with others in its network, process or IPC namespace takes two commands: Compose moves those along only
+ * when they are named, and `up --pull always` would update their images, too. A pull that fails changes nothing.
+ * Compose never sees that a link broke, so those that link to it are made again by force (Compose 5.7.0).
+ */
+export function pullSteps(p: ComposeLocation & { name: string }, saved: UpOptions, t: PullTarget = {}): string[][] {
+  const up = (services: string[] | undefined, more: UpOptions) =>
+    upArgs(p, { envFile: saved.envFile, profiles: saved.profiles, services, noDeps: !!services, extra: scalesOf(saved.extra, services).map((s) => `--scale ${quoteArg(s)}`).join(" "), ...more });
+  if (!t.service) return [up(undefined, { pull: true })];
+  const linked = (t.linked ?? []).filter((s) => s !== t.service);
+  const followers = (t.followers ?? []).filter((s) => s !== t.service);
+  if (!linked.length && !followers.length) return [up([t.service], { pull: true })];
+  return [[...projectArgs(p, saved), "pull", t.service], up([t.service, ...followers], {}), ...(linked.length ? [up(linked, { forceRecreate: true })] : [])];
+}
+
+/** The same commands for the question, without the project's files. */
+export function pullText(p: ComposeLocation & { name: string }, saved: UpOptions, t: PullTarget = {}): string {
+  const skip = projectArgs(p, saved).length;
+  return pullSteps(p, saved, t).map((a) => `docker compose ${a.slice(skip).map(quoteArg).join(" ")}`).join(", then ");
 }
 
 export function downArgs(p: ComposeLocation & { name: string }, o: DownOptions, up: UpOptions = {}): string[] {

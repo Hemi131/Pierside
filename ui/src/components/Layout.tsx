@@ -36,6 +36,7 @@ import { TerminalPanel } from "./terminal/TerminalPanel";
 import { ForwardDialogHost } from "./ForwardDialog";
 import { AccessPrompt } from "../views/access/AccessPrompt";
 import { UpdateRefused, VersionFooter } from "./AboutDialog";
+import { AppNotices } from "./AppNotices";
 import { CliContextPrompt, OwnEngineResult } from "./OwnEngineSettingsDialog";
 import SettingsEthernetIcon from "@mui/icons-material/SettingsEthernet";
 import TerminalIcon from "@mui/icons-material/Terminal";
@@ -265,7 +266,8 @@ function Sidebar({ route }: { route: string[] }) {
         pt: 1,
         display: "flex",
         flexDirection: "column",
-        overflow: "hidden",
+        overflow: "hidden auto", // a low window, or the terminal panel open: it scrolls instead of cutting off the last items
+        "& > *": { flexShrink: 0 },
       }}
     >
       <EngineSwitcher collapsed={collapsed} glance={active === "glance"} />
@@ -386,6 +388,7 @@ export function Layout({ route, children }: { route: string[]; children: ReactNo
       <RegistryCredentialsSync />
       <OwnEngineResult />
       <UpdateRefused />
+      <AppNotices />
       {host.cliContext && <CliContextPrompt />}
       <AlertSettingsDialog />
       <ComposeDialogHost />

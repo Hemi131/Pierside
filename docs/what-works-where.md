@@ -26,6 +26,7 @@ The differences come from one rule: only the desktop app, Rancher Desktop or Doc
 | Desktop notifications | Yes | Yes | No | Yes | Docker Desktop doesn't allow them for extensions. In Rancher Desktop the notification is Rancher's own (fixed title, no click action); in the separate window it is the browser's, which asks for permission once. |
 | Updates itself | Yes | No | No | No | The extensions show the commands to run. |
 | Keeps running in the tray when you close its window | Yes (Windows) | No | No | No | See [Closing the window](desktop-app.md#closing-the-window-windows). An extension's backend runs as long as Rancher Desktop or Docker Desktop does. |
+| Start, stop and check it from a terminal (`pierside start`) | Yes (Windows) | No | No | No | See [The pierside command](desktop-app.md#pierside-command). Rancher Desktop has `rdctl`, Docker Desktop `docker desktop`. |
 | Starts when you sign in | Yes | No | No | No | An extension starts with Rancher Desktop or Docker Desktop, which have their own setting for starting at sign-in. |
 
 Other things to know about the separate window:

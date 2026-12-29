@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/ddclient";
-import { movedTo } from "../api/pageEngine";
+import { isEngineChanged, movedTo, onMoved } from "../api/pageEngine";
+import { Newest, settled } from "./newest";
 import { useEngine } from "./useEngine";
+
+/** While events keep coming, the list is still read this often. */
+const MAX_WAIT_MS = 2000;
 
 /**
  * GET a backend resource and re-fetch it (debounced) whenever an engine event of one of `eventTypes`
@@ -12,34 +16,40 @@ export function useResource<T>(url: string | null, eventTypes: string[] = [], de
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const seq = useRef(0);
+  const newest = useRef(new Newest());
 
   const reload = useCallback(async () => {
     if (!url || movedTo()) return; // another engine's list isn't this page's
-    const my = ++seq.current;
+    const my = newest.current.ask();
     setLoading(true);
     try {
       const d = await api.get<T>(url);
-      if (my === seq.current) {
+      if (newest.current.take(my)) {
         setData(d);
         setError(null);
       }
     } catch (e) {
-      if (my === seq.current) setError((e as Error).message);
+      if (isEngineChanged(e)) return; // said by EngineMoved; the page reads again once it is back
+      if (newest.current.take(my)) setError((e as Error).message);
     } finally {
-      if (my === seq.current) setLoading(false);
+      newest.current.done(my);
+      if (newest.current.isLast(my)) setLoading(false);
     }
   }, [url]);
 
   useEffect(() => {
+    newest.current.startOver();
     setData(null);
     void reload();
   }, [reload]);
 
+  // Back on the page's engine (another window switched away and back): what was skipped meanwhile.
+  useEffect(() => onMoved(() => void (movedTo() || reload())), [reload]);
+
   // Optional polling backstop (e.g. swarm replica counts converge without discrete events).
   useEffect(() => {
     if (!pollMs || !url) return;
-    const id = window.setInterval(() => void reload(), pollMs);
+    const id = window.setInterval(() => void (newest.current.mayPoll() && reload()), pollMs);
     return () => window.clearInterval(id);
   }, [pollMs, url, reload]);
 
@@ -47,15 +57,13 @@ export function useResource<T>(url: string | null, eventTypes: string[] = [], de
   useEffect(() => {
     if (!typesKey) return;
     const types = new Set(typesKey.split(","));
-    let timer: number | undefined;
+    const soon = settled(() => void reload(), debounceMs, MAX_WAIT_MS);
     const off = onEvent((e) => {
-      if (!types.has(e.type)) return;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => void reload(), debounceMs);
+      if (types.has(e.type)) soon.call();
     });
     return () => {
       off();
-      window.clearTimeout(timer);
+      soon.stop();
     };
   }, [onEvent, reload, typesKey, debounceMs]);
 

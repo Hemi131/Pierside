@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { api, ApiError } from "../../api/ddclient";
-import { dropEdits, mayLeave } from "../../api/unsaved";
+import { dropEdits, mayLeave, maySwitch, type Losing } from "../../api/unsaved";
 
 export interface EngineMeta {
   id: string;
@@ -83,6 +83,12 @@ let switchingTo: string | null = null;
 let cancelPressed = false;
 const listeners = new Set<() => void>();
 
+/** Called when this window starts or ends a switch. */
+export function onSwitching(l: () => void): () => void {
+  listeners.add(l);
+  return () => void listeners.delete(l);
+}
+
 function setSwitching(id: string | null): void {
   switchingTo = id;
   listeners.forEach((l) => l());
@@ -127,6 +133,32 @@ export function forgetCredentials(id: string, what: "secret" | "key"): Promise<E
 
 const needsCredentials = (e: unknown) => e instanceof ApiError && (e.detail as { needsCredentials?: boolean } | undefined)?.needsCredentials === true;
 
+const wouldLose = (e: unknown): Losing[] | undefined => (e instanceof ApiError ? (e.detail as { wouldLose?: Losing[] } | undefined)?.wouldLose : undefined);
+
+/** The switch itself, with the questions the backend answers it with, each at most once. */
+async function activate(id: string): Promise<void> {
+  const url = `/engines/${encodeURIComponent(id)}/activate`;
+  let signedIn = false;
+  let lose = false;
+  for (;;) {
+    try {
+      await api.post(lose ? `${url}?lose=true` : url);
+      return;
+    } catch (e) {
+      const losing = wouldLose(e);
+      if (needsCredentials(e) && !signedIn) {
+        // Signed out (imported without its secrets, a password kept only until a restart, refused): sign
+        // in, then go on with the switch.
+        if (!(await requestSignIn(id))) throw new SwitchCancelled("Switch cancelled");
+        signedIn = true;
+      } else if (losing && !lose) {
+        if (!(await maySwitch(losing)) || cancelPressed) throw new SwitchCancelled("Switch cancelled");
+        lose = true;
+      } else throw e;
+    }
+  }
+}
+
 /** Switch engines and start over on `hash` (a page of the new engine), reloading the UI so every view
  *  and socket starts clean. Rejects with `SwitchCancelled` after `cancelSwitch()`. */
 export async function activateEngine(id: string, hash = "#/containers"): Promise<void> {
@@ -138,15 +170,7 @@ export async function activateEngine(id: string, hash = "#/containers"): Promise
   let from: string | undefined;
   try {
     from = (await api.get<EngineList>("/engines")).active?.id;
-    try {
-      await api.post(`/engines/${encodeURIComponent(id)}/activate`);
-    } catch (e) {
-      if (!needsCredentials(e)) throw e;
-      // Signed out (imported without its secrets, a password kept only until a restart, refused): sign
-      // in, then go on with the switch.
-      if (!(await requestSignIn(id))) throw new SwitchCancelled("Switch cancelled");
-      await api.post(`/engines/${encodeURIComponent(id)}/activate`);
-    }
+    await activate(id);
   } catch (e) {
     setSwitching(null);
     throw e instanceof SwitchCancelled || (e as Error).message === "Switch cancelled" ? new SwitchCancelled("Switch cancelled") : e;
@@ -154,8 +178,9 @@ export async function activateEngine(id: string, hash = "#/containers"): Promise
   if (cancelPressed && from && from !== id) {
     // Cancelled too late to stop it: back to where it came from, rather than staying (and loading) there.
     setSwitching(from);
+    cancelPressed = false;
     try {
-      await api.post(`/engines/${encodeURIComponent(from)}/activate`);
+      await activate(from);
     } catch {
       /* it stays on the new engine; the reload below shows which one is active */
     }

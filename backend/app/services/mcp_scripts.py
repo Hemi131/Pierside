@@ -103,7 +103,8 @@ MAX_OTHER_LINE_BYTES = 1024 * 1024  # any other line: the runner sends at most 6
 MAX_PRINT_LINES = 5000  # the runner sends one a second, before each call, or per 64 K characters
 MAX_RUN_BYTES = 64 * 1024 * 1024  # everything the sandbox may send in one run: reading it takes the backend's time
 CALL_START = b'{"t": "call"'
-SLOTS = 3  # sandboxes at a time
+SLOTS = 3  # scripts running at a time
+SANDBOXES = 6  # with those whose script waits for the user's answer: each still has its container
 SLOT_WAIT_S = 30
 OTHER_OUTPUT_CHARS = 4000  # what the sandbox wrote below Python (stderr stream), kept from the end
 # Frames read from the sandbox and not yet taken by the protocol loop (which doesn't read while a call
@@ -118,7 +119,38 @@ _PLAN_RUN_MAX_S = (WALL_S - PLAN_ANSWER_MIN_S - 2 * REMOVE_WAIT_S) // 2  # each 
 PLAN_LINE_CHARS = 1000  # one planned change as the user reads it
 SANDBOX_LABEL = "script"  # HELPER_LABEL's value: not "true", so remove_all_helpers (engine switches) leaves running scripts alone
 
-_slots = asyncio.Semaphore(SLOTS)
+class _Slots:
+    """Who may run now. A script that waits for the user gives its place away (`pause`) but keeps its
+    sandbox, so sandboxes have a limit of their own. Its place back is never waited for (`resume`): the
+    user has just answered, and its time runs."""
+
+    def __init__(self) -> None:
+        self.running = self.sandboxes = 0
+        self._changed = asyncio.Event()
+
+    def _free(self) -> bool:
+        return self.running < SLOTS and self.sandboxes < SANDBOXES
+
+    async def acquire(self) -> None:
+        while not self._free():
+            self._changed.clear()
+            await self._changed.wait()
+        self.running += 1
+        self.sandboxes += 1
+
+    def release(self) -> None:
+        self.sandboxes -= 1
+        self.pause()
+
+    def pause(self) -> None:
+        self.running -= 1
+        self._changed.set()
+
+    def resume(self) -> None:
+        self.running += 1
+
+
+_slots = _Slots()
 _background: set[asyncio.Task] = set()  # changes left to finish after their run ended (see _call)
 
 
@@ -394,9 +426,14 @@ class ScriptRun:
         self.clock.hold()
         if row is not None:
             waiting(row, True)
+        in_sandbox = kind == "call"  # the other questions come before or between the runs, without one
+        if in_sandbox:
+            _slots.pause()
         try:
             return await approvals.ask(self.profile, self.session, kind, wait=max(0.0, wait), **kwargs)
         finally:
+            if in_sandbox:
+                _slots.resume()
             if row is not None:
                 waiting(row, False)
             self.clock.release()
@@ -404,7 +441,7 @@ class ScriptRun:
     def _may_ask(self) -> bool:
         """Could a change this script can make need the user's approval? If not, planning is pointless.
         Tools whose level depends on their arguments (call_level) count at their highest."""
-        return any(needs_confirm(self.profile, "destroy" if t.name in ("run_container", "edit_container", "compose_up", "control_container", "control_project") else t.level) for t in allowed_tools(self.profile) if t.name not in NOT_IN_SCRIPTS)
+        return any(needs_confirm(self.profile, "destroy" if t.name in ("run_container", "edit_container", "compose_up", "change_permissions", "control_container", "control_project") else t.level) for t in allowed_tools(self.profile) if t.name not in NOT_IN_SCRIPTS)
 
     async def _container(self, engine: str, ref) -> str | None:
         """The id of the shared container `ref` names on that engine now (as the tools resolve it), or None."""
@@ -418,20 +455,20 @@ class ScriptRun:
         """Does the container a planned change names now count as the one the user approved? The same
         one; or one that didn't exist when the plan was made and that this second run itself created
         through a planned change: a run_container under this name, where the name meant no container
-        then or one the plan deletes, or a recreate_container / edit_container recreate of the one it named
+        then or one the plan deletes or renames, or a recreate_container / edit_container recreate of the one it named
         (or of the one a planned edit_container renamed to this name); or it is a container
         the plan itself renamed to this name, where the name meant no container then or one the plan
-        deletes. A container someone else created between the runs (even under a name a planned
+        deletes or renames. A container someone else created between the runs (even under a name a planned
         run_container was to use), or a name that has come to mean another existing container (renamed
-        by anyone between the runs, or by the script outside the plan) never does. None now: the tool
-        will say it isn't there."""
+        by anyone between the runs, or by the script outside the plan) never does. None now: `_gate`
+        says it isn't there."""
         if "container" not in entry or now is None or now == entry["container"]:
             return True
         engine = entry["engine"]
         plan = [e for e in self.plan if e["engine"] == engine]
         old = entry["container"]
-        # The name was free then, or the plan frees it.
-        freed = old is None or any(e["tool"] == "delete_container" and e.get("container") == old for e in plan)
+        # The name was free then, or the plan frees it: deletes that container, or gives it another name.
+        freed = old is None or any(e.get("container") == old and (e["tool"] == "delete_container" or e.get("newName") not in (None, entry["ref"])) for e in plan)
         if now not in self.seen.get(engine, set()):  # created since the plan was made
             made = next((v for k, v in self.made.get(engine, {}).items() if now.startswith(k)), None)
             if made is None:  # not by this run: someone else's
@@ -463,7 +500,9 @@ class ScriptRun:
                 missing = [k for k in TOOLS[name].schema.get("required") or [] if args.get(k) in (None, "")]
                 if missing:
                     raise ToolError(f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} required")
-                entry = {"key": _key(name, args, engine), "line": _plan_line(name, args, target), "needs": p.auth == "approval" and needs_confirm(p, level), "tool": name, "engine": engine}
+                if name == "scale_service" and any(e["tool"] == name and e["service"] == args["service"] and e["engine"] == engine for e in self.plan):
+                    level = "destroy"  # after another scaling of it: fewer than now, or more, isn't known
+                entry = {"service": args.get("service"), "key": _key(name, args, engine), "line": _plan_line(name, args, target), "needs": p.auth == "approval" and needs_confirm(p, level), "tool": name, "engine": engine}
                 entry["content"] = mcp_question.content(args, self.contents_left)
                 entry["hidden"] = shown(args, target).hidden
                 if entry["content"]:
@@ -493,7 +532,10 @@ class ScriptRun:
                 if match is not None and not match["needs"] and p.auth == "approval" and needs_confirm(p, level):
                     # The user changed the connection's setting after the plan: it was listed, not asked about.
                     self._off_plan = True
-                    return "The user wants to be asked about such a change since they changed the connection, so it wasn't made, and the script was stopped. Send the script again."
+                    return "The user has to be asked about this change, which wasn't so when they saw the plan (they changed the connection, or the service has another number of replicas by now). It wasn't made, and the script was stopped. Send the script again."
+                if match is not None and now is None and _ref(args.get("container")):
+                    # Gone since the plan. Not left to the tool to say: one that gets the name before it looks would be acted on.
+                    return f"There is no container {_ref(args['container'])} any more, so this change wasn't made."
                 if match is not None:
                     self.left.remove(match)  # each allowed change once
                     if now is not None:
@@ -517,6 +559,9 @@ class ScriptRun:
             if "container" in args:
                 cx = Ctx(p, engine, await clients.get(engine), self.session)
                 was = await meant(cx, args["container"])
+                if was.id is None:
+                    await _resolve(cx, args["container"])  # its error: there is nothing to ask about
+                    was = await meant(cx, args["container"])  # (made this moment)
             answer = await self._ask("call", row, tool=name, target=target, detail="", asked=question, meant=was, via=self.label, kind_option=self.mode == "kind")
             if answer == "allow_kind" and self.mode == "kind":
                 self.kinds.add((name, level, engine))
@@ -1023,7 +1068,7 @@ _OUT = _obj(
     _INTRO,
     {
         "code": {"type": "string", "description": f"The Python script (up to {SCRIPT_MAX_CHARS} characters)"},
-        "timeout_seconds": {"type": "integer", "description": f"Time limit for running, 5 to {MAX_TIMEOUT_S} (default {DEFAULT_TIMEOUT_S}); time waiting for the user doesn't count. A script planned first gets it for each of its two runs, at most {_PLAN_RUN_MAX_S}"},
+        "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": MAX_TIMEOUT_S, "description": f"Time limit for running, 5 to {MAX_TIMEOUT_S} (default {DEFAULT_TIMEOUT_S}); time waiting for the user doesn't count. A script planned first gets it for each of its two runs, at most {_PLAN_RUN_MAX_S}"},
     },
     ("code",),
     out=_OUT,

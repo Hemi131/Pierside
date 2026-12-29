@@ -34,7 +34,7 @@ import aiohttp
 from app import mcp_stdio
 from app.services import hostenv, mcp_question, mcp_tools
 from app.services.engines import EngineError, NeedsSignIn, engines
-from app.services.mcp_access import APPROVAL_WAIT_S, Profile, UnsafePath, approvals, begin, clients, record, session_code, short_target, waiting
+from app.services.mcp_access import APPROVAL_WAIT_S, Profile, UnsafePath, approvals, begin, clients, profiles, record, session_code, short_target, waiting
 
 log = logging.getLogger("pierside.mcp")
 
@@ -92,6 +92,19 @@ def needs_confirm(profile: Profile, level: str) -> bool:
     return (profile.confirm == "all" and level != "read") or (profile.confirm == "destructive" and level == "destroy")
 
 
+async def _level(profile: Profile, session: str, engine: str, name: str, args: dict, script: bool = False) -> str:
+    """The call's level. What its arguments don't tell is looked up on the engine, when the user may have to be
+    asked. In a script's plan the service may not be there yet: then it counts as the higher one."""
+    if name != "scale_service" or profile.auth != "approval" or not needs_confirm(profile, "destroy"):
+        return mcp_tools.call_level(name, args)
+    try:
+        return await mcp_tools.scale_level(mcp_tools.Ctx(profile, engine, await clients.get(engine), session), args)
+    except mcp_tools.ToolError:
+        if not script:
+            raise
+        return "destroy"
+
+
 def shown(args: dict, target: str) -> mcp_question.Asked:
     """A call's arguments as the user reads them in its question; ToolError when they couldn't be shown whole."""
     try:
@@ -100,11 +113,27 @@ def shown(args: dict, target: str) -> mcp_question.Asked:
         raise mcp_tools.ToolError(str(e)) from None
 
 
-async def _approved(profile: Profile, session: str, name: str, args: dict, target: str, row: dict, deadline: float, engine: str) -> str | None:
-    """Approval-mode profiles: ask the user where needed. Returns why not, or None to go ahead.
+def _as_it_is_now(profile: Profile, session: str, entry: mcp_tools.Tool, engine: str) -> Profile:
+    """The connection after a wait for the user, who may have changed it meanwhile: what it allows now
+    counts, not what it allowed when the call came. Denied when that no longer covers the call."""
+    stored = profiles.get(profile.id)
+    if stored is None or not stored.enabled or stored.auth != profile.auth or not approvals.session_ok(stored, session):
+        raise mcp_tools.Denied("the user switched this connection off or changed it meanwhile; nothing was done")
+    now = approvals.effective(stored, session)
+    if entry.action is not None and not now.allows(entry.action):
+        raise mcp_tools.Denied(_not_allowed(now, session))
+    if engine and engine not in now.engine_ids():
+        raise mcp_tools.Denied(mcp_tools.engine_no_permission(now, engine, named=True))
+    return now
+
+
+async def _approved(profile: Profile, session: str, name: str, args: dict, target: str, row: dict, deadline: float, engine: str) -> tuple[str | None, Profile, str]:
+    """Approval-mode profiles: ask the user where needed. Returns why not, or None to go ahead, the
+    connection as it is after the wait (_as_it_is_now), and the call's level.
     The questions leave the tool TOOL_MIN_S of the call's time. On Allow, `args["container"]` becomes the
     id of the container the question showed. It is looked up only once the session is allowed: a session
-    that isn't learns nothing, not even from an error."""
+    that isn't learns nothing, not even from an error. A name that means no container is told at once:
+    there is nothing for the user to decide."""
 
     def wait() -> float:
         return deadline - time.monotonic() - TOOL_MIN_S
@@ -115,29 +144,35 @@ async def _approved(profile: Profile, session: str, name: str, args: dict, targe
         answer = await approvals.ask(profile, session, "session", name, target, "", wait=wait())
         waiting(row, False)
         if answer == "deny":
-            return f"The user refused this connection in {where}."
+            return f"The user refused this connection in {where}.", profile, ""
         if answer == "timeout":
-            return (
+            return (  # the Claude Code add-on reads the code out of exactly this text (match.ts, codesIn)
                 f"The user has to allow this connection first. Tell them now, in your reply, that the code is {session_code(session)}: "
                 f"they open {where}, check that the request there shows the same code, and allow it. "
                 "Then call the tool again; that call waits up to a minute for their answer."
-            )
-    if needs_confirm(profile, mcp_tools.call_level(name, args)):
+            ), profile, ""
+        profile = _as_it_is_now(profile, session, mcp_tools.TOOLS[name], engine)
+    level = await _level(profile, session, engine, name, args)
+    if needs_confirm(profile, level):
         question = shown(args, target)
         cx = was = None
         if "container" in args:
             cx = mcp_tools.Ctx(profile, engine, await clients.get(engine), session)
             was = await mcp_tools.meant(cx, args["container"])
+            if was.id is None:
+                await mcp_tools._resolve(cx, args["container"])  # its error, before asking about a container that isn't there
+                was = await mcp_tools.meant(cx, args["container"])  # (made this moment)
         waiting(row, True)
         answer = await approvals.ask(profile, session, "call", name, target, "", asked=question, meant=was, wait=wait())
         waiting(row, False)
         if answer == "deny":
-            return "The user refused this action."
+            return "The user refused this action.", profile, level
         if answer == "timeout":
-            return f"The user didn't answer within {APPROVAL_WAIT_S} seconds. Ask them to open {where}, then call the tool again; they are asked each time."
+            return f"The user didn't answer within {APPROVAL_WAIT_S} seconds. Ask them to open {where}, then call the tool again; they are asked each time.", profile, level
+        profile = _as_it_is_now(profile, session, mcp_tools.TOOLS[name], engine)
         if was is not None:
             await mcp_tools.bind(cx, args, was)
-    return None
+    return None, profile, level
 
 
 def _not_allowed(profile: Profile, session: str) -> str:
@@ -149,6 +184,7 @@ def _not_allowed(profile: Profile, session: str) -> str:
     return "the user hasn't allowed this for the connection." + (" Ask for it with request_access if the task needs it." if profile.can_ask() else " They can change that in Pierside under AI access.")
 
 
+_KINDS = {"boolean": (bool, "true or false"), "array": (list, "a list"), "object": (dict, "an object of names and values")}
 MAX_TARGET = 10_000  # longer than any name or path can be: such a call fails anyway
 
 
@@ -167,9 +203,10 @@ def _target(args) -> str:
     return mcp_question.one_line(target)[0]
 
 
-async def invoke(profile: Profile, session: str, name, args, via: Via | None = None) -> Called:
+async def invoke(profile: Profile, session: str, name, args, via: Via | None = None, begun: asyncio.Event | None = None) -> Called:
     """One tool call. `profile` is the connection as it applies to this session (Approvals.effective);
-    `name` and `args` are as the client (or the script, `via`) sent them."""
+    `name` and `args` are as the client (or the script, `via`) sent them. `begun` is set when the
+    tool itself starts: until then (the checks, a question to the user) nothing has been done."""
     deadline = via.deadline if via is not None and via.deadline is not None else time.monotonic() + CALL_S
     entry = mcp_tools.TOOLS.get(name) if isinstance(name, str) else None
     target = _target(args)
@@ -196,19 +233,30 @@ async def invoke(profile: Profile, session: str, name, args, via: Via | None = N
         if unknown:
             accepted = ", ".join(sorted(entry.schema["properties"]) + ([] if name in mcp_tools.NO_ENGINE else ["engine"]))
             raise mcp_tools.ToolError(f"Unknown argument{'s' if len(unknown) > 1 else ''} {', '.join(unknown)}. {name} accepts: {accepted}")
+        # Text for a yes / no or a list would be taken by its truth or letter by letter ("false" is a yes,
+        # ports "80" are 8 and 0), while a question shows it as it was meant. Numbers may come as text.
+        for k, v in args.items():
+            kind = _KINDS.get(entry.schema["properties"][k].get("type"))
+            if kind and v is not None and not isinstance(v, kind[0]):
+                raise mcp_tools.ToolError(f"{k} must be {kind[1]}, not {json.dumps(v, ensure_ascii=False)[:100]}. Nothing was done.")
+        mcp_tools.check_ranges(entry.schema, args)
         if len(profile.engine_ids()) > 1 and name not in mcp_tools.NO_ENGINE:
             target = f"[{mcp_tools.engine_name(engine_id)}] {target}".strip()
             row["target"] = short_target(target)
+        level = ""
         if via is not None:
-            decision = await via.gate(name, args, mcp_tools.call_level(name, args), target, row, engine_id)
+            level = await _level(profile, session, engine_id, name, args, script=True)
+            decision = await via.gate(name, args, level, target, row, engine_id)
             if decision is PLANNED:
                 record(row, "planned")
                 return Called("planned")
             if decision:
                 record(row, "denied", str(decision))
                 return Called("refused", str(decision))
+            if profile.auth == "approval":  # the gate may have waited for the user
+                profile = _as_it_is_now(profile, session, entry, engine_id)
         elif profile.auth == "approval":
-            refusal = await _approved(profile, session, name, args, target, row, deadline, engine_id)
+            refusal, profile, level = await _approved(profile, session, name, args, target, row, deadline, engine_id)
             if refusal:
                 record(row, "denied", refusal)
                 return Called("refused", refusal)
@@ -218,7 +266,9 @@ async def invoke(profile: Profile, session: str, name, args, via: Via | None = N
         held = clients.hold(docker)
         if name == "request_access":
             waiting(row, True)  # the whole call is a question to the user
-        out = await entry.fn(mcp_tools.Ctx(profile, engine_id, docker, session, row, deadline), args)
+        if begun is not None:
+            begun.set()
+        out = await entry.fn(mcp_tools.Ctx(profile, engine_id, docker, session, row, deadline, up_only=name == "scale_service" and level == "change"), args)
         # From here the tool has done its work: nothing may report it as failed.
         record(row, "ok")
         return Called("ok", out=out)

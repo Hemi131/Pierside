@@ -28,6 +28,11 @@ pub fn updatable(version: &str, appimage: bool, linux: bool) -> bool {
     version != "0.0.0" && (!linux || appimage)
 }
 
+/// `updatable`, for this build where it runs.
+pub fn by_itself(version: &str) -> bool {
+    updatable(version, std::env::var_os("APPIMAGE").is_some(), cfg!(target_os = "linux"))
+}
+
 /// The app stopped everything for the installer (`on_before_exit` below): there is no way back into
 /// this process, its window and tray icon are gone and `quitting` keeps it from starting anything.
 static STOPPED: AtomicBool = AtomicBool::new(false);
@@ -48,7 +53,7 @@ pub fn take_error() -> Option<String> {
     ERROR.lock().unwrap().take()
 }
 
-/// `download_and_install` failed. After the app was stopped for the installer (Windows refused to start
+/// The update's `install` failed. After the app was stopped for the installer (Windows refused to start
 /// it: antivirus, a policy) nobody sees an error here, and the process would stay without a window, not
 /// to be opened or ended: Pierside starts again and says it there.
 fn refused(e: String, stopped: bool, restart: impl FnOnce()) -> String {
@@ -79,7 +84,7 @@ fn updater<R: Runtime>(app: &AppHandle<R>) -> Result<Updater, String> {
 
 fn enabled<R: Runtime>(app: &AppHandle<R>) -> bool {
     let version = app.package_info().version.to_string();
-    updatable(&version, std::env::var_os("APPIMAGE").is_some(), cfg!(target_os = "linux")) || std::env::var_os("PIERSIDE_UPDATE_URL").is_some()
+    by_itself(&version) || std::env::var_os("PIERSIDE_UPDATE_URL").is_some()
 }
 
 pub async fn check<R: Runtime>(app: AppHandle<R>) -> Result<Option<Available>, String> {
@@ -89,6 +94,9 @@ pub async fn check<R: Runtime>(app: AppHandle<R>) -> Result<Option<Available>, S
     let update = updater(&app)?.check().await.map_err(|e| e.to_string())?;
     Ok(update.map(|u| Available { version: u.version.clone(), notes: u.body.clone() }))
 }
+
+/// The page's bar is animated and Windows' installer ends this process at once: time to reach its end.
+const FULL_BAR: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// Download (progress as `update-progress` events), install, start the new version. On Windows the
 /// installer ends this process itself.
@@ -101,8 +109,8 @@ pub async fn install<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     };
     let mut downloaded: u64 = 0;
     let progress = app.clone();
-    update
-        .download_and_install(
+    let package = update
+        .download(
             move |chunk, total| {
                 downloaded += chunk as u64;
                 let _ = progress.emit("update-progress", Progress { downloaded, total });
@@ -110,7 +118,9 @@ pub async fn install<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
             || {},
         )
         .await
-        .map_err(|e| refused(e.to_string(), STOPPED.load(Ordering::SeqCst), || app.request_restart()))?;
+        .map_err(|e| e.to_string())?;
+    let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(FULL_BAR)).await;
+    update.install(package).map_err(|e| refused(e.to_string(), STOPPED.load(Ordering::SeqCst), || app.request_restart()))?;
     app.restart();
 }
 

@@ -1,9 +1,10 @@
 /** "Forward a port": make a container port reachable at localhost:<port> on this computer. */
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Alert, Autocomplete, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, TextField, Typography } from "@mui/material";
 import { api } from "../api/ddclient";
 import type { Container } from "../api/types";
 import { useEngine } from "../hooks/useEngine";
+import { DialogBoundary } from "./ErrorBoundary";
 import { useFeedback } from "./Feedback";
 
 export interface Forward {
@@ -25,7 +26,9 @@ export function openForward(opts: { container?: Container; port?: number } = {})
   current = { ...opts, seq: ++seq };
   subs.forEach((s) => s());
 }
-const close = () => {
+/** `of`: only that dialog, not one opened since. */
+const close = (of?: number) => {
+  if (of !== undefined && current?.seq !== of) return;
   current = null;
   subs.forEach((s) => s());
 };
@@ -36,10 +39,14 @@ const subscribe = (cb: () => void) => {
 
 export function ForwardDialogHost() {
   const req = useSyncExternalStore(subscribe, () => current);
-  return req ? <ForwardDialog key={req.seq} initialContainer={req.container} initialPort={req.port} /> : null;
+  return req ? (
+    <DialogBoundary key={req.seq} onClose={() => close(req.seq)}>
+      <ForwardDialog seq={req.seq} initialContainer={req.container} initialPort={req.port} />
+    </DialogBoundary>
+  ) : null;
 }
 
-function ForwardDialog({ initialContainer, initialPort }: { initialContainer?: Container; initialPort?: number }) {
+function ForwardDialog({ seq, initialContainer, initialPort }: { seq: number; initialContainer?: Container; initialPort?: number }) {
   const { containers, engine } = useEngine();
   const { toast } = useFeedback();
   const remote = engine?.engine?.type === "ssh";
@@ -47,6 +54,7 @@ function ForwardDialog({ initialContainer, initialPort }: { initialContainer?: C
   const [target, setTarget] = useState<Container | null>(initialContainer ?? null);
   const [port, setPort] = useState(initialPort ? String(initialPort) : "");
   const [hostPort, setHostPort] = useState("");
+  const typed = useRef(false); // a local port the user typed: no suggestion replaces it
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -61,8 +69,8 @@ function ForwardDialog({ initialContainer, initialPort }: { initialContainer?: C
     let alive = true;
     api
       .get<{ port: number }>(`/forwards/free-port?start=${n}`)
-      .then((r) => alive && setHostPort(String(r.port)))
-      .catch(() => alive && setHostPort(String(n)));
+      .then((r) => alive && !typed.current && setHostPort(String(r.port)))
+      .catch(() => alive && !typed.current && setHostPort(String(n)));
     return () => {
       alive = false;
     };
@@ -76,7 +84,7 @@ function ForwardDialog({ initialContainer, initialPort }: { initialContainer?: C
     try {
       await api.post("/forwards", { containerId: target.id, targetPort: +port, hostPort: +hostPort });
       toast("success", `${target.name}:${port} is now at localhost:${hostPort}`);
-      close();
+      close(seq);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -85,7 +93,7 @@ function ForwardDialog({ initialContainer, initialPort }: { initialContainer?: C
   };
 
   return (
-    <Dialog open onClose={close} maxWidth="sm" fullWidth>
+    <Dialog open onClose={() => close(seq)} maxWidth="sm" fullWidth>
       <DialogTitle>{remote ? "Forward a port to this computer" : "Forward a port"}</DialogTitle>
       <DialogContent>
         <Typography color="text.secondary" sx={{ mb: 2 }}>
@@ -116,13 +124,17 @@ function ForwardDialog({ initialContainer, initialPort }: { initialContainer?: C
               renderInput={(params) => <TextField {...params} label="Container port" helperText={ports.length ? "Ports the container exposes" : "TCP"} />}
               sx={{ flex: 1 }}
             />
-            <TextField label="Local port" value={hostPort} onChange={(e) => setHostPort(e.target.value.replace(/\D/g, ""))} helperText="localhost:<port> on this computer" sx={{ flex: 1 }} />
+            <TextField label="Local port" value={hostPort} onChange={(e) => {
+                const v = e.target.value.replace(/\D/g, "");
+                typed.current = v !== "";
+                setHostPort(v);
+              }} helperText="localhost:<port> on this computer" sx={{ flex: 1 }} />
           </Stack>
           {error && <Alert severity="error">{error}</Alert>}
         </Stack>
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2 }}>
-        <Button variant="outlined" onClick={close}>
+        <Button variant="outlined" onClick={() => close(seq)}>
           Cancel
         </Button>
         <Button variant="contained" onClick={() => void submit()} disabled={!valid || busy}>

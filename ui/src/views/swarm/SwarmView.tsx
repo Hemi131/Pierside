@@ -37,7 +37,7 @@ import StarIcon from "@mui/icons-material/Star";
 import { api } from "../../api/ddclient";
 import { useResource } from "../../hooks/useResource";
 import { href, navigate } from "../../hooks/useRoute";
-import { EmptyState, PageHeader, SearchField } from "../../components/common";
+import { EmptyState, LoadProblem, PageHeader, SearchField } from "../../components/common";
 import { useFeedback } from "../../components/Feedback";
 import { copyText, formatBytes, relativeTime } from "../../utils/format";
 import { MONO } from "../../theme";
@@ -54,7 +54,7 @@ const TABS = [
 
 const POLL = 3000;
 
-function InitState({ state, onInit }: { state: SwarmState; onInit: () => void }) {
+function InitState({ state, onInit }: { state: SwarmState; onInit: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
   return (
     <EmptyState icon={<HubOutlinedIcon sx={{ fontSize: 48 }} />} title={state.state === "inactive" ? "Swarm mode is not active" : `Swarm is ${state.state}`}>
@@ -72,7 +72,7 @@ function InitState({ state, onInit }: { state: SwarmState; onInit: () => void })
         disabled={busy}
         onClick={() => {
           setBusy(true);
-          onInit();
+          void onInit().finally(() => setBusy(false));
         }}
       >
         Initialize swarm
@@ -166,8 +166,21 @@ function StacksTab({ stacks, reload }: { stacks: SwarmStack[]; reload: () => voi
 }
 
 function NodesTab({ nodes, reload }: { nodes: SwarmNode[]; reload: () => void }) {
-  const { toast } = useFeedback();
+  const { toast, confirm } = useFeedback();
   const setAvail = async (n: SwarmNode, availability: string) => {
+    if (availability === n.availability) return;
+    if (availability === "drain") {
+      const others = nodes.some((o) => o.id !== n.id && o.availability === "active" && o.state === "ready");
+      const ok = await confirm({
+        title: `Drain ${n.hostname}?`,
+        message: others
+          ? "Swarm stops every task on this node and starts them on the other nodes. Services that may only run here (placement rules, a volume of this node) stay stopped. Active again doesn't bring the tasks back by itself."
+          : "No other node can take the tasks, so every service of this swarm stops until a node is active again.",
+        confirmLabel: "Drain",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
     try {
       await api.post(`/swarm/nodes/${n.id}/availability`, { availability });
       toast("success", `${n.hostname} set to ${availability}`);
@@ -326,7 +339,7 @@ export function SwarmView({ tab }: { tab?: string }) {
     } catch (e) {
       toast("error", (e as Error).message);
     }
-    void swarm.reload();
+    await swarm.reload();
   };
 
   const leave = async () => {
@@ -362,7 +375,7 @@ export function SwarmView({ tab }: { tab?: string }) {
     return (
       <>
         <PageHeader title="Swarm" />
-        <InitState state={st} onInit={() => void init()} />
+        <InitState state={st} onInit={init} />
       </>
     );
   }
@@ -377,6 +390,7 @@ export function SwarmView({ tab }: { tab?: string }) {
     );
   }
 
+  const shown = current === "stacks" ? stacks : current === "services" ? services : nodes;
   const q = search.trim().toLowerCase();
   const filteredServices = (services.data ?? []).filter((s) => !q || s.name.toLowerCase().includes(q) || s.image.toLowerCase().includes(q));
   const filteredStacks = (stacks.data ?? []).filter((s) => !q || s.name.toLowerCase().includes(q));
@@ -429,9 +443,10 @@ export function SwarmView({ tab }: { tab?: string }) {
           <SearchField value={search} onChange={setSearch} />
         </Box>
       )}
-      {current === "stacks" && (stacks.data ? <StacksTab stacks={filteredStacks} reload={reloadAll} /> : <CircularProgress size={22} />)}
-      {current === "services" && (services.data ? <ServicesTable services={filteredServices} reload={reloadAll} /> : <CircularProgress size={22} />)}
-      {current === "nodes" && (nodes.data ? <NodesTab nodes={nodes.data} reload={() => void nodes.reload()} /> : <CircularProgress size={22} />)}
+      {current !== "objects" && <LoadProblem error={shown.error} what={`the ${current}`} stale={!!shown.data} />}
+      {current === "stacks" && (stacks.data ? <StacksTab stacks={filteredStacks} reload={reloadAll} /> : !stacks.error && <CircularProgress size={22} />)}
+      {current === "services" && (services.data ? <ServicesTable services={filteredServices} reload={reloadAll} /> : !services.error && <CircularProgress size={22} />)}
+      {current === "nodes" && (nodes.data ? <NodesTab nodes={nodes.data} reload={() => void nodes.reload()} /> : !nodes.error && <CircularProgress size={22} />)}
       {current === "objects" && <ObjectsTab />}
       <JoinDialog state={st} open={joinOpen} onClose={() => setJoinOpen(false)} />
     </>

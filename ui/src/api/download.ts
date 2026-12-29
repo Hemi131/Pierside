@@ -1,4 +1,4 @@
-import { ApiError, fromDetail } from "./ddclient";
+import { api, ApiError, fromDetail } from "./ddclient";
 import { host } from "../host";
 import { onPageEngine } from "./pageEngine";
 import { getWsInfo, tcpHost } from "./ws";
@@ -34,14 +34,34 @@ export async function downloadFromBackend(url: string, filename: string): Promis
  * the session token, since the host keeps the address in its download list. A frame, not a link: an
  * error page then stays in the hidden frame instead of replacing Pierside's page.
  */
-export async function streamDownload(path: string): Promise<void> {
+export async function streamDownload({ path, id }: { path: string; id: string }, onState: (s: DownloadState) => void): Promise<void> {
   const info = await getWsInfo();
-  document.getElementById("pierside-download-frame")?.remove(); // the previous one's download has long been handed over
+  // One frame each: taking the frame away, or loading another address in it, ends a download that is still being prepared.
   const frame = document.createElement("iframe");
-  frame.id = "pierside-download-frame";
   frame.style.display = "none";
   frame.src = `http://${tcpHost()}:${info.port}${path}`;
   document.body.appendChild(frame);
+  void follow(id, onState).finally(() => frame.remove());
+}
+
+export interface DownloadState {
+  state: "waiting" | "preparing" | "started" | "done" | "failed";
+  error: string | null;
+}
+
+/** Tells what the backend says about the download until it has ended (a frame can't tell the page). */
+async function follow(id: string, onState: (s: DownloadState) => void): Promise<void> {
+  for (;;) {
+    let now: DownloadState | null = null;
+    try {
+      now = await api.get<DownloadState>(`/download-state/${id}`);
+      onState(now);
+    } catch (e) {
+      if ((e as ApiError).status === 404) return; // the backend was started anew: the download has ended with it
+    }
+    if (now?.state === "done" || now?.state === "failed") return;
+    await new Promise((r) => window.setTimeout(r, now?.state === "started" ? 3000 : 700));
+  }
 }
 
 export function saveBlob(blob: Blob, filename: string) {

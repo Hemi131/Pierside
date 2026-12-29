@@ -19,6 +19,7 @@ import re
 import aiodocker
 from fastapi import HTTPException
 
+from app.services import hostenv
 from app.services.containers import PROJECT_LABEL, SERVICE_LABEL
 from app.services.docker_client import query_json
 
@@ -36,7 +37,7 @@ def docker_message(e: aiodocker.DockerError) -> str:
 
 
 def _cname(c: dict) -> str:
-    return (c.get("Names") or ["/"])[0].lstrip("/")
+    return hostenv.own_name(c)
 
 
 def _holder(c: dict) -> dict:

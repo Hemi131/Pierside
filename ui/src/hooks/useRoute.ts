@@ -8,7 +8,13 @@ export function parseHash(hash = window.location.hash): string[] {
     .split("?")[0]
     .split("/")
     .filter(Boolean)
-    .map(decodeURIComponent);
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s; // a lone %: an address typed by hand
+      }
+    });
 }
 
 export function navigate(...segments: string[]) {
@@ -30,7 +36,7 @@ export function useRoute(): string[] {
       if (next !== allowed && wouldDrop(parseHash(next))) {
         // An unsaved edit: stay (this doesn't fire hashchange) until the user has answered.
         window.history.replaceState(null, "", shown || "#/");
-        void mayLeave().then((ok) => {
+        void mayLeave(true).then((ok) => {
           if (!ok) return;
           allowed = next;
           window.location.hash = next;

@@ -51,7 +51,7 @@ import aiohttp
 
 from app.services import credentials, hostenv, registry, scanreport
 from app.services.docker_client import STREAM_TIMEOUT
-from app.services.engines import DATA_DIR
+from app.services.engines import DATA_DIR, LOCAL_ID
 from app.services.helper import HELPER_LABEL, OWNER_LABEL, install_id
 from app.services.store import keep_unreadable, write_json
 
@@ -273,6 +273,23 @@ async def supports_image_mount(docker: aiodocker.Docker) -> bool:
     return await api_version(docker) >= IMAGE_MOUNT_API
 
 
+_arch: dict[str, tuple[float, str]] = {}  # engine id -> (asked at, architecture)
+ARCH_TTL_S = 600  # an engine's address can be changed to another server
+
+
+async def engine_arch(docker: aiodocker.Docker, engine_id: str) -> str:
+    """The engine's architecture (amd64, arm64, …): what its images' results are kept under."""
+    known = _arch.get(engine_id)
+    if known and time.monotonic() - known[0] < ARCH_TTL_S:
+        return known[1]
+    v = await bounded(docker.version(), API_S, "to answer")
+    arch = hostenv.arch_name({"Architecture": v.get("Arch")})
+    _arch[engine_id] = (time.monotonic(), arch)
+    if engine_id == LOCAL_ID:
+        hostenv.set_local_arch(arch)
+    return arch
+
+
 # ---- scanner image and cache volume ------------------------------------------------------------------
 
 
@@ -405,6 +422,9 @@ async def _remove(docker: aiodocker.Docker, cid: str) -> None:
     except (aiodocker.DockerError, TimeoutError, OSError) as e:
         if not isinstance(e, aiodocker.DockerError) or e.status not in (404, 409):
             log.warning("can't remove scanner container %s: %s", cid[:12], e)
+            from app.services import scanjobs  # late: it imports this module
+
+            scanjobs.sweep_again()
 
 
 async def run(

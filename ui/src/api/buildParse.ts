@@ -127,7 +127,8 @@ export function shortImage(name: string): string {
 
 // ---- docker buildx history ----------------------------------------------------------------------------
 
-export type RecordStatus = "running" | "completed" | "failed" | "canceled";
+/** `lost`: a build on a server whose connection was lost (never BuildKit's own). */
+export type RecordStatus = "running" | "completed" | "failed" | "canceled" | "lost";
 
 export interface HistoryRecord {
   /** The record's own id (the last part of BuildKit's builder/node/ref). */

@@ -6,15 +6,19 @@ from typing import Any
 
 from app.services import composelabels, hostenv
 from app.services.composelabels import CONFIG_FILES_LABEL, PROJECT_LABEL, WORKDIR_LABEL  # noqa: F401 (also imported from here)
-from app.services.docker_client import query_json
+from app.services.docker_client import get_docker, query_json
 
+HELPER_LABEL = "com.pierside.helper"  # helper.HELPER_LABEL (which imports a lot)
 SERVICE_LABEL = "com.docker.compose.service"
+ONEOFF_LABEL = "com.docker.compose.oneoff"
 NUMBER_LABEL = "com.docker.compose.container-number"
 
 # id -> subset of inspect data that list/json doesn't provide (StartedAt etc.).
 # Invalidated by EngineHub on every container event for that id.
 _inspect_cache: dict[str, dict[str, Any]] = {}
 _inspect_sem = asyncio.Semaphore(16)
+# Docker holds a container while its archive is read or written (`docker cp` of a big folder): its inspect waits as long.
+INSPECT_S = 5
 # Bumped by every invalidation: an answer asked for before an event and arriving after it is not cached.
 _generation = 0
 
@@ -37,8 +41,8 @@ async def _inspect_extra(cid: str) -> dict[str, Any]:
     generation = _generation
     async with _inspect_sem:
         try:
-            data = await query_json(f"containers/{cid}/json")
-        except Exception:
+            data = await asyncio.wait_for(query_json(f"containers/{cid}/json"), INSPECT_S)
+        except Exception:  # also no answer in time: the row comes without these details, and is asked again
             return {}
     state = data.get("State") or {}
     extra = {
@@ -63,7 +67,8 @@ def _nz_time(t: str | None) -> str | None:
 def _ports(raw: list[dict]) -> list[dict]:
     seen = set()
     out = []
-    for p in raw or []:
+    # One of a port published on two addresses: rather the one that isn't the engine's own localhost.
+    for p in sorted(raw or [], key=lambda p: str(p.get("IP") or "").startswith("127.") or p.get("IP") == "::1"):
         public = p.get("PublicPort")
         key = (public, p.get("PrivatePort"), p.get("Type"))
         # Docker lists 0.0.0.0 and :: bindings separately; show one.
@@ -82,14 +87,14 @@ def is_system(name: str, labels: dict) -> bool:
 
 def is_extension(labels: dict) -> bool:
     """An extension's container (Pierside's own backend included) or one of Pierside's helpers."""
-    return hostenv.is_extension_project(labels.get(PROJECT_LABEL)) or hostenv.EXTENSION_LABEL in labels or "com.pierside.helper" in labels
+    return hostenv.is_extension_project(labels.get(PROJECT_LABEL)) or hostenv.EXTENSION_LABEL in labels or HELPER_LABEL in labels
 
 
 def _normalise(c: dict, extra: dict) -> dict:
     labels = c.get("Labels") or {}
     status = c.get("Status") or ""
     m = _HEALTH_RE.search(status)
-    name = (c.get("Names") or ["/"])[0].lstrip("/")
+    name = hostenv.own_name(c)
     return {
         "id": c["Id"],
         "name": name,
@@ -122,10 +127,24 @@ def _normalise(c: dict, extra: dict) -> dict:
     }
 
 
+async def _nothing() -> dict:
+    return {}
+
+
+def finished_one_off(c: dict) -> bool:
+    """A `docker compose run` container that has ended, of a raw listing: its command ran once and isn't one
+    of the project's services, so starting or restarting the project leaves it alone (as Compose does)."""
+    return (c.get("Labels") or {}).get(ONEOFF_LABEL) == "True" and c.get("State") not in ("running", "paused", "restarting")
+
+
 async def list_containers(all: bool = True) -> list[dict]:
-    raw = await query_json("containers/json", params={"all": "1" if all else "0"})
-    extras = await asyncio.gather(*(_inspect_extra(c["Id"]) for c in raw))
-    locations = await asyncio.gather(*(composelabels.location(query_json, c) for c in raw))
+    from app.services.engines import engines  # late: it imports hostenv's users
+
+    engine, docker = engines.active_id, get_docker()  # one client: a switch meanwhile can't make another engine answer
+    raw = await docker._query_json("containers/json", params={"all": "1" if all else "0"})
+    # Pierside's helpers are listed (the UI hides them) but never inspected: a volume transfer's doesn't answer until it ends.
+    extras = await asyncio.gather(*(_nothing() if HELPER_LABEL in (c.get("Labels") or {}) else _inspect_extra(c["Id"]) for c in raw))
+    locations = await asyncio.gather(*(composelabels.location(docker._query_json, c, engine) for c in raw))
     live_ids = {c["Id"] for c in raw}
     for cid in list(_inspect_cache):
         if cid not in live_ids:

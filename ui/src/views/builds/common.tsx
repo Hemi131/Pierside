@@ -18,7 +18,7 @@ export function useActiveEngine(): { id: string; type: EngineType; name: string 
   return useMemo(() => (id && type ? { id, type: type as EngineType, name } : undefined), [id, type, name]);
 }
 
-const LABEL: Record<RecordStatus, string> = { running: "Running", completed: "Completed", failed: "Failed", canceled: "Stopped" };
+const LABEL: Record<RecordStatus, string> = { running: "Running", completed: "Completed", failed: "Failed", canceled: "Stopped", lost: "Connection lost" };
 
 export function BuildStatus({ status, size = "small" }: { status: RecordStatus; size?: "small" | "medium" }) {
   const icon =

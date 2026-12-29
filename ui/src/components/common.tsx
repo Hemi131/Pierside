@@ -1,12 +1,13 @@
 import { ReactNode, useState } from "react";
-import { Box, IconButton, InputAdornment, Link, Stack, TextField, Tooltip, Typography } from "@mui/material";
+import { Alert, Box, IconButton, InputAdornment, Link, Stack, TextField, Tooltip, Typography } from "@mui/material";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import SearchIcon from "@mui/icons-material/Search";
 import ClearIcon from "@mui/icons-material/Clear";
 import OpenInNewIcon from "@mui/icons-material/OpenInNew";
 import type { ContainerState, Port } from "../api/types";
 import { openExternal } from "../api/ddclient";
-import { usePortHost } from "../hooks/useEngine";
+import { ONLY_THERE, portAddress } from "../api/portAddress";
+import { useEngine, usePortHost } from "../hooks/useEngine";
 import { urlHost, copyText, shortId } from "../utils/format";
 import { MONO } from "../theme";
 
@@ -68,28 +69,38 @@ export function CopyableId({ id, full = id }: { id: string; full?: string }) {
 
 export function PortLinks({ ports, max = 2 }: { ports: Port[]; max?: number }) {
   const portHost = usePortHost();
+  const remote = useEngine().engine?.engine?.type === "ssh";
   const published = ports.filter((p) => p.public);
   if (published.length === 0) return null;
   const shown = published.slice(0, max);
   const rest = published.length - shown.length;
   return (
     <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-      {shown.map((p) => (
-        <Link
-          key={`${p.public}-${p.private}-${p.type}`}
-          component="button"
-          underline="hover"
-          onClick={(e) => {
-            e.stopPropagation();
-            openExternal(`http://${urlHost(portHost)}:${p.public}`);
-          }}
-          sx={{ display: "inline-flex", alignItems: "center", gap: 0.25, fontSize: 13 }}
-        >
-          {p.public}:{p.private}
-          {p.type !== "tcp" && `/${p.type}`}
-          <OpenInNewIcon sx={{ fontSize: 13 }} />
-        </Link>
-      ))}
+      {shown.map((p) =>
+        !portAddress(p.ip, portHost, remote).open ? (
+          <Tooltip key={`${p.public}-${p.private}-${p.type}`} title={ONLY_THERE}>
+            <Typography component="span" color="text.secondary" sx={{ fontSize: 13 }}>
+              {p.public}:{p.private}
+              {p.type !== "tcp" && `/${p.type}`}
+            </Typography>
+          </Tooltip>
+        ) : (
+          <Link
+            key={`${p.public}-${p.private}-${p.type}`}
+            component="button"
+            underline="hover"
+            onClick={(e) => {
+              e.stopPropagation();
+              openExternal(`http://${urlHost(portHost)}:${p.public}`);
+            }}
+            sx={{ display: "inline-flex", alignItems: "center", gap: 0.25, fontSize: 13 }}
+          >
+            {p.public}:{p.private}
+            {p.type !== "tcp" && `/${p.type}`}
+            <OpenInNewIcon sx={{ fontSize: 13 }} />
+          </Link>
+        ),
+      )}
       {rest > 0 && (
         <Tooltip title={published.slice(max).map((p) => `${p.public}:${p.private}/${p.type}`).join(", ")}>
           <Typography variant="body2" color="text.secondary" component="span">
@@ -136,6 +147,17 @@ export function EmptyState({ icon, title, children }: { icon?: ReactNode; title:
       </Typography>
       {children && <Box sx={{ maxWidth: 460 }}>{children}</Box>}
     </Stack>
+  );
+}
+
+/** A list that couldn't be read: in its place, or, with an earlier answer still shown (`stale`), above it. */
+export function LoadProblem({ error, what, stale }: { error: string | null; what: string; stale?: boolean }) {
+  if (!error) return null;
+  return (
+    <Alert severity={stale ? "warning" : "error"} sx={{ mb: 2, flexShrink: 0 }}>
+      {stale ? `This may be out of date: reading ${what} failed. ` : `Couldn't read ${what}. `}
+      {error}
+    </Alert>
   );
 }
 

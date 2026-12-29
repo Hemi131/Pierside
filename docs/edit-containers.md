@@ -5,7 +5,7 @@ Change a container's settings without retyping them: **⋮ → Edit…** in the 
 ## What you can change
 
 - **Name** and **image**: another tag of the same image (**Tags…** lists the registry's tags) or any other image. An image that isn't on the engine yet is pulled first; if the pull fails, nothing is changed.
-- **Ports**: host port and container port. Leave the host port empty for a random one; a port that already had a random host port keeps it. The image's exposed ports that aren't published are offered as chips to add.
+- **Ports**: host port and container port. Leave the host port empty for a random one, or give a range like `8000-8010` for a free one of it; a port that already had a random host port keeps it. The image's exposed ports that aren't published are offered as chips to add.
 - **Volumes**: named volumes, folders on the computer or server (bind mounts), read-only or not. Anonymous volumes (the image's `VOLUME`s without a name) are kept; removing one gives the new container a new, empty one.
 - **Environment variables**.
 - **Restart policy**, **memory limit** (for example `512m` or `2g`) and **CPUs** (for example `1.5`).
@@ -24,7 +24,7 @@ Before you save, the dialog says what will happen:
 
 A running container that was started with `--rm` can't be recreated: Docker deletes it, with its unnamed volumes, as soon as it stops. Changes that apply without a restart still work.
 
-If the new container can't be created or started (for example because a host port is taken), the old one is put back as it was, running if it ran, and the dialog shows why, with your changes still in it. The same goes for a recreate that is cut off, because Pierside ended or lost the engine: as soon as Pierside reaches the engine again, it puts the old container back or finishes the new one, and the notification center says which.
+If the new container can't be created or started (for example because a host port is taken), the old one is put back as it was, running if it ran, and the dialog shows why, with your changes still in it. The same goes for a recreate that is cut off, because Pierside ended or lost the engine: as soon as Pierside reaches the engine again, it puts the old container back or finishes the new one, and the notification center says which. A new container that has already run is never deleted; if it has stopped since, both are kept.
 
 ### When the image's tag moved
 
@@ -32,7 +32,7 @@ A container keeps running the image it was made from, also after a newer one was
 
 ### Containers in its network
 
-Containers started with `--network container:<name>` (behind a VPN container, for example), or with its PID or IPC namespace, would stop working when it is replaced. The dialog names them, and they are recreated right after it. If one of them has files changed inside it, its old container is kept, stopped, as `<name>-before-edit`. One that was started with `--rm` can't follow; the dialog says so.
+Containers started with `--network container:<name>` (behind a VPN container, for example), or with its PID or IPC namespace, would stop working when it is replaced. The dialog names them, also those that share with one of them, and they are recreated right after it, from the image they run. If one of them has files changed inside it, its old container is kept, stopped, as `<name>-before-edit`. One that was started with `--rm` can't follow; the dialog says so.
 
 ## Files inside the container
 

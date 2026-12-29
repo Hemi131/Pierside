@@ -18,11 +18,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::own_engine::{self, Source};
+use crate::user_path;
 
 /// tauri.conf.json `identifier`: the app's local data folder, known before Tauri runs (uninstall).
 const IDENTIFIER: &str = "dev.pierside.desktop";
 
-fn base() -> Option<PathBuf> {
+pub(crate) fn base() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
@@ -162,6 +163,9 @@ pub fn ensure(wanted: bool) -> Result<bool, String> {
 fn fetch(a: &Archive) -> Result<(), String> {
     let base = base().ok_or("no local app data folder")?;
     let target = dir().ok_or("no local app data folder")?;
+    if target.exists() {
+        room_for_old(&base)?; // before the download: it would be for nothing, at every start
+    }
     std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
     set_progress(Some(State::Downloading { detail: None, fraction: Some(0.0) }));
     let (file, downloaded) = match &a.source {
@@ -199,14 +203,40 @@ fn unpack(archive: &Path, base: &Path, target: &Path) -> Result<(), String> {
         return Err(format!("The docker CLI couldn't be unpacked: {}", out.problem()));
     }
     let old = base.join("docker-cli.old");
-    let _ = std::fs::remove_dir_all(&old);
     if target.exists() {
+        room_for_old(base)?;
         if let Err(e) = std::fs::rename(target, &old) {
             let _ = std::fs::remove_dir_all(&fresh);
             return Err(format!("The docker CLI is in use (a terminal running docker?), so it is updated at the next start: {e}"));
         }
     }
     put_in_place(&fresh, target, &old)
+}
+
+/// docker-cli.old, from the update before, is gone. Err: a docker.exe still runs from it.
+fn room_for_old(base: &Path) -> Result<(), String> {
+    let old = base.join("docker-cli.old");
+    match std::fs::remove_dir_all(&old) {
+        Err(e) if old.exists() => Err(format!("The docker CLI from before the last update is still in use (a terminal running docker?), so the new one waits: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// At the app's start: an update cut off between its two renames left only docker-cli.old. It works on,
+/// also offline, until the update is made again. (docker-cli.new alone may be half unpacked.)
+pub fn take_back() {
+    if let Some(b) = base() {
+        take_back_in(&b);
+    }
+}
+
+fn take_back_in(base: &Path) {
+    let (target, old) = (base.join("docker-cli"), base.join("docker-cli.old"));
+    if !target.exists() && old.join("docker.exe").is_file() {
+        if let Err(e) = std::fs::rename(&old, &target) {
+            eprintln!("docker CLI: {}: {e}", target.display());
+        }
+    }
 }
 
 /// `fresh` becomes `target`; when that fails, the one there before (moved to `old`) comes back.
@@ -224,28 +254,7 @@ fn put_in_place(fresh: &Path, target: &Path, old: &Path) -> Result<(), String> {
 
 /// The same folder, as Windows compares paths: case, `/` and a trailing separator don't matter.
 pub fn same_dir(a: &Path, b: &Path) -> bool {
-    norm(&a.to_string_lossy()) == norm(&b.to_string_lossy())
-}
-
-fn norm(s: &str) -> String {
-    s.trim().trim_matches('"').replace('/', "\\").trim_end_matches('\\').to_lowercase()
-}
-
-/// `path` with `dir` appended; None when it is there already.
-pub fn path_with(path: &str, dir: &str) -> Option<String> {
-    if path.split(';').any(|e| norm(e) == norm(dir)) {
-        return None;
-    }
-    let base = path.trim_end_matches(';');
-    Some(if base.is_empty() { dir.to_string() } else { format!("{base};{dir}") })
-}
-
-/// `path` without `dir`; None when it isn't there.
-pub fn path_without(path: &str, dir: &str) -> Option<String> {
-    if !path.split(';').any(|e| norm(e) == norm(dir)) {
-        return None;
-    }
-    Some(path.split(';').filter(|e| !e.is_empty() && norm(e) != norm(dir)).collect::<Vec<_>>().join(";"))
+    user_path::norm(&a.to_string_lossy()) == user_path::norm(&b.to_string_lossy())
 }
 
 /// config.json with `dir` added to (`add`) or taken out of `cliPluginsExtraDirs`, every other field
@@ -262,10 +271,10 @@ pub fn config_with_plugins_dir(text: Option<&[u8]>, dir: &str, add: bool) -> Res
         Some(serde_json::Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
         Some(_) => return Err("config.json's cliPluginsExtraDirs isn't a list".into()),
     };
-    let has = dirs.iter().any(|d| norm(d) == norm(dir));
+    let has = dirs.iter().any(|d| user_path::norm(d) == user_path::norm(dir));
     let next: Vec<String> = match (add, has) {
         (true, false) => dirs.into_iter().chain(std::iter::once(dir.to_string())).collect(),
-        (false, true) => dirs.into_iter().filter(|d| norm(d) != norm(dir)).collect(),
+        (false, true) => dirs.into_iter().filter(|d| user_path::norm(d) != user_path::norm(dir)).collect(),
         _ => return Ok(None),
     };
     if next.is_empty() {
@@ -273,12 +282,16 @@ pub fn config_with_plugins_dir(text: Option<&[u8]>, dir: &str, add: bool) -> Res
     } else {
         obj.insert("cliPluginsExtraDirs".into(), serde_json::json!(next));
     }
-    // Tabs, as the docker CLI writes the file itself.
+    config_text(&v).map(Some)
+}
+
+/// config.json's text, with tabs, as the docker CLI writes it itself.
+pub(crate) fn config_text(v: &serde_json::Value) -> Result<String, String> {
     let mut out = Vec::new();
     let fmt = serde_json::ser::PrettyFormatter::with_indent(b"\t");
     let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
-    serde::Serialize::serialize(&v, &mut ser).map_err(|e| e.to_string())?;
-    Ok(Some(String::from_utf8(out).map_err(|e| e.to_string())?))
+    serde::Serialize::serialize(v, &mut ser).map_err(|e| e.to_string())?;
+    String::from_utf8(out).map_err(|e| e.to_string())
 }
 
 /// Folders where the docker CLI finds plugins besides cliPluginsExtraDirs (Windows).
@@ -361,7 +374,7 @@ fn sync_plugins_dir(ours: &Path) -> Result<(), String> {
 fn publish() {
     let Some(dir) = dir() else { return };
     #[cfg(windows)]
-    if let Err(e) = imp::change_path(|p| path_with(p, &dir.to_string_lossy())) {
+    if let Err(e) = user_path::change_path(|p| user_path::path_with(p, &dir.to_string_lossy())) {
         eprintln!("PATH: {e}");
     }
     let plugins = dir.join("cli-plugins");
@@ -373,13 +386,21 @@ fn publish() {
 }
 
 /// `pierside-app --uninstall-cleanup` (the NSIS hook, before the files go; never on an update): the
-/// docker context, the PATH entry, the plugin folder in config.json (each only when it is ours) and
+/// docker context, the PATH entries, the plugin folder in config.json (each only when it is ours) and
 /// the downloaded CLI.
 pub fn uninstall_cleanup() {
+    user_path::remove_command();
+    // For the version installed next: it may have been switched while the app didn't run.
+    if let Some(d) = std::env::var_os("APPDATA").map(|d| Path::new(&d).join(IDENTIFIER)).filter(|d| cfg!(windows) && d.join("settings.json").exists()) {
+        let current = crate::cli_context::is_current();
+        if let Err(e) = crate::settings::change(&d, |s| s.cli_context_current = Some(current)) {
+            eprintln!("{e}");
+        }
+    }
     crate::cli_context::forget();
     let Some(dir) = dir() else { return };
     #[cfg(windows)]
-    if let Err(e) = imp::change_path(|p| path_without(p, &dir.to_string_lossy())) {
+    if let Err(e) = user_path::change_path(|p| user_path::path_without(p, &dir.to_string_lossy())) {
         eprintln!("PATH: {e}");
     }
     if let Some(file) = crate::cli_context::config_dir().map(|d| d.join("config.json")) {
@@ -387,56 +408,18 @@ pub fn uninstall_cleanup() {
             eprintln!("docker config.json: {e}");
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    if let Some(f) = record_file() {
-        let _ = std::fs::remove_file(f);
+    if let Some(b) = base() {
+        remove_all(&b);
     }
 }
 
-#[cfg(windows)]
-mod imp {
-    use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
-    use winreg::{RegKey, RegValue};
-
-    fn decode(bytes: &[u8]) -> String {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-        String::from_utf16_lossy(&units[..end])
+/// The CLI, its record, and what an update that was cut off or waits leaves.
+fn remove_all(base: &Path) {
+    for d in ["docker-cli", "docker-cli.old", "docker-cli.new"] {
+        let _ = std::fs::remove_dir_all(base.join(d));
     }
-
-    fn encode(s: &str) -> Vec<u8> {
-        s.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect()
-    }
-
-    /// The user's Path as read from the registry: its text and type. Only a value that isn't there counts as
-    /// empty; one that can't be read, or isn't text, must not be replaced by our folder alone.
-    pub fn path_value(read: std::io::Result<RegValue>) -> Result<(String, RegType), String> {
-        match read {
-            Ok(v) if matches!(v.vtype, RegType::REG_SZ | RegType::REG_EXPAND_SZ) => Ok((decode(&v.bytes), v.vtype)),
-            Ok(v) => Err(format!("the user's Path isn't text ({:?}), so it stays as it is", v.vtype)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), RegType::REG_EXPAND_SZ)),
-            Err(e) => Err(format!("the user's Path can't be read, so it stays as it is: {e}")),
-        }
-    }
-
-    /// HKCU\Environment\Path changed by `f` (None: unchanged), its type kept (REG_EXPAND_SZ for a new
-    /// one), then running programs told (Explorer, so new terminals get it).
-    pub fn change_path(f: impl Fn(&str) -> Option<String>) -> Result<(), String> {
-        let env = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE).map_err(|e| e.to_string())?;
-        let (current, vtype) = path_value(env.get_raw_value("Path"))?;
-        let Some(next) = f(&current) else { return Ok(()) };
-        env.set_raw_value("Path", &RegValue { bytes: encode(&next).into(), vtype }).map_err(|e| e.to_string())?;
-        broadcast();
-        Ok(())
-    }
-
-    fn broadcast() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
-        let what: Vec<u16> = "Environment".encode_utf16().chain(std::iter::once(0)).collect();
-        let mut result = 0usize;
-        unsafe {
-            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, what.as_ptr() as isize, SMTO_ABORTIFHUNG, 5000, &mut result);
-        }
+    for f in ["docker-cli.json", "docker-cli.tar.gz", "docker-cli.tar.gz.part"] {
+        let _ = std::fs::remove_file(base.join(f));
     }
 }
 
@@ -469,14 +452,52 @@ mod tests {
     }
 
     #[test]
-    fn path_append_and_remove() {
-        assert_eq!(path_with("", DIR).as_deref(), Some(DIR));
-        assert_eq!(path_with(r"C:\a;C:\b", DIR), Some(format!(r"C:\a;C:\b;{DIR}")));
-        assert_eq!(path_with(r"C:\a;", DIR), Some(format!(r"C:\a;{DIR}")), "trailing ;");
-        assert_eq!(path_with(&format!(r"C:\a;{}\", DIR.to_uppercase()), DIR), None, "there already (case, trailing \\)");
-        assert_eq!(path_without(&format!(r"C:\a;{DIR};C:\b"), DIR).as_deref(), Some(r"C:\a;C:\b"));
-        assert_eq!(path_without(&format!("{DIR};"), DIR).as_deref(), Some(""));
-        assert_eq!(path_without(r"C:\a;C:\b", DIR), None);
+    fn an_update_cut_off_and_one_that_waits() {
+        let base = std::env::temp_dir().join(format!("pierside-cut-{}", std::process::id()));
+        let cli = |d: &str, v: &str| {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+            std::fs::write(base.join(d).join("docker.exe"), v).unwrap();
+        };
+        let is = |d: &str| std::fs::read_to_string(base.join(d).join("docker.exe")).ok();
+        // Between the two renames.
+        cli("docker-cli.old", "1");
+        cli("docker-cli.new", "2");
+        take_back_in(&base);
+        assert_eq!((is("docker-cli").as_deref(), is("docker-cli.old")), (Some("1"), None));
+        // A leftover never replaces the one in use, and a first download cut off isn't one.
+        cli("docker-cli.old", "0");
+        take_back_in(&base);
+        assert_eq!(is("docker-cli").as_deref(), Some("1"));
+        std::fs::remove_dir_all(base.join("docker-cli")).unwrap();
+        std::fs::remove_dir_all(base.join("docker-cli.old")).unwrap();
+        take_back_in(&base);
+        assert_eq!(is("docker-cli"), None);
+        // One in use (a file opened without sharing, as a running program's) says so before any download.
+        cli("docker-cli.old", "0");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(base.join("docker-cli.old/docker.exe")).unwrap();
+            assert!(room_for_old(&base).unwrap_err().contains("in use"));
+            drop(held);
+        }
+        room_for_old(&base).unwrap();
+        assert_eq!(is("docker-cli.old"), None);
+        room_for_old(&base).unwrap(); // nothing there
+        // The uninstaller leaves none of it, and nothing else goes.
+        for d in ["docker-cli", "docker-cli.old", "docker-cli.new"] {
+            cli(d, "x");
+        }
+        for f in ["docker-cli.json", "docker-cli.tar.gz", "docker-cli.tar.gz.part", "settings.json"] {
+            std::fs::write(base.join(f), "x").unwrap();
+        }
+        remove_all(&base);
+        assert_eq!(std::fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>(), ["settings.json"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn same_folder() {
         assert!(same_dir(Path::new(r"c:/users/u/appdata/local/dev.pierside.desktop/docker-cli/"), Path::new(DIR)));
     }
 
@@ -551,18 +572,6 @@ mod tests {
         assert_eq!((v["currentContext"].as_str(), v.get("auths")), (Some("new"), None));
         assert!(!d.join("config.json.pierside-part").exists());
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn path_that_cannot_be_read_stays() {
-        use std::io::{Error, ErrorKind};
-        use winreg::{enums::RegType, RegValue};
-        assert_eq!(imp::path_value(Err(Error::from(ErrorKind::NotFound))).unwrap().0, "");
-        assert!(imp::path_value(Err(Error::from(ErrorKind::PermissionDenied))).is_err());
-        assert!(imp::path_value(Ok(RegValue { bytes: vec![1u8, 0, 0, 0].into(), vtype: RegType::REG_DWORD })).is_err());
-        let text = RegValue { bytes: vec![b'C', 0, b':', 0, 0, 0].into(), vtype: RegType::REG_SZ };
-        assert_eq!(imp::path_value(Ok(text)).unwrap(), ("C:".to_string(), RegType::REG_SZ));
     }
 
     /// Live, Windows: the archive from make.ps1 engine-cli unpacked into a temp LOCALAPPDATA, twice (the

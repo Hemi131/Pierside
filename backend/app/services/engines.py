@@ -27,7 +27,7 @@ from typing import Any
 from app.lazy import asyncssh
 
 from app.services import hostenv
-from app.services.store import keep_unreadable, write_json
+from app.services.store import drop_unreadable, keep_unreadable, unreadable_copies, write_json
 
 log = logging.getLogger("pierside.engines")
 
@@ -39,12 +39,20 @@ LOCAL_ID = "local"
 LOCAL_URL = "unix:///var/run/docker.sock"
 UNAVAILABLE_URL = "unix:///run/pierside-engine-not-connected.sock"
 CONNECT_TIMEOUT = 10
+COPY_DAYS = 30  # a copy of a damaged engine list (it holds the saved passwords) is kept this long
 SWITCH_CANCELLED = "Switch cancelled"  # the UI recognises this answer
 RETRY_AFTER_FAILURE = 5  # s: a failed connect is the answer for everyone asking meanwhile
 # Clean-up on the engine being left (shells, helpers) may not hold a switch up for long; when that
 # engine is unreachable already there is nothing to reach, so the switch only waits briefly.
 CLEANUP_TIMEOUT = 10  # a slow or overloaded server: what is left is removed the next time
 CLEANUP_TIMEOUT_UNREACHABLE = 3
+# How long a silent server counts as there (interval, misses). Any data from it counts as an answer, so a slow
+# upload isn't silence. Quick for what a page or the watching shows; patient for background work, which a
+# short gap in the network mustn't end.
+KEEPALIVE = (5, 4)
+KEEPALIVE_PATIENT = (30, 3)
+RENEW_S = 60  # at most this often a new connection because the server takes no more sessions on the old one
+RENEW_MAX = 2  # older connections kept beside the current one
 
 
 @dataclass
@@ -96,20 +104,24 @@ class Registry:
         self.engines: dict[str, EngineConfig] = {}
         self.active: str = LOCAL_ID
         self.local_color: str = ""
+        self.next: str | None = None  # being switched to: saved as the active one before anything changes
+        self.damaged: str | None = None  # the copy kept of a list that couldn't be read at this start
 
     def load(self) -> None:
         try:
             with open(REGISTRY, encoding="utf-8") as f:
                 raw = json.load(f)
+            known = set(EngineConfig.__dataclass_fields__)
+            found = {e["id"]: EngineConfig(**{k: v for k, v in e.items() if k in known}) for e in raw.get("engines", [])}
+            active, color = raw.get("active", LOCAL_ID), raw.get("localColor", "")
+            if not all(isinstance(x, str) for x in (active, color, *found, *(c.name for c in found.values()))):
+                raise ValueError("not a list of engines")
         except FileNotFoundError:
             return
-        except Exception as e:
-            keep_unreadable(REGISTRY, e)
+        except Exception as e:  # also valid JSON of another shape: the backend starts all the same
+            self.damaged = keep_unreadable(REGISTRY, e)
             return
-        known = set(EngineConfig.__dataclass_fields__)
-        self.engines = {e["id"]: EngineConfig(**{k: v for k, v in e.items() if k in known}) for e in raw.get("engines", [])}
-        self.active = raw.get("active", LOCAL_ID)
-        self.local_color = raw.get("localColor", "")
+        self.engines, self.active, self.local_color = found, active, color
         if self.active != LOCAL_ID and self.active not in self.engines:
             self.active = LOCAL_ID
         # Engines saved before sign-in states existed: how they sign in, and whether their key is encrypted.
@@ -128,9 +140,24 @@ class Registry:
             derived = True
         if derived:
             self.save()
+        self._drop_old_secrets()
+
+    def _drop_old_secrets(self) -> None:
+        """What a damaged list left on disk (passwords in its copy, keys of engines it named) goes after
+        COPY_DAYS: until then the user may want to put the list back."""
+        drop_unreadable(REGISTRY, COPY_DAYS)
+        if unreadable_copies(REGISTRY):
+            return
+        try:
+            names = os.listdir(KEYS_DIR)
+        except OSError:
+            return
+        for name in names:
+            if name.endswith(".key") and name[:-4] not in self.engines:
+                delete_key(name[:-4])
 
     def save(self) -> None:
-        write_json(REGISTRY, {"active": self.active, "localColor": self.local_color, "engines": [asdict(e) for e in self.engines.values()]}, mode=0o600)
+        write_json(REGISTRY, {"active": self.next or self.active, "localColor": self.local_color, "engines": [asdict(e) for e in self.engines.values()]}, mode=0o600)
 
 
 def key_path(engine_id: str) -> str:
@@ -158,6 +185,14 @@ def delete_key(engine_id: str) -> None:
 
 class EngineError(Exception):
     pass
+
+
+class SessionRefused(EngineError):
+    """The server takes no further command, on a new connection either."""
+
+    def __init__(self) -> None:
+        super().__init__("The server doesn't let Pierside start another command, because too many are still running there. Often a network drive "
+                         "(NFS, SMB) on it doesn't answer any more. Look for hanging commands on the server, or try again in a minute.")
 
 
 class AuthRefused(EngineError):
@@ -215,8 +250,9 @@ def _client_keys(key_text: str | None, passphrase: str) -> list | None:
         raise BadPassphrase(f"Can't read the private key: {e}. If it's encrypted, enter its passphrase.")
 
 
-async def ssh_connect(host: str, port: int, user: str, *, key_text: str | None, passphrase: str, password: str, host_key: str | None):
+async def ssh_connect(host: str, port: int, user: str, *, key_text: str | None, passphrase: str, password: str, host_key: str | None, patient: bool = False):
     """Only the pinned host key is accepted (host_key=None would accept any; nothing passes None)."""
+    interval, misses = KEEPALIVE_PATIENT if patient else KEEPALIVE
     known_hosts: Any = None if host_key is None else ([asyncssh.import_public_key(host_key)], [], [])
     try:
         return await asyncio.wait_for(
@@ -228,8 +264,8 @@ async def ssh_connect(host: str, port: int, user: str, *, key_text: str | None, 
                 password=password or None,
                 known_hosts=known_hosts,
                 agent_path=None,
-                keepalive_interval=30,
-                keepalive_count_max=3,
+                keepalive_interval=interval,
+                keepalive_count_max=misses,
             ),
             CONNECT_TIMEOUT,
         )
@@ -408,8 +444,13 @@ async def probe(host: str, port: int, user: str, key_text: str | None, passphras
 class Tunnel:
     """Local unix socket -> shared SSH connection -> remote Docker API."""
 
-    def __init__(self, cfg: EngineConfig) -> None:
+    def __init__(self, cfg: EngineConfig, patient: bool = False) -> None:
         self.cfg = cfg
+        self.patient = patient  # for background work (KEEPALIVE_PATIENT)
+        self.stopped = False
+        self.connected = False  # it was at least once
+        self.retired: list = []  # connections whose sessions are used up; what still runs on them may finish
+        self.renewed_at = -RENEW_S
         self.path = os.path.join(SOCK_DIR, f"{cfg.id}.sock")
         self.conn = None
         self.server: asyncio.AbstractServer | None = None
@@ -436,8 +477,14 @@ class Tunnel:
             if self.last_error is not None and not self.signed_out and asyncio.get_running_loop().time() - self.failed_at < RETRY_AFTER_FAILURE:
                 raise EngineError(self.last_error)
             try:
-                self.conn = await engines.connect(self.cfg)
-                self.last_error, self.signed_out = None, False
+                conn = await engines.connect(self.cfg, self.patient)
+                if self.stopped:  # during the login: nobody would close it any more
+                    conn.close()
+                    raise EngineError(f"The connection to {self.cfg.name} was closed")
+                self.conn = conn
+                self.last_error, self.signed_out, self.connected = None, False, True
+                if engines.tunnel is self:
+                    engines.error = None
             except NeedsSignIn as e:
                 self.last_error, self.signed_out = str(e), True
                 raise
@@ -447,19 +494,72 @@ class Tunnel:
                 raise
             return self.conn
 
+    async def session(self, start):
+        """`await start(conn)` for something that takes one of the server's sessions (a command; about ten per
+        connection). A command on a dead network drive keeps its session for good, not even a kill ends it: when
+        the server takes no more, a new connection does the new work and what runs on the old one may finish."""
+        conn = await self._connection()
+        try:
+            return await start(conn)
+        except asyncssh.ChannelOpenError as e:
+            log.warning("%s takes no more sessions: %s", self.cfg.name, e.reason)
+        newer = await self._renew(conn)
+        if newer is None:
+            raise SessionRefused()
+        try:
+            return await start(newer)
+        except asyncssh.ChannelOpenError:
+            raise SessionRefused() from None
+
+    async def _renew(self, full):
+        """A connection other than `full`, or None (not again so soon, or too many already)."""
+        async with self.lock:
+            for conn in list(self.retired):
+                if conn.is_closed():
+                    self.retired.remove(conn)
+            if self.conn is not full and self.conn is not None and not self.conn.is_closed():
+                return self.conn  # another command just made it
+            now = asyncio.get_running_loop().time()
+            if len(self.retired) >= RENEW_MAX or now - self.renewed_at < RENEW_S:
+                return None
+            self.renewed_at = now
+            conn = await engines.connect(self.cfg, self.patient)
+            if self.stopped:
+                conn.close()
+                return None
+            self.retired.append(full)
+            self.conn = conn
+            return conn
+
+    def close_ssh(self) -> None:
+        """Close its SSH connections; the next request logs in again (unless it was stopped)."""
+        for conn in (self.conn, *self.retired):
+            if conn is not None:
+                conn.close()
+        self.retired.clear()
+
     async def start(self) -> None:
+        """Serve the local socket, then connect: fails fast (and with the reason) instead of on the first API
+        call. The socket is served also when that fails: each request then tries again (`serving`)."""
+        self.stopped = False
         os.makedirs(SOCK_DIR, exist_ok=True)
         if os.path.exists(self.path):
             os.unlink(self.path)
         self.server = await asyncio.start_unix_server(self._handle, path=self.path)
-        # Fail fast (and surface the reason) instead of on the first API call.
         conn = await self._connection()
         await docker_version_via(conn, self.cfg.mode, self.cfg.socketPath)
 
+    @property
+    def serving(self) -> bool:
+        return self.server is not None
+
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            conn = await self._connection()
-            r2, w2 = await _open_channel(conn, self.cfg.mode, self.cfg.socketPath)
+            async def channel(conn):
+                return await _open_channel(conn, self.cfg.mode, self.cfg.socketPath)
+
+            # A forwarded socket takes no session: the server refusing one is about the socket itself.
+            r2, w2 = await self.session(channel) if self.cfg.mode == "stdio" else await channel(await self._connection())
         except Exception as e:
             log.warning("tunnel %s: cannot open channel: %s", self.cfg.name, e)
             writer.close()
@@ -489,12 +589,12 @@ class Tunnel:
         w2.close()
 
     async def stop(self) -> None:
+        self.stopped = True
         if self.server:
             self.server.close()
             self.server = None
-        if self.conn is not None:
-            self.conn.close()
-            self.conn = None
+        self.close_ssh()
+        self.conn = None
         try:
             os.unlink(self.path)
         except FileNotFoundError:
@@ -519,6 +619,7 @@ class EngineManager:
         self.error: str | None = None
         self._startup: asyncio.Task | None = None
         self._switches: set[_Switch] = set()  # waiting for their turn or connecting; each can be cancelled
+        self._arriving: list[str] = []  # engines being switched to, until the switch is over
         # Sign-in (see connect): passwords / passphrases the user didn't want remembered, in this process
         # only (never written, logged, exported or sent to the UI); engines whose server refused what
         # Pierside has (never tried again until the user signs in); a generation per engine, moved by
@@ -574,22 +675,27 @@ class EngineManager:
 
     async def _do_startup(self) -> None:
         self.registry.load()
+        if self.registry.damaged:
+            self._tell_damaged(self.registry.damaged)
         if not self.is_local:
+            tunnel = Tunnel(self.registry.engines[self.registry.active])
             try:
-                await self._open(self.registry.engines[self.registry.active])
+                await tunnel.start()
             except Exception as e:
-                # Keep the selection (it may be a transient outage); UI shows the error and can switch.
+                # Keep the selection (it may be a transient outage) and the tunnel, which connects as soon as the
+                # server is there: the hub asks again and again. The UI shows the error and can switch.
                 self.error = str(e)
                 log.warning("active remote engine unavailable at startup: %s", e)
+            if tunnel.serving:
+                self.tunnel = tunnel
 
-    async def _open(self, cfg: EngineConfig) -> None:
-        tunnel = Tunnel(cfg)
-        try:
-            await tunnel.start()
-        except Exception:
-            await tunnel.stop()
-            raise
-        self.tunnel = tunnel
+    @staticmethod
+    def _tell_damaged(copy: str) -> None:
+        from app.services.notifications import notifications
+
+        notifications.add("job", "warning", "The list of SSH engines couldn't be read",
+                          f"Add your SSH engines again. Pierside kept the damaged file for {COPY_DAYS} days as {copy} in its backend container. It can hold saved passwords; "
+                          "it is deleted at once when you remove an engine or forget its password.")
 
     async def activate(self, engine_id: str, on_switch, before_switch=None) -> None:
         """Switch the backend to another engine. `before_switch()` runs once the new engine is reachable
@@ -599,10 +705,12 @@ class EngineManager:
             raise EngineError("Unknown engine")
         me = _Switch(engine_id)
         self._switches.add(me)
+        self._arriving.append(engine_id)
         try:
             await self._activate(me, on_switch, before_switch)
         finally:
             self._switches.discard(me)
+            self._arriving.remove(engine_id)
 
     async def _activate(self, me: _Switch, on_switch, before_switch) -> None:
         engine_id = me.engine_id
@@ -611,6 +719,7 @@ class EngineManager:
                 raise EngineError(SWITCH_CANCELLED)
             old_tunnel = self.tunnel
             new_tunnel = None
+            reconnect = engine_id != LOCAL_ID and self.registry.active == engine_id
             if old_tunnel is not None and old_tunnel.cfg.id == engine_id:
                 # Switching to the engine that is active already (a reconnect): both tunnels would use
                 # the same socket file, and stopping the old one afterwards would delete the new one's.
@@ -625,15 +734,32 @@ class EngineManager:
                 try:
                     await me.connecting
                 except BaseException:
-                    await new_tunnel.stop()
+                    if reconnect and new_tunnel.serving:
+                        self.tunnel = new_tunnel  # it stays the active one, and connects when the server is back
+                    else:
+                        await new_tunnel.stop()
                     if me.cancelled:
                         raise EngineError(SWITCH_CANCELLED)
                     raise
                 if me.cancelled:  # as it finished connecting: this was answered as cancelled
-                    await new_tunnel.stop()
+                    if reconnect:
+                        self.tunnel = new_tunnel
+                    else:
+                        await new_tunnel.stop()
                     raise EngineError(SWITCH_CANCELLED)
             # Connected, or nothing to connect to: from here on it goes through, so it can't be cancelled.
             self._switches.discard(me)
+            # Saved first: when that fails, nothing has changed.
+            self.registry.next = engine_id
+            try:
+                self.registry.save()
+            except OSError as e:
+                self.registry.next = None
+                if reconnect:
+                    self.tunnel = new_tunnel
+                elif new_tunnel is not None:
+                    await new_tunnel.stop()
+                raise EngineError(f"The switch couldn't be saved ({e}), so Pierside stays on this engine") from e
             # Not on a reconnect to the same engine: its tunnel is gone already, and its helpers stay valid.
             if before_switch and self.registry.active != engine_id:
                 limit = CLEANUP_TIMEOUT_UNREACHABLE if old_tunnel is not None and old_tunnel.unreachable else CLEANUP_TIMEOUT
@@ -641,11 +767,19 @@ class EngineManager:
                     await asyncio.wait_for(before_switch(), limit)
                 except asyncio.TimeoutError:
                     log.warning("clean-up before switching engines took over %s s; switching anyway", limit)
+                except asyncio.CancelledError:
+                    self.registry.next = None
+                    try:
+                        self.registry.save()
+                    except OSError as e:
+                        log.warning("can't save the engine list: %s", e)
+                    if new_tunnel is not None:
+                        await new_tunnel.stop()
+                    raise
                 except Exception as e:
                     log.warning("clean-up before switching engines failed: %s", e)
             self.tunnel = new_tunnel
-            self.registry.active = engine_id
-            self.registry.save()
+            self.registry.active, self.registry.next = engine_id, None
             self.error = None
             await on_switch(self.url())
             if old_tunnel:
@@ -738,7 +872,7 @@ class EngineManager:
             raise NeedsSignIn(cfg, "password" if cfg.authKind == "password" else "credentials")
         return Creds(None, "", password)
 
-    async def connect(self, cfg: EngineConfig):
+    async def connect(self, cfg: EngineConfig, patient: bool = False):
         """An SSH connection to the engine's server. One login at a time per engine, so connections
         opened together (tunnels, watching, AI access, forwards) make one attempt; a refused one marks
         the engine (never tried again until the user signs in: servers ban an address after a few)."""
@@ -746,7 +880,12 @@ class EngineManager:
             creds = self.credentials(cfg)
             gen = self._gen.get(cfg.id, 0)
             try:
-                return await ssh_connect(cfg.host, cfg.port, cfg.user, key_text=creds.key_text, passphrase=creds.passphrase, password=creds.password, host_key=cfg.hostKey)
+                conn = await ssh_connect(cfg.host, cfg.port, cfg.user, key_text=creds.key_text, passphrase=creds.passphrase, password=creds.password, host_key=cfg.hostKey, patient=patient)
+                if self._gen.get(cfg.id, 0) == gen:
+                    return conn
+                # Forgotten, removed or signed in anew during the login: nothing may go on with the old ones.
+                conn.close()
+                raise EngineError(f"The sign-in to {cfg.name} was changed while Pierside connected")
             except (AuthRefused, BadPassphrase) as e:
                 if self._gen.get(cfg.id, 0) != gen or cfg.id not in self.registry.engines:
                     raise  # the user signed in (or removed it) meanwhile: not about the current credentials
@@ -797,19 +936,19 @@ class EngineManager:
 
     def _credentials_changed(self, engine_id: str) -> None:
         """After a sign-in: every connection that failed for want of them tries again at once."""
-        from app.services import notifications
+        from app.services import notifications, recreate
         from app.services.forwards import forwards
         from app.services.mcp_access import clients as mcp_clients
         from app.services.watch import watch
 
         if self.tunnel is not None and self.tunnel.cfg.id == engine_id:
             self.tunnel.last_error, self.tunnel.signed_out = None, False
-            if self.tunnel.conn is not None:
-                self.tunnel.conn.close()  # the next request logs in with the new credentials
+            self.tunnel.close_ssh()  # the next request logs in with the new credentials
         mcp_clients.reset_failure(engine_id)
         watch.signed_in(engine_id)
         forwards.reset_ssh(engine_id)
         notifications.notifications.mark_key_read(f"signin:{engine_id}")
+        recreate.engine_ready(engine_id)  # what was cut off there waited for this
 
     async def forget(self, engine_id: str, what: str) -> None:
         """Forget an engine's password / passphrase ("secret", saved and in memory) or its key ("key",
@@ -825,6 +964,7 @@ class EngineManager:
             delete_key(engine_id)
             cfg.hasKey, cfg.keyEncrypted = False, False
         self.registry.save()
+        drop_unreadable(REGISTRY)
         self._refused.discard(engine_id)
         self._gen[engine_id] = self._gen.get(engine_id, 0) + 1
         await self.close_connections(engine_id)
@@ -835,8 +975,8 @@ class EngineManager:
         from app.services.mcp_access import clients as mcp_clients
         from app.services.watch import watch
 
-        if self.tunnel is not None and self.tunnel.cfg.id == engine_id and self.tunnel.conn is not None:
-            self.tunnel.conn.close()
+        if self.tunnel is not None and self.tunnel.cfg.id == engine_id:
+            self.tunnel.close_ssh()
         for close in (mcp_clients.close(engine_id), watch.close_engine(engine_id), forwards.drop_ssh(engine_id)):
             try:
                 await close
@@ -860,9 +1000,12 @@ class EngineManager:
     def remove(self, engine_id: str) -> None:
         if engine_id == self.registry.active:
             raise EngineError("Switch to another engine before removing the active one")
+        if engine_id in self._arriving:
+            raise EngineError("Pierside is switching to this engine: cancel that first")
         self.registry.engines.pop(engine_id, None)
         delete_key(engine_id)
         self.registry.save()
+        drop_unreadable(REGISTRY)
         self._session.pop(engine_id, None)
         self._refused.discard(engine_id)
         self._gen[engine_id] = self._gen.get(engine_id, 0) + 1  # a login still under way isn't marked

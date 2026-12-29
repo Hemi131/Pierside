@@ -5,6 +5,7 @@
  */
 import { api } from "./ddclient";
 import { quoteArg, splitArgs } from "./cliArgs";
+import type { Sharer } from "./sharers";
 
 export interface PortEntry {
   container: string;
@@ -89,29 +90,8 @@ export interface LayerChanges {
   paths: { path: string; kind: "modified" | "added" | "deleted" }[];
 }
 
-/** A container that uses this one's network, PID or IPC namespace; `why` = Pierside can't recreate it. */
-export interface Sharer {
-  name: string;
-  running: boolean;
-  how: string[];
-  why: string | null;
-}
-
-/** What a recreate does to those, in a sentence or two. */
-export function sharersText(sharers: Sharer[]): string {
-  const can = sharers.filter((s) => !s.why);
-  const list = (xs: Sharer[]) => xs.map((s) => s.name).join(", ");
-  const how = [...new Set(can.flatMap((s) => s.how))].join(" and ");
-  return [
-    can.length ? `${list(can)} ${can.length === 1 ? "shares" : "share"} its ${how} and ${can.length === 1 ? "is" : "are"} recreated too (an old container with changed files is kept, stopped).` : "",
-    ...sharers.filter((s) => s.why).map((s) => `${s.name} shares its ${s.how.join(" and ")} but can't be recreated: ${s.why}. It stops working until you make it again.`),
-  ]
-    .filter(Boolean)
-    .join(" ");
-}
-
-export const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
-export const NAME_RULE = "Letters, digits, _ . - (at least 2, starting with a letter or digit)";
+export { composeFollowers, type Sharer, sharersText } from "./sharers";
+export { NAME_RE, NAME_RULE } from "./settingsRules";
 export const KEEP_SUFFIX = "-before-edit";
 
 export type Field = "name" | "image" | "ports" | "volumes" | "env" | "restart" | "memory" | "cpus" | "cmd" | "entrypoint" | "networks" | "labels";

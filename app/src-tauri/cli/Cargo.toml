@@ -1,0 +1,31 @@
+[package]
+name = "pierside-cli"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# The `pierside` command for terminals (Windows): a program of its own, since the app is built without a
+# console. The app uses the library (the control pipe's messages, its name, its access rules).
+[lib]
+name = "pierside_cli"
+
+[[bin]]
+name = "pierside"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Console",
+  "Win32_System_Environment",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }

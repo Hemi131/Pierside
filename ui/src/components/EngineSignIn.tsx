@@ -28,6 +28,7 @@ import UploadFileIcon from "@mui/icons-material/UploadFile";
 import { api } from "../api/ddclient";
 import { dropEdits, mayLeave } from "../api/unsaved";
 import { MONO } from "../theme";
+import { DialogBoundary } from "./ErrorBoundary";
 import { useFeedback } from "./Feedback";
 import { EngineEntry, EngineList, onSignInRequest } from "../views/engines/engineApi";
 
@@ -193,6 +194,13 @@ export function EngineSignInHost() {
   const [engine, setEngine] = useState<EngineEntry | null>(null);
   const answers = useRef<((signedIn: boolean) => void)[]>([]);
   const openFor = useRef<string | null>(null);
+  const close = (changed: boolean) => {
+    setEngine(null);
+    const waiting = answers.current;
+    answers.current = [];
+    openFor.current = null;
+    waiting.forEach((answer) => answer(changed));
+  };
   useEffect(
     () =>
       onSignInRequest(async (id, done) => {
@@ -202,29 +210,22 @@ export function EngineSignInHost() {
           return;
         }
         openFor.current = id;
+        answers.current = [done]; // others for this engine join while the list is read
         const found = await api.get<EngineList>("/engines").then(
           (l) => l.engines.find((e) => e.id === id) ?? null,
           () => null,
         );
         if (!found) {
-          openFor.current = null;
-          return done(false);
+          return close(false);
         }
-        answers.current = [done];
         setEngine(found);
       }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
   return (
-    <SignInDialog
-      engine={engine}
-      onClose={(changed) => {
-        setEngine(null);
-        const waiting = answers.current;
-        answers.current = [];
-        openFor.current = null;
-        waiting.forEach((answer) => answer(changed));
-      }}
-    />
+    <DialogBoundary key={engine?.id ?? ""} onClose={() => close(false)}>
+      <SignInDialog engine={engine} onClose={close} />
+    </DialogBoundary>
   );
 }

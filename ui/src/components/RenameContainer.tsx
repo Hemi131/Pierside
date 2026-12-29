@@ -8,6 +8,7 @@ import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import type { Container } from "../api/types";
 import { editUnavailable, NAME_RE, NAME_RULE, renameContainer } from "../api/containerEdit";
 import { useEngine } from "../hooks/useEngine";
+import { DialogBoundary } from "./ErrorBoundary";
 import { useFeedback } from "./Feedback";
 
 const COMPOSE_HINT = "Compose finds its containers by their labels, so the project keeps working; Compose gives it its own name back when it recreates it.";
@@ -88,7 +89,8 @@ export function RenameableName({ c }: { c: Container }) {
           if (e.key === "Enter") void commit();
           if (e.key === "Escape") setEditing(false);
         }}
-        onBlur={() => !busy && (problem || text.trim() === c.name ? setEditing(false) : void commit())}
+        // Looking something up in another window isn't a yes: what was typed stays until Enter or Esc.
+        onBlur={() => !busy && text.trim() === c.name && setEditing(false)}
         inputProps={{ "aria-label": "New container name", "aria-invalid": !!problem }}
         sx={{ typography: "h2", px: 0.5, borderBottom: 2, borderColor: problem ? "error.main" : "primary.main" }}
       />
@@ -118,7 +120,11 @@ const subscribe = (cb: () => void) => {
 
 export function RenameContainerHost() {
   const c = useSyncExternalStore(subscribe, () => current);
-  return c ? <RenameDialog key={c.seq} c={c} /> : null;
+  return c ? (
+    <DialogBoundary key={c.seq} onClose={close}>
+      <RenameDialog c={c} />
+    </DialogBoundary>
+  ) : null;
 }
 
 function RenameDialog({ c }: { c: Container }) {

@@ -8,9 +8,10 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.services import containers as svc
-from app.services import containeredit, debughelper, fsbrowse, fswrite, snapshot
+from app.services import busy, containeredit, debughelper, fsbrowse, fswrite, snapshot
 from app.services.conflicts import safe_start
 from app.services.docker_client import get_docker, query_json
+from app.services.engines import engines
 from app.services.runcmd import docker_run_command
 
 router = APIRouter(prefix="/containers", tags=["containers"])
@@ -53,9 +54,9 @@ async def layer_changes(cid: str):
 
 @router.get("/{cid}/sharers")
 async def network_sharers(cid: str):
-    """Containers that use this one's network, PID or IPC namespace: a recreate must recreate them too."""
+    """Containers that use this one's network, PID or IPC namespace, and those that use theirs: a recreate must recreate them too."""
     info = await query_json(f"containers/{cid}/json")
-    return {"sharers": [{k: s[k] for k in ("name", "running", "how", "why")} for s in await containeredit.sharers(get_docker(), info["Id"])]}
+    return {"sharers": [{k: s[k] for k in ("name", "running", "how", "why", "through", "project", "service")} for s in await containeredit.sharers(get_docker(), info["Id"])]}
 
 
 class RenameBody(BaseModel):
@@ -64,6 +65,7 @@ class RenameBody(BaseModel):
 
 @router.post("/{cid}/rename")
 async def rename_container(cid: str, body: RenameBody):
+    busy.check_containers(engines.active_id, cid)
     try:
         return {"name": await containeredit.rename(get_docker(), cid, body.name)}
     except containeredit.EditError as e:
@@ -305,6 +307,7 @@ async def discard_snapshot(cid: str, sid: str, leaving: bool = False):
 
 @router.post("/{cid}/{action}")
 async def container_action(cid: str, action: Action):
+    busy.check_containers(engines.active_id, cid)
     try:
         if action in ("start", "restart"):
             await safe_start(cid, action)
@@ -317,6 +320,7 @@ async def container_action(cid: str, action: Action):
 
 @router.delete("/{cid}")
 async def remove_container(cid: str, force: bool = True, volumes: bool = False):
+    busy.check_containers(engines.active_id, cid)
     await query_json(f"containers/{cid}", method="DELETE", params={"force": str(force).lower(), "v": str(volumes).lower()})
     svc.invalidate(cid)
     return {"ok": True}

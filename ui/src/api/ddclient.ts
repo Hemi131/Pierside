@@ -13,10 +13,10 @@ export { DEV_BACKEND, initStandaloneSession, sessionToken } from "../host/browse
 /** The page is the backend's own /app/ (the separate window, or Pierside's app), not an extension's tab. */
 export const standalone = (host.kind === "browser" || host.kind === "app") && inBrowserStandalone;
 
-/** Changing requests carry the engine this page shows (pageEngine.ts). */
+/** Requests about the engine's things carry the engine this page shows (pageEngine.ts). */
 export const api = {
   get<T>(url: string): Promise<T> {
-    return host.request<T>("GET", url);
+    return host.request<T>("GET", onPageEngine("GET", url));
   },
   post<T>(url: string, body?: unknown): Promise<T> {
     return host.request<T>("POST", onPageEngine("POST", url), body);

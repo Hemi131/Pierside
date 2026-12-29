@@ -88,6 +88,7 @@ async def get_settings():
 class Settings(BaseModel):
     mutes: dict[str, float] | None = None  # replaces the list (seconds since the epoch)
     addMutes: dict[str, float] | None = None  # added to it
+    removeMutes: list[str] | None = None  # taken out of it: another window's mutes stay
     pausedUntil: float | None = None  # 0 resumes
 
 
@@ -96,4 +97,4 @@ async def put_settings(body: Settings):
     for d in (body.mutes, body.addMutes):
         if d is not None and (len(d) > 500 or any(len(k) > 500 for k in d)):
             raise HTTPException(400, "Too many or too long mutes")
-    return notifications.set_settings(body.mutes, body.pausedUntil, body.addMutes)
+    return notifications.set_settings(body.mutes, body.pausedUntil, body.addMutes, body.removeMutes)

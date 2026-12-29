@@ -14,17 +14,30 @@ export type Call = {
 
 /** What this session knows about its own Pierside calls. */
 export type Ours = {
-  /** Profiles of this session's Pierside servers. */
-  profiles: ReadonlySet<string>
-  /** Session codes Pierside told this session (in a tool result). */
-  codes: ReadonlySet<string>
-  /** Per profile: this session's calls still running. */
+  /** This session's Pierside connections (connOf). */
+  connections: ReadonlySet<string>
+  /** Per connection: the session codes Pierside told this session (in a tool result). */
+  codes: ReadonlyMap<string, ReadonlySet<string>>
+  /** Per connection: this session's calls still running. */
   inFlight: ReadonlyMap<string, readonly Call[]>
 }
 
-/** The code in Pierside's "allow this connection first" answer: "… the code is K7QD: …". */
-export function codesIn(text: string): string[] {
-  return [...text.matchAll(/\bcode is ([A-Z2-7]{4})\b/g)].map((m) => m[1]!)
+/**
+ * One connection of one backend. The profile's id alone isn't enough: settings moved from the Rancher
+ * extension to the app keep it, and then two backends have the same one.
+ */
+export function connOf(x: { backend?: string | undefined; profileId: string }): string {
+  return `${x.backend ?? ''}#${x.profileId}`
+}
+
+/**
+ * The code in Pierside's "allow this connection first" answer (mcp_invoke.py, `_approved`). Only when that
+ * is the whole answer and an error, as Pierside sends it: any other result can hold text from a container,
+ * whose log could name another session's code and make that session's question look like this one's.
+ */
+export function codesIn(text: string, isError: boolean): string[] {
+  const m = /^(?:Error: )?The user has to allow this connection first\. Tell them now, in your reply, that the code is ([A-Z2-7]{4}): they open [^\n]{1,200} allow it\. Then call the tool again; [^\n]{1,100}$/.exec(text.trim())
+  return isError && m ? [m[1]!] : []
 }
 
 /**
@@ -34,9 +47,10 @@ export function codesIn(text: string): string[] {
  * question; the code is always shown, as in Pierside, so the person can tell.
  */
 export function isOurs(q: Question, ours: Ours): boolean {
-  if (!ours.profiles.has(q.profileId)) return false
-  if (ours.codes.has(q.code)) return true
-  const running = (ours.inFlight.get(q.profileId) ?? []).map((c) => c.tool)
+  const conn = connOf(q)
+  if (!ours.connections.has(conn)) return false
+  if (ours.codes.get(conn)?.has(q.code)) return true
+  const running = (ours.inFlight.get(conn) ?? []).map((c) => c.tool)
   if (running.length === 0) return false
   if (q.kind !== 'call') return true
   return Boolean(q.via) || running.includes(q.tool) || running.includes('run_script')
@@ -68,9 +82,15 @@ export function anchorOf(q: Question, calls: readonly Call[]): string | null {
 /** Lines and characters of a question's text the band still shows whole (an older Pierside cuts at 500). */
 const MAX_LINES = 4
 const CUT_CHARS = 500
+/** Of a request for more access: its list, one line each. */
+const MAX_ITEMS = 8
 
 /** The text is too long to be read whole here, so it can't be allowed here either. */
 export function tooLong(q: Question): boolean {
+  if (q.kind === 'access') {
+    const list = (q.items ?? []).join('\n')
+    return list.length > CUT_CHARS || list.split('\n').length > MAX_ITEMS
+  }
   return q.kind === 'call' && (Boolean(q.long) || q.detail.length >= CUT_CHARS || q.detail.split('\n').length > MAX_LINES)
 }
 
@@ -78,8 +98,8 @@ export type Answer = { decision: string; label: string; allows: boolean }
 
 /**
  * The answers the band offers. Only short-lived ones: lasting trust (day … always), "Add to
- * connection", scripts and change plans are answered in Pierside, and so is allowing a call too long
- * to be read here. Deny comes first.
+ * connection", scripts and change plans are answered in Pierside, and so is allowing a call or
+ * a request for more access too long to be read here. Deny comes first.
  */
 export function answersFor(q: Question): Answer[] {
   switch (q.kind) {
@@ -98,7 +118,7 @@ export function answersFor(q: Question): Answer[] {
       return [
         { decision: 'deny', label: 'Deny', allows: false },
         { decision: 'deny_pause', label: 'Deny, pause 2 min', allows: false },
-        { decision: 'session', label: 'Allow this session', allows: true },
+        ...(tooLong(q) ? [] : [{ decision: 'session', label: 'Allow this session', allows: true }]),
       ]
     default:
       return []

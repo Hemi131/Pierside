@@ -9,6 +9,7 @@ server -> {"type": "stats", "t": epoch_s, "cpu": pct, "ncpu": n, "mem": bytes, "
 import time
 
 import aiodocker
+import aiohttp
 from fastapi import APIRouter, WebSocket
 
 from app.services.docker_client import stream_json_lines
@@ -78,6 +79,8 @@ async def ws_stats(ws: WebSocket, cid: str):
 
     try:
         await run_until_disconnect(ws, produce())
+    except (OSError, aiohttp.ClientError):
+        pass  # the engine's connection went: the socket ends, and the tab connects again
     except aiodocker.DockerError as e:
         msg = e.message.get("message") if isinstance(e.message, dict) else str(e.message)
         try:

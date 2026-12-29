@@ -347,7 +347,7 @@ export function ImagesView() {
               variant="contained"
               color="error"
               startIcon={<DeleteOutlineIcon />}
-              onClick={() => void remove(list.filter((r) => selected.has(r.ref))).then(() => setSelected(new Set()))}
+              onClick={() => void remove(list.filter((r) => selected.has(r.ref))).then((ok) => ok && setSelected(new Set()))}
             >
               Delete
             </Button>

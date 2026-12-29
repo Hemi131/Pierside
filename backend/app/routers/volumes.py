@@ -3,16 +3,17 @@ import json
 import posixpath
 import secrets
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from datetime import datetime
 from urllib.parse import quote
 
 import aiodocker
+import aiohttp
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from app.services import downloads, fsbrowse, fswrite, helper, hostenv, volumecopy, volumexfer
+from app.services import busy, downloads, fsbrowse, fswrite, helper, hostenv, volumecopy, volumexfer
 from app.services.containers import PROJECT_LABEL
 from app.services.docker_client import get_docker, query_json
 from app.services.engine_client import close_engine, open_engine
@@ -40,7 +41,7 @@ async def _usage() -> dict[str, list[dict]]:
                 usage.setdefault(m["Name"], []).append(
                     {
                         "id": c["Id"],
-                        "name": (c.get("Names") or ["/"])[0].lstrip("/"),
+                        "name": hostenv.own_name(c),
                         "state": c.get("State"),
                         "project": labels.get(PROJECT_LABEL),
                         "destination": m.get("Destination"),
@@ -118,23 +119,30 @@ async def prune_unused(all: bool = True, extension: bool = False) -> dict:
         filters = json.dumps({"all": ["true"]}) if all else None
         res = await query_json("volumes/prune", method="POST", params={"filters": filters} if filters else None)
         invalidate_sizes()
-        return {"deleted": res.get("VolumesDeleted") or [], "spaceReclaimed": res.get("SpaceReclaimed", 0)}
+        return {"deleted": res.get("VolumesDeleted") or [], "kept": [], "spaceReclaimed": res.get("SpaceReclaimed", 0)}
     # The engine's prune can't exclude several projects (its `label!` filters are OR-ed, so each
     # extension's volumes pass the other's filter): delete the rest one by one.
     keep = {v["name"] for v in protected}
     sizes = await volume_sizes()
-    deleted, reclaimed = [], 0
+    deleted, kept, reclaimed = [], [], 0
     for v in volumes:
         if v["name"] in keep or v["inUse"] or not (all or v["anonymous"]):
             continue
         try:
+            busy.check_volume(engines.active_id, v["name"])
+        except busy.Busy:
+            kept.append(v["name"])
+            continue  # a copy's or restore's new volume, not mounted yet
+        try:
             await query_json(f"volumes/{v['name']}", method="DELETE")
-        except aiodocker.DockerError:
-            continue  # taken into use meanwhile
+        except aiodocker.DockerError as e:
+            if e.status != 404:  # taken into use meanwhile, or its driver can't
+                kept.append(v["name"])
+            continue
         deleted.append(v["name"])
         reclaimed += max(sizes.get(v["name"], 0), 0)
     invalidate_sizes()
-    return {"deleted": deleted, "spaceReclaimed": reclaimed}
+    return {"deleted": deleted, "kept": kept, "spaceReclaimed": reclaimed}
 
 
 @router.post("/prune")
@@ -187,10 +195,11 @@ async def copy_cancel(jid: str):
 
 
 @router.post("/restore")
-async def restore_volume(request: Request, volume: str, create: bool = False, replace: bool = False, stop: bool = False):
+async def restore_volume(request: Request, volume: str, create: bool = False, replace: bool = False, stop: bool = False, ref: str = ""):
     """A .tar or .tar.gz (raw body, straight to the TCP port) unpacked into a new volume (`create`) or an
     existing one; one with data in it only with `replace` (else 409 needsReplace), and its data goes only once
-    the whole backup is unpacked."""
+    the whole backup is unpacked. How it ended goes to the notification center too (`ref`: the dialog's own mark, with
+    which it says that its user saw it), unless it was refused before it began or cancelled."""
     if not (request.headers.get("content-length") or "").isdigit():
         raise HTTPException(411, "Content-Length is required")
     engine_id = engines.active_id
@@ -200,44 +209,85 @@ async def restore_volume(request: Request, volume: str, create: bool = False, re
         raise  # main.py: 409 needsCredentials
     except EngineError as e:
         raise HTTPException(409, str(e))
-    created = False
+    created = began = cut = False
+    token = failure = None
+    progress = {"bytes": 0}
+
+    async def arriving():
+        nonlocal cut
+        try:
+            async for chunk in request.stream():
+                yield chunk
+        except Exception:
+            cut = True  # cancelled in the dialog, or its window is gone
+            raise
+
+    holds = ExitStack()  # until everything is tidied up
     try:
+        holds.enter_context(busy.volumes(engine_id, volume, "replaced", "a restore"))
+        await volumexfer.first_use(docker, engine_id, volume)
         existing = await volumexfer.inspect(docker, volume)
         if create:
             volumexfer.check_target_name(volume)
             if existing is not None:
                 raise XferError(f"A volume named {volume} already exists", 409, exists=True)
+            token = volumexfer.filling(engine_id, volume)
             created = True  # first: a create cut short may still have made it
             await volumexfer.create_volume(docker, volume)
         elif existing is None:
             raise XferError(f"No volume named {volume}", 404)
         elif volumexfer.protected(volume, existing.get("Labels")):
             raise XferError(f"{volume} belongs to Pierside, an extension or Kubernetes and can't be restored into", 403)
-        ids = [u["id"] for u in await volumexfer.running_users(docker, volume)] if stop else []
-        progress = {"bytes": 0}
-        async with volumexfer.stopped(docker, ids, engine_id), volumexfer.helper(docker, volume, True) as cid:
+        users = [u["id"] for u in await volumexfer.running_users(docker, volume, engine_id)]
+        async with volumexfer.stopped(docker, users if stop else [], engine_id, f"a restore of its volume {volume}"), volumexfer.helper(docker, volume, True) as cid:
             if not created and not replace and not await volumexfer.is_empty(docker, cid):
                 raise XferError(f"{volume} has data in it", 409, needsReplace=True)
             root = volumexfer.RootEntry()
-            chunks = volumexfer.counted(root.watch(volumexfer.whole_archive(volumexfer.gunzip_if_needed(request.stream()))), progress)
+            began = True
+            chunks = volumexfer.counted(root.watch(volumexfer.whole_archive(volumexfer.gunzip_if_needed(arriving()))), progress)
             if created:
                 await volumexfer.write_tar(docker, cid, chunks)
                 await volumexfer.set_root(docker, cid, root)
             else:  # an empty one too: a failure leaves nothing in it
-                await volumexfer.replace_contents(docker, cid, chunks, root)
+                await volumexfer.replace_contents(docker, cid, chunks, root, before_swap=volumexfer.still_unused(docker, volume, cid, [] if stop else users), engine=engine_id, volume=volume)
         created = False  # complete: kept
         invalidate_sizes()
+        _restored(engine_id, volume, ref, None)
         return {"volume": volume, "bytes": progress["bytes"]}
     except XferError as e:
+        failure = str(e)
         raise _xfer_error(e)
     except fsbrowse.FsError as e:
+        failure = str(e)
         raise _fs_error(e)
     except aiodocker.DockerError as e:
-        raise HTTPException(e.status if 400 <= e.status < 600 else 502, volumexfer.docker_message(e))
+        failure = volumexfer.docker_message(e)
+        raise HTTPException(e.status if 400 <= e.status < 600 else 502, failure)
+    except (OSError, TimeoutError, aiohttp.ClientError) as e:
+        failure = str(e) or type(e).__name__
+        raise
     finally:
-        if created:
-            await asyncio.shield(volumexfer.remove_volume(docker, volume))
-        await asyncio.shield(close_engine(docker, tunnel))
+        if failure and began and not cut:
+            _restored(engine_id, volume, ref, failure)
+
+        async def close() -> None:
+            try:
+                over = not created or await volumexfer.remove_volume(docker, volume)
+                if token:
+                    volumexfer.filled(token, over)
+                await close_engine(docker, tunnel)
+            finally:
+                holds.close()
+
+        await volumexfer.through(close())
+
+
+def _restored(engine_id: str, volume: str, ref: str, failure: str | None) -> None:
+    notifications.add(
+        "job", "error" if failure else "success", "Restore failed" if failure else "Volume restored",
+        f"{volume}: {failure}" if failure else f"The backup was restored into {volume}.",
+        engine_id=engine_id, link={"route": ["volumes", volume] if not failure else ["volumes"], "engineId": engine_id, "name": volume}, ref=f"volumerestore:{ref}" if ref else None,
+    )
 
 
 @router.get("/{name}")
@@ -254,7 +304,7 @@ async def transfer_info(name: str, empty: bool = False):
     v = await volumexfer.inspect(docker, name)
     if v is None:
         raise HTTPException(404, f"No volume named {name}")
-    out: dict = {"protected": volumexfer.protected(name, v.get("Labels")), "running": await volumexfer.running_users(docker, name)}
+    out: dict = {"protected": volumexfer.protected(name, v.get("Labels")), "running": await volumexfer.running_users(docker, name, engines.active_id)}
     if empty and not out["protected"]:
         try:
             out["empty"] = await volumexfer.is_empty(docker, await helper.helper_for(name))  # the browser's read-only helper
@@ -274,22 +324,48 @@ async def backup_link(name: str, body: BackupLink):
     streams: loaded in a hidden frame, so it carries no session token. Checked now, so that a volume that
     can't be backed up is an error here and not a file with an error in it."""
     docker = get_docker()
+    busy.check_volume(engines.active_id, name, change=True)
     try:
         await volumexfer.source(docker, name)
         if body.stop:
             await volumexfer.check_stoppable(docker, [u["id"] for u in await volumexfer.running_users(docker, name)])
     except XferError as e:
         raise _xfer_error(e)
-    ticket = downloads.issue("volume-backup", name=name, gzip=body.gzip, stop=body.stop, engine=engines.active_id)
-    return {"path": f"/downloads/{ticket}"}
+    ticket, state = downloads.issue("volume-backup", name=name, gzip=body.gzip, stop=body.stop, engine=engines.active_id)
+    return {"path": f"/downloads/{ticket}", "id": state}
+
+
+def _backup_failed(name: str, engine_id: str, why: str, state: downloads.Download | None) -> None:
+    if state:
+        state.to("failed", why)
+    notifications.add("job", "error", "Volume backup failed", f"{name}: {why}", engine_id=engine_id, link={"route": ["volumes"], "engineId": engine_id})
+
+
+async def linked_backup(state: downloads.Download, name: str, gzip: bool, stop: bool, engine: str):
+    """The backup for a link: what fails before the answer starts is shown nowhere by the hidden frame,
+    so it goes into the download's state and the notification center."""
+    try:
+        return await _backup(name, gzip, stop, engine, state)
+    except Exception as e:
+        why = e.detail if isinstance(e, HTTPException) else volumexfer.docker_message(e) if isinstance(e, aiodocker.DockerError) else str(e) or type(e).__name__
+        if isinstance(why, dict):
+            why = why.get("message") or str(why)
+        _backup_failed(name, engine, f"{str(why).rstrip('.')}. Nothing was saved.", state)
+        raise
+    except BaseException:
+        state.to("failed", "It was broken off before it started.")
+        raise
 
 
 @router.get("/{name}/backup")
 async def backup_volume(name: str, gzip: bool = True, stop: bool = False, engine: str | None = None):
     """The volume's contents as a .tar.gz (or .tar), streamed (straight from the TCP port: the browser saves
     it as it comes). With `stop` the running containers using it are stopped until the stream ends.
-    `engine`: the one a backup link was issued for (else the active one)."""
-    engine_id = engine or engines.active_id
+    `engine`: the one to read it from (else the active one)."""
+    return await _backup(name, gzip, stop, engine or engines.active_id)
+
+
+async def _backup(name: str, gzip: bool, stop: bool, engine_id: str, state: downloads.Download | None = None):
     try:
         docker, tunnel = await open_engine(engine_id, f"backup-{secrets.token_hex(4)}")
     except NeedsSignIn:
@@ -298,11 +374,14 @@ async def backup_volume(name: str, gzip: bool = True, stop: bool = False, engine
         raise HTTPException(409, str(e))
     stack = AsyncExitStack()
     try:
+        stack.enter_context(busy.volumes(engine_id, name, "read", "a backup"))
+        await volumexfer.first_use(docker, engine_id, name)
         await volumexfer.source(docker, name)
-        ids = [u["id"] for u in await volumexfer.running_users(docker, name)] if stop else []
+        ids = [u["id"] for u in await volumexfer.running_users(docker, name, engine_id)] if stop else []
         # Before the answer starts: a failure here is still an HTTP error, not a cut-off file.
-        await stack.enter_async_context(volumexfer.stopped(docker, ids, engine_id))
+        await stack.enter_async_context(volumexfer.stopped(docker, ids, engine_id, f"a backup of its volume {name}"))
         cid = await stack.enter_async_context(volumexfer.helper(docker, name, False))
+        chunks = await stack.enter_async_context(volumexfer.reading(docker, cid))
     except BaseException as e:
         await asyncio.shield(_end_backup(stack, docker, tunnel))
         if isinstance(e, XferError):
@@ -313,12 +392,19 @@ async def backup_volume(name: str, gzip: bool = True, stop: bool = False, engine
 
     async def body():
         try:
-            chunks = volumexfer.read_tar(docker, cid)
             async for chunk in volumexfer.gzip(chunks) if gzip else chunks:
+                if state:
+                    state.to("started")
                 yield chunk
+            if state:
+                state.to("done")
         except Exception as e:  # the answer has begun: the download breaks off, and this says why
             why = volumexfer.docker_message(e) if isinstance(e, aiodocker.DockerError) else str(e) or type(e).__name__
-            notifications.add("job", "error", "Volume backup failed", f"{name}: {why} The downloaded file isn't complete; don't keep it as a backup.", engine_id=engine_id, link={"route": ["volumes"], "engineId": engine_id})
+            _backup_failed(name, engine_id, f"{why} The downloaded file isn't complete; don't keep it as a backup.", state)
+            raise
+        except BaseException:  # cancelled in the browser, or Pierside ends
+            if state:
+                state.to("failed", "The download was broken off, so the file isn't complete.")
             raise
         finally:  # also when the download is cancelled: the helper goes, the containers start again
             await asyncio.shield(asyncio.ensure_future(_end_backup(stack, docker, tunnel)))
@@ -340,6 +426,7 @@ async def _end_backup(stack: AsyncExitStack, docker, tunnel) -> None:
 
 @router.delete("/{name}")
 async def delete_volume(name: str, force: bool = False):
+    busy.check_volume(engines.active_id, name)
     await helper.release_volume(name)
     await query_json(f"volumes/{name}", method="DELETE", params={"force": str(force).lower()})
     return {"ok": True}
@@ -353,7 +440,7 @@ def _fs_error(e: fsbrowse.FsError) -> HTTPException:
 async def list_files(name: str, path: str = "/"):
     try:
         async with helper.using(name) as cid:
-            return await fsbrowse.list_dir(cid, helper.MOUNT, path)
+            return await fsbrowse.list_dir(cid, helper.MOUNT, path, names=fsbrowse.numbers_only)
     except fsbrowse.FsError as e:
         raise _fs_error(e)
 
@@ -363,7 +450,7 @@ async def search_files(name: str, path: str, q: str):
     """Files and folders below `path` whose name contains `q`."""
     try:
         async with helper.using(name) as cid:
-            return await fsbrowse.search_names(cid, helper.MOUNT, path, q)
+            return await fsbrowse.search_names(cid, helper.MOUNT, path, q, names=fsbrowse.numbers_only)
     except fsbrowse.FsError as e:
         raise _fs_error(e)
 
@@ -380,7 +467,14 @@ async def preview_file(name: str, path: str):
 # ---- changing the contents (a separate, writable helper; browsing stays read-only) ------------------
 
 
+def _changing(name: str):
+    """The writable helper, for one change. Not while the volume is being replaced: the change would go with the old contents."""
+    busy.check_volume(engines.active_id, name, change=True)
+    return helper.using(name, writable=True)
+
+
 async def _writable(name: str) -> str:
+    busy.check_volume(engines.active_id, name, change=True)
     return await helper.helper_for(name, writable=True)
 
 
@@ -409,7 +503,7 @@ class SaveFile(BaseModel):
 @router.put("/{name}/file")
 async def save_file(name: str, body: SaveFile):
     try:
-        async with helper.using(name, writable=True) as cid:
+        async with _changing(name) as cid:
             owner = await fswrite.owner_of(cid, posixpath.dirname(body.path) or "/", helper.MOUNT)
             return await fswrite.save_text(cid, body.path, body.content, root=helper.MOUNT, owner=owner, version=body.version)
     except fsbrowse.FsError as e:
@@ -423,7 +517,7 @@ class PathBody(BaseModel):
 @router.post("/{name}/mkdir")
 async def make_dir(name: str, body: PathBody):
     try:
-        async with helper.using(name, writable=True) as cid:
+        async with _changing(name) as cid:
             owner = await fswrite.owner_of(cid, posixpath.dirname(body.path) or "/", helper.MOUNT)
             return await fswrite.make_dir(cid, body.path, root=helper.MOUNT, owner=owner)
     except fsbrowse.FsError as e:
@@ -433,7 +527,7 @@ async def make_dir(name: str, body: PathBody):
 @router.post("/{name}/delete")
 async def delete_path(name: str, body: PathBody):
     try:
-        async with helper.using(name, writable=True) as cid:
+        async with _changing(name) as cid:
             return await fswrite.delete(cid, body.path, root=helper.MOUNT)
     except fsbrowse.FsError as e:
         raise _fs_error(e)
@@ -448,7 +542,7 @@ class Chmod(BaseModel):
 @router.post("/{name}/chmod")
 async def chmod_path(name: str, body: Chmod):
     try:
-        async with helper.using(name, writable=True) as cid:
+        async with _changing(name) as cid:
             return await fswrite.chmod(cid, body.path, body.mode, body.recursive, root=helper.MOUNT)
     except fsbrowse.FsError as e:
         raise _fs_error(e)

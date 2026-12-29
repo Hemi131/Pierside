@@ -15,17 +15,17 @@ import os
 import secrets
 import time
 
-from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.config import WS_TOKEN, public_port
-from app.services import hostenv
+from app.services import hostenv, selfport
 from app.services.engines import DATA_DIR
 from app.services.store import read_json, write_json
 
 router = APIRouter(prefix="/standalone", tags=["standalone"])
 
 TICKET_TTL_S = 60
+MAX_REDEEM_BYTES = 1024
 _tickets: dict[str, float] = {}  # ticket -> expiry (monotonic)
 
 
@@ -51,12 +51,18 @@ async def create_ticket():
 async def proof(nonce: str = Query(pattern=r"^[0-9a-f]{32,128}$")):
     """That this is the backend that has the session token, asked by the app and the window before they send
     it (backend.rs `identify`, ui/src/host/proof.ts): another program can be on the port. No token needed
-    (security.py)."""
-    return {"proof": hmac.new(WS_TOKEN.encode(), f"pierside-proof:{nonce}".encode(), hashlib.sha256).hexdigest()}
+    (security.py). `portProof` names the port this backend is published on, by its own knowledge and never by
+    the request: a program on an old port that passes the question on gets the answer for another port.
+    `proof` is for the clients of 2.8.0, which know no other."""
+    if not public_port():
+        await selfport.discover_public_port()
+    if not public_port():
+        raise HTTPException(503, "Pierside doesn't know the port it is published on yet.")
 
+    def tag(what: str) -> str:
+        return hmac.new(WS_TOKEN.encode(), f"pierside-proof:{what}".encode(), hashlib.sha256).hexdigest()
 
-class Redeem(BaseModel):
-    ticket: str
+    return {"proof": tag(nonce), "portProof": tag(f"{public_port()}:{nonce}")}
 
 
 # ---- the separate window's view settings ------------------------------------------------------
@@ -77,7 +83,8 @@ async def get_prefs():
 
 @router.put("/prefs")
 async def put_prefs(prefs: dict):
-    data = json.dumps(prefs)
+    """The settings a window changed; the others stay, since another window may have changed those."""
+    data = json.dumps({**read_json(PREFS_FILE, dict, {}), **prefs})
     if len(data) > MAX_PREFS_BYTES:
         raise HTTPException(413, "Too many settings")
     write_json(PREFS_FILE, data)  # already serialised (its size was checked)
@@ -85,10 +92,20 @@ async def put_prefs(prefs: dict):
 
 
 @router.post("/redeem")
-async def redeem_ticket(body: Redeem):
-    """Exchange a one-time ticket for the session token (allowed without a token, see security.py)."""
+async def redeem_ticket(request: Request):
+    """Exchange a one-time ticket for the session token (allowed without a token on the tcp door, see
+    security.py). Read by hand, as anyone who reaches that door can send a body of any size."""
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_REDEEM_BYTES:
+            raise HTTPException(413, "That isn't a ticket")
+    try:
+        ticket = json.loads(body)["ticket"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise HTTPException(400, "That isn't a ticket") from None
     _prune()
-    exp = _tickets.pop(body.ticket, None)
+    exp = _tickets.pop(ticket, None) if isinstance(ticket, str) else None
     if exp is None:
         raise HTTPException(403, f"This link has expired or was already used. Open the window again from {hostenv.phrase('openFrom')}.")
     return {"token": WS_TOKEN, "port": public_port()}

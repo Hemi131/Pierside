@@ -50,6 +50,16 @@ function Get-Sidecar {
     } finally { docker rm $id | Out-Null }
 }
 
+# The `pierside` command for terminals (app/src-tauri/cli), which the Windows installer carries as
+# bin\pierside.exe (tauri.windows.conf.json). Before the app: Tauri wants the file there.
+function Build-Command {
+    New-Item -ItemType Directory -Force app/src-tauri/binaries | Out-Null
+    $env:PIERSIDE_COMMAND_VERSION = $Version
+    try { Invoke-Checked cargo @("build", "--release", "--manifest-path", "app/src-tauri/cli/Cargo.toml", "--bin", "pierside") }
+    finally { Remove-Item Env:PIERSIDE_COMMAND_VERSION -ErrorAction SilentlyContinue }
+    Copy-Item app/src-tauri/target/release/pierside.exe app/src-tauri/binaries/pierside.exe
+}
+
 function Build {
     $buildArgs = @("build", "-t", $Ref)
     if ($Version) { $buildArgs += @("--build-arg", "VERSION=$Version") }
@@ -122,7 +132,7 @@ function Test-All {
     # or changed.
     function Get-SuiteArgs([string]$s) {
         $a = @("run", "--rm", "--entrypoint", "python", "-v", "${root}\backend\app:/src/app:ro", "-v", "${root}\backend\app:/src/backend/app:ro",
-            "-v", "${root}\dev\tests:/t:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock", "--tmpfs", "/data", "-w", "/src")
+            "-v", "${root}\dev\tests:/t:ro", "-v", "${root}\backend\pyproject.toml:/pyproject.toml:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock", "--tmpfs", "/data", "-w", "/src")
         if ($Full) { $a += @("-e", "PIERSIDE_TEST_FULL=1") }
         $a + @($testRef, "/t/$s")
     }
@@ -222,6 +232,7 @@ switch ($Target) {
         Get-Sidecar
         Invoke-Checked python @("app/licenses.py", "prepare")
         Use-Cargo
+        Build-Command
         if (-not (Test-Path app/node_modules)) { Invoke-Checked npm @("--prefix", "app", "install", "--no-audit", "--no-fund") }
         $env:PIERSIDE_IMAGE = $Ref
         # Pierside's own engine from engine-rootfs, when built (a development build has no download of its own).
@@ -238,6 +249,7 @@ switch ($Target) {
         # The licence texts bundled with the app (bundle.resources); CI runs it with --strict.
         Invoke-Checked python @("app/licenses.py", "prepare")
         Use-Cargo
+        Build-Command
         if (-not (Test-Path app/node_modules)) { Invoke-Checked npm @("--prefix", "app", "install", "--no-audit", "--no-fund") }
         Invoke-Checked npm (@("--prefix", "app", "run", "tauri", "build", "--", "--bundles", "nsis") + (Get-AppConfigArgs))
         Write-Host "Installer: app/src-tauri/target/release/bundle/nsis"

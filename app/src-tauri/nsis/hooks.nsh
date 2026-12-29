@@ -4,6 +4,11 @@
 ; leaving WSL with a distro whose disk is gone), else only when the user says so; default: keep it
 ; for a later installation.
 !macro NSIS_HOOK_PREUNINSTALL
+  ; First of all, as Cancel there ends the uninstaller: nothing may be gone by then. (The template asks too, after this
+  ; hook.) A running app would also put the PATH entry and the docker context back.
+  ${If} $UpdateMode <> 1
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ${EndIf}
   ; The docker CLI Pierside downloaded for terminals (cli_download.rs), its PATH entry and plugin folder
   ; in ~/.docker/config.json, and the docker context "pierside": the app itself takes them back (the
   ; PATH can be longer than NSIS strings). Never on an update.
@@ -40,4 +45,12 @@
       ${EndIf}
     ${EndIf}
   ${EndIf}
+!macroend
+
+; The `pierside` command (bin\pierside.exe) on the user's PATH, also on an update: 2.8.0 and older had
+; none. The app does it (once per folder: who takes it out keeps it out), as above: the PATH can be
+; longer than NSIS strings.
+!macro NSIS_HOOK_POSTINSTALL
+  nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --install-command'
+  Pop $R9
 !macroend

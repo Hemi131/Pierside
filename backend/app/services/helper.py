@@ -24,8 +24,9 @@ from urllib.parse import quote
 
 import aiodocker
 
+from app.services import docker_client
 from app.services.docker_client import get_docker, query_json
-from app.services.engines import DATA_DIR
+from app.services.engines import DATA_DIR, engines
 from app.services.store import keep_unreadable, write_json
 
 log = logging.getLogger("pierside.helper")
@@ -33,6 +34,7 @@ log = logging.getLogger("pierside.helper")
 HELPER_IMAGE = "alpine:3.20"
 HELPER_LABEL = "com.pierside.helper"
 OWNER_LABEL = f"{HELPER_LABEL}.owner"  # the install that made the helper (install_id)
+RUN_LABEL = f"{HELPER_LABEL}.run"  # and its stay on that engine (`stale_helpers`)
 INSTALL_FILE = os.path.join(DATA_DIR, "install.json")  # /data is per install (each has its own volume)
 HELPER_IDLE_S = 60
 MOUNT = "/v"
@@ -44,6 +46,7 @@ _reaper: asyncio.Task | None = None
 # container id -> what holds it. The reapers (here and in hostfs.py) leave them alone meanwhile.
 _leases: dict[str, list[str]] = {}
 _install_id: str | None = None
+_run = secrets.token_hex(4)  # new for every start of the backend and every engine switch
 
 
 def install_id() -> str:
@@ -77,13 +80,18 @@ def _new_install_id() -> str:
 
 def helper_labels(**extra: str) -> dict:
     """The labels of a helper that clean-up may remove: helper, owner (this install), and `extra`."""
-    return {HELPER_LABEL: "true", OWNER_LABEL: install_id(), **extra}
+    return {HELPER_LABEL: "true", OWNER_LABEL: install_id(), RUN_LABEL: _run, **extra}
 
 
 def _ours(labels: dict | None) -> bool:
     """Whether clean-up may remove a helper: this install's, or one made before helpers had an owner."""
     owner = (labels or {}).get(OWNER_LABEL)
     return owner is None or owner == install_id()
+
+
+def from_before(labels: dict | None) -> bool:
+    """Whether something with an owner label was made before this backend started or last switched engines."""
+    return (labels or {}).get(RUN_LABEL) != _run
 
 
 def busy(cid: str, kind: str | None = None) -> bool:
@@ -210,13 +218,79 @@ async def using(volume: str, writable: bool = False):
         yield cid
 
 
-async def _remove(cid: str) -> None:
+# ---- removing -----------------------------------------------------------------------------------------
+# A server can be out of reach just when a helper is to go. Forgotten then, it would hold its volume or
+# folder until it ends by itself, so what couldn't be removed is tried again as long as its engine is the
+# active one (after a switch back: `stale_helpers`).
+
+Step = tuple[str, dict]  # one deletion: API path, parameters
+REMOVE_S = 30  # one deletion; a server that doesn't answer must not hold up what waits for it
+RETRY_S = (10, 20, 40, 60)
+_left: dict[str, tuple[str, list[Step]]] = {}  # helper -> (its engine, what is still to delete)
+_retrying: asyncio.Task | None = None
+
+
+async def _delete(docker: aiodocker.Docker, steps: list[Step]) -> list[Step]:
+    """Delete one after another; what is left from the first that failed on. Gone, or already going: done."""
+    for i, (path, params) in enumerate(steps):
+        try:
+            async with asyncio.timeout(REMOVE_S):
+                await docker._query_json(path, method="DELETE", params=params)
+        except aiodocker.DockerError as e:
+            if e.status not in (404, 409):
+                log.warning("can't delete %s (yet): %s", path, e)
+                return steps[i:]
+        except Exception as e:  # not reachable
+            log.warning("can't delete %s (yet): %s", path, str(e) or type(e).__name__)
+            return steps[i:]
+    return []
+
+
+async def discard(docker: aiodocker.Docker, cid: str, steps: list[Step] | None = None) -> None:
+    """Remove helper `cid` (`steps`: with what else belongs to it), later if it can't be done now."""
     _renewed.pop(cid, None)
-    try:
-        await query_json(f"containers/{cid}", method="DELETE", params={"force": "true"})
-    except aiodocker.DockerError as e:
-        if e.status not in (404, 409):
-            log.warning("failed to remove helper %s: %s", cid[:12], e)
+    steps = [(f"containers/{cid}", {"force": "true"})] if steps is None else steps
+    engine, active = engines.active_id, docker is docker_client._docker
+    left = await _delete(docker, steps)
+    if left and active:
+        _keep_trying(cid, engine, left)
+
+
+async def _remove(cid: str) -> None:
+    await discard(get_docker(), cid)
+
+
+def remove_when_idle(cid: str) -> None:
+    """Remove a helper on the active engine as soon as nothing uses it any more."""
+    _keep_trying(cid, engines.active_id, [(f"containers/{cid}", {"force": "true"})])
+
+
+def _keep_trying(cid: str, engine: str, steps: list[Step]) -> None:
+    global _retrying
+    _left[cid] = (engine, steps)
+    if _retrying is None or _retrying.done():
+        _retrying = asyncio.create_task(_try_again(), name="helper-leftovers")
+
+
+async def _try_again() -> None:
+    tries = 0
+    while _left:
+        await asyncio.sleep(RETRY_S[min(tries, len(RETRY_S) - 1)])
+        tries += 1
+
+        async def one(cid: str, engine: str, steps: list[Step]) -> None:
+            nonlocal tries
+            if engine != engines.active_id:
+                _left.pop(cid, None)
+            elif busy(cid):
+                await renew(get_docker(), cid)
+                tries = 0
+            elif left := await _delete(get_docker(), steps):
+                _left[cid] = (engine, left)
+            else:
+                _left.pop(cid, None)
+
+        await asyncio.gather(*(one(cid, *entry) for cid, entry in list(_left.items())), return_exceptions=True)
 
 
 def _start_reaper() -> None:
@@ -243,15 +317,18 @@ def forget_helpers() -> None:
     helpers of the Files tab, with the containers routed to them)."""
     from app.services import debughelper, snapshot
 
+    global _run
+    _run = secrets.token_hex(4)
     _helpers.clear()
     debughelper.forget()
     snapshot.forget()
 
 
-async def stale_helpers() -> list[str]:
-    """The ids of every helper container of this install (and unlabelled old ones) on the active engine."""
+async def stale_helpers(before: bool = False) -> list[str]:
+    """The ids of every helper container of this install (and unlabelled old ones) on the active engine.
+    `before`: only those from before this backend started or came to this engine."""
     found = await query_json("containers/json", params={"all": "1", "filters": f'{{"label":["{HELPER_LABEL}=true"]}}'})
-    return [c["Id"] for c in found if _ours(c.get("Labels"))]
+    return [c["Id"] for c in found if _ours(c.get("Labels")) and (not before or from_before(c.get("Labels")))]
 
 
 async def remove_all_helpers(only: list[str] | None = None) -> None:
@@ -282,8 +359,13 @@ async def remove_idle_volume_helpers() -> None:
 
 
 async def release_volume(volume: str) -> None:
-    """Drop the helpers for a volume (e.g. before deleting the volume)."""
-    for writable in (False, True):
-        entry = _helpers.pop((volume, writable), None)
-        if entry:
-            await _remove(entry[0])
+    """Drop the helpers for a volume (e.g. before deleting the volume): the known ones, and by their label
+    any that was forgotten."""
+    ids = {entry[0] for writable in (False, True) if (entry := _helpers.pop((volume, writable), None))}
+    try:
+        async with asyncio.timeout(10):
+            found = await query_json("containers/json", params={"all": "1", "filters": json.dumps({"label": [f"{HELPER_LABEL}=true", f"{HELPER_LABEL}.volume={volume}"]})})
+        ids.update(c["Id"] for c in found if _ours(c.get("Labels")))
+    except (aiodocker.DockerError, OSError, asyncio.TimeoutError) as e:
+        log.debug("can't look for helpers of volume %s: %s", volume, e)  # Docker says if one still holds it
+    await asyncio.gather(*(_remove(cid) for cid in ids))

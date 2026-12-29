@@ -64,10 +64,10 @@ export type Shell = "sh" | "powershell";
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
-/** For bash, zsh, …: 'single quotes', where nothing is special; control characters as $'\\033'. */
+/** For bash, zsh, …: 'single quotes', where nothing is special; control characters as $'\\033' (a tab too: an interactive shell completes file names on it). */
 function forSh(a: string): string {
   if (/^[\w@%+=:,./-]+$/.test(a)) return a;
-  if (!CONTROL.test(a.replace(/[\n\t]/g, ""))) return `'${a.replace(/'/g, `'\\''`)}'`;
+  if (!CONTROL.test(a.replace(/\n/g, ""))) return `'${a.replace(/'/g, `'\\''`)}'`;
   const bytes = (c: string) => [...new TextEncoder().encode(c)].map((b) => `\\${b.toString(8).padStart(3, "0")}`).join("");
   return `$'${[...a].map((c) => (c === "\\" || c === "'" ? `\\${c}` : CONTROL.test(c) ? bytes(c) : c)).join("")}'`;
 }

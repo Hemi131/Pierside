@@ -32,7 +32,7 @@ import re
 import aiodocker
 
 from app.services import hostenv
-from app.services.recreate import KEEP_SUFFIX, SPECIAL_NETWORK_MODES, SWARM_TASK_LABEL, Replaced, anonymous_volumes, generation, replace, sharers, sourceless  # noqa: F401
+from app.services.recreate import KEEP_SUFFIX, SPECIAL_NETWORK_MODES, SWARM_TASK_LABEL, Replaced, anonymous_volumes, generation, own_entrypoint, replace, sharers, sourceless  # noqa: F401
 
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]+$")
 NAME_RULE = "A name starts with a letter or digit and has at least 2 characters: letters, digits, _ . -"
@@ -66,6 +66,7 @@ class EditError(Exception):
         self.status = status
 
 
+PORT_RANGE = re.compile(r"(\d{1,5})-(\d{1,5})")
 PROPAGATION = {"private", "rprivate", "shared", "rshared", "slave", "rslave"}
 
 
@@ -155,7 +156,7 @@ def settings_of(info: dict, image: dict | None, tag: dict | None = None) -> dict
         env.append({"key": k, "value": v, "fromImage": e in image_env})
     labels = [{"key": k, "value": v, "fromImage": image_labels.get(k) == v} for k, v in sorted((config.get("Labels") or {}).items())]
     entrypoint = config.get("Entrypoint") or None
-    if image:  # [] = none, though the image has one (--entrypoint "")
+    if image and not own_entrypoint(config, img):  # [] = none, though the image has one (--entrypoint "")
         entrypoint = _image_value(entrypoint or [], img.get("Entrypoint") or [])
     if entrypoint is None:
         cmd = _image_value(config.get("Cmd"), img.get("Cmd")) if image else config.get("Cmd")
@@ -280,15 +281,20 @@ def check_wanted(wanted: dict) -> None:
     for p in wanted.get("ports") or []:
         c = str(p.get("container", "")).strip()
         if not c:
+            if str(p.get("host") or "").strip():
+                raise EditError(400, f"Give a container port for host port {str(p['host']).strip()}.")
             continue
         n, _, proto = c.partition("/")
         if not n.isdigit() or proto not in ("", "tcp", "udp", "sctp"):
             raise EditError(400, f"Container port {c!r}: a number, optionally with /tcp, /udp or /sctp.")
         h = str(p.get("host") or "").strip()
-        if h and (not h.isdigit() or not 0 <= int(h) <= 65535):
-            raise EditError(400, f"Host port {h!r}: a number up to 65535 (0 or empty for a random one).")
+        span = PORT_RANGE.fullmatch(h)  # -p 8000-8010:80: Docker takes a free one of them
+        if h and not (0 < int(span[1]) < int(span[2]) <= 65535 if span else h.isdecimal() and int(h) <= 65535):
+            raise EditError(400, f"Host port {h!r}: a number up to 65535 (0 or empty for a random one), or a range like 8000-8010.")
     for v in wanted.get("volumes") or []:
         t = (v.get("target") or "").strip()
+        if not t and ((v.get("source") or "").strip() or v.get("ref")):  # left out silently, the container would run without it
+            raise EditError(400, f"Give a container path for {(v.get('source') or '').strip() or 'the volume'}.")
         if t and not t.startswith("/"):
             raise EditError(400, f"Container path {t!r} must start with /.")
         if t and not (v.get("source") or "").strip() and v.get("kind") not in ("tmpfs", "anonymous"):
@@ -296,6 +302,9 @@ def check_wanted(wanted: dict) -> None:
     for e in wanted.get("env") or []:
         if "=" in (e.get("key") or ""):
             raise EditError(400, f"Variable name {e['key']!r} can't contain '='.")
+    for what, rows in (("variable", wanted.get("env")), ("label", wanted.get("labels"))):
+        if any(not (e.get("key") or "").strip() and e.get("value") for e in rows or []):
+            raise EditError(400, f"A {what} has a value but no name.")
     if wanted.get("entrypoint") == [] and not wanted.get("cmd"):
         raise EditError(400, "Without an entrypoint the container needs a command.")
     if int(wanted.get("memory") or 0) < 0 or float(wanted.get("cpus") or 0) < 0:
@@ -576,10 +585,10 @@ def _done_note(done: list[str]) -> str:
     return f" (already changed: {', '.join(done)})" if done else ""
 
 
-async def apply_recreate(docker: aiodocker.Docker, info: dict, image: dict | None, current: dict, wanted: dict, keep_old: bool, host_path=lambda p: p, on_phase=None, on_created=None, engine: str | None = None) -> Replaced:
+async def apply_recreate(docker: aiodocker.Docker, info: dict, image: dict | None, current: dict, wanted: dict, keep_old: bool, host_path=lambda p: p, on_phase=None, on_created=None, engine: str | None = None, before_start=None) -> Replaced:
     """Replace the container with one built from the edited form (services/recreate.replace)."""
     if (info.get("State") or {}).get("Paused"):
         raise EditError(409, "The container is paused. Resume it first: this change recreates it.")
     args = build(info, image, current, wanted, host_path)
     keep = f"{info['Name'].lstrip('/')}{KEEP_SUFFIX}" if keep_old else None
-    return await replace(docker, info, keep_old=keep, on_phase=on_phase, on_created=on_created, engine=engine, **args)
+    return await replace(docker, info, keep_old=keep, on_phase=on_phase, on_created=on_created, engine=engine, before_start=before_start, **args)

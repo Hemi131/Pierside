@@ -3,7 +3,7 @@
 The **Ports** page lists three things:
 
 - ports Pierside is forwarding,
-- ports that containers publish,
+- ports that containers publish (on an SSH engine, one published only on the server's own `127.0.0.1` can't be opened from here: forward it),
 - ports that containers expose but nobody publishes.
 
 ## Forward a port

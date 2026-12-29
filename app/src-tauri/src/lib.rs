@@ -10,16 +10,24 @@ mod backend;
 mod bridge;
 mod cli_context;
 mod cli_download;
+#[cfg(windows)]
+mod cli_http;
+#[cfg(any(windows, test))]
+mod cli_paths;
 mod cli_pipe;
+mod control;
 mod docker;
 mod engines;
 mod hostbin;
 mod menu;
+mod notices;
 mod own_engine;
 mod sessionend;
 mod settings;
 mod tray;
+mod unsaved;
 mod update;
+mod user_path;
 mod wslconfig;
 mod wsl;
 
@@ -77,8 +85,14 @@ struct Shell {
     quitting: AtomicBool,
     /// Pierside was started again while it was ending: it comes back afterwards.
     reopen: AtomicBool,
-    /// The question what closing does is open.
+    /// A question about closing or quitting is open.
     asking: AtomicBool,
+    /// What the page still has to save or send (`unsaved_work`).
+    unsaved: Mutex<unsaved::Unsaved>,
+    /// The start under way follows a restart of the backend for a broken `docker exec` (backend::after_exec).
+    exec_restarted: AtomicBool,
+    /// The user's terminal set up for the own engine by this start (`pierside start --wait`).
+    terminal: Mutex<control::Setup>,
 }
 
 impl Shell {
@@ -279,7 +293,7 @@ fn launch(app: AppHandle) {
                 title: "WSL isn't available".into(),
                 detail: "Pierside was set to use Docker in a WSL distro, but wsl.exe wasn't found.".into(),
                 hint: Some("Choose another engine.".into()),
-                installed: None, retry: false,
+                installed: None, retry: false, undo: false,
             }),
             None => Err(backend::Problem {
                 title: "The docker CLI wasn't found".into(),
@@ -294,7 +308,7 @@ fn launch(app: AppHandle) {
                     }
                     .into(),
                 ),
-                installed: None, retry: false,
+                installed: None, retry: false, undo: false,
             }),
             // Pierside's own: installed, updated and started here; then like any WSL engine.
             Some(dk) if own_engine::is_own_cli(dk) => own_engine::ensure(
@@ -308,13 +322,18 @@ fn launch(app: AppHandle) {
                 &cancelled,
                 &|| shell.keep_distro(Some(own_engine::DISTRO)),
             )
+            .inspect(|()| {
+                if ending(&app) {
+                    let _ = own_engine::stop(); // it may have come up after `quit` had stopped it
+                }
+            })
             .and_then(|()| backend::ensure(dk, &shell.image, shell.use_installed.swap(false, Ordering::SeqCst), &report, &cancelled)),
             Some(dk) => match wsl::check_docker(dk) {
                 Err(e) => Err(backend::Problem {
                     title: format!("Docker Engine wasn't found in the WSL distro \"{}\"", dk.wsl_distro().unwrap_or_default()),
                     detail: e,
                     hint: Some("Install Docker Engine in the distro (docs.docker.com/engine/install), or choose another engine.".into()),
-                    installed: None, retry: false,
+                    installed: None, retry: false, undo: false,
                 }),
                 Ok(()) => backend::ensure(dk, &shell.image, shell.use_installed.swap(false, Ordering::SeqCst), &report, &cancelled),
             },
@@ -330,7 +349,7 @@ fn launch(app: AppHandle) {
         let opened = result.and_then(|b| {
             shell.port.store(b.port, Ordering::SeqCst);
             backend::ticket(&b)
-                .map_err(|e| backend::Problem { title: "Pierside's backend didn't open a session".into(), detail: e, hint: None, installed: None, retry: false })
+                .map_err(|e| backend::Problem { title: "Pierside's backend didn't open a session".into(), detail: e, hint: None, installed: None, retry: false, undo: false })
                 .map(|url| (b, url))
         });
         // Exec into the backend, checked once the window has opened (see below).
@@ -342,6 +361,12 @@ fn launch(app: AppHandle) {
                 if let Some(dir) = &config {
                     settings::mark_started(dir);
                 }
+                if cli.as_ref().is_some_and(own_engine::is_own_cli) {
+                    own_engine::trial_passed();
+                }
+                let set_up_terminal = cli.as_ref().is_some_and(own_engine::is_own_cli) && cli_context::enabled();
+                // Before Ready: who waits for both must not see an earlier start's.
+                *shell.terminal.lock().unwrap() = if set_up_terminal { control::Setup::Running } else { control::Setup::Unknown };
                 shell.report(&app, Status::Ready);
                 if let (Some(w), Ok(url)) = (app.get_webview_window("main"), url.parse::<Url>()) {
                     timing("navigate");
@@ -354,20 +379,26 @@ fn launch(app: AppHandle) {
                 }
                 // On the own engine: the docker CLI for terminals (when the user has none) and the
                 // `pierside` context, in the background.
-                if cli.as_ref().is_some_and(own_engine::is_own_cli) && cli_context::enabled() {
-                    std::thread::spawn(|| {
-                        let _ = cli_download::ensure(docker::find_own().is_none());
-                        if let Some(dk) = docker::find() {
-                            if let Err(e) = cli_context::ensure(&dk) {
-                                eprintln!("docker context {}: {e}", cli_context::NAME);
-                            }
-                        }
+                if set_up_terminal {
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        let downloaded = cli_download::ensure(docker::find_own().is_none());
+                        let done = match (docker::find(), downloaded) {
+                            (Some(dk), _) => ensure_context(&app, &dk).inspect_err(|e| eprintln!("docker context {}: {e}", cli_context::NAME)),
+                            (None, Err(e)) => Err(e),
+                            (None, Ok(_)) => Err("there is no docker command on this computer".into()),
+                        };
+                        *app.state::<Shell>().terminal.lock().unwrap() = match done {
+                            Ok(()) => control::Setup::Done,
+                            Err(e) => control::Setup::Failed(e),
+                        };
                     });
                 }
             }
             // Cancelled: whoever cancelled starts again.
             Err(_) if cancelled() => {}
-            Err(p) => {
+            Err(mut p) => {
+                p.undo = cli.as_ref().is_some_and(own_engine::is_own_cli) && own_engine::on_trial();
                 shell.report(&app, Status::Failed(p));
                 if offer_list {
                     shell.report(&app, Status::Choose);
@@ -379,9 +410,21 @@ fn launch(app: AppHandle) {
         // WSL distro boot exec can fail until the backend is restarted (backend::exec_broken). Checked
         // here, after `starting` is released, so the reconnect that follows a restart isn't refused.
         if let Some(dk) = check_exec {
-            if backend::exec_works(&dk).is_err() {
-                backend::restart(&dk);
-                reconnect_now(&app);
+            let exec = backend::exec_works(&dk);
+            match backend::after_exec(exec.is_ok(), &shell.exec_restarted) {
+                backend::AfterExec::Fine => {}
+                backend::AfterExec::Restart => {
+                    backend::restart(&dk);
+                    reconnect_now(&app);
+                }
+                backend::AfterExec::Tell => notices::tell(
+                    &app,
+                    "warning",
+                    format!(
+                        "AI access won't work: Docker can't run commands in Pierside's backend, also after restarting it. Everything else works. Restarting the Docker engine may help. Docker said: {}",
+                        exec.err().map(|o| o.problem()).unwrap_or_default()
+                    ),
+                ),
             }
         }
     });
@@ -433,7 +476,7 @@ fn start_installed(app: AppHandle, shell: State<'_, Shell>) {
 async fn contexts(app: AppHandle, on_part: Channel<settings::ContextsPart>) -> Result<(), String> {
     let docker = app.state::<Shell>().docker();
     let first_start = !app.state::<Shell>().picked.load(Ordering::SeqCst)
-        && app.path().app_config_dir().is_ok_and(|d| settings::load(&d).started_once == Some(false));
+        && app.path().app_config_dir().is_ok_and(|d| settings::first_start(&d));
     tauri::async_runtime::spawn_blocking(move || {
         settings::contexts(docker.as_deref(), first_start, &|p| {
             let _ = on_part.send(p);
@@ -507,9 +550,7 @@ async fn install_wsl(app: AppHandle) -> Result<bool, String> {
 /// Remember the engine to use (settings.json) and use it from the next start on.
 fn save_choice(app: &AppHandle, c: docker::Choice) -> Result<(), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let mut s = settings::load(&dir);
-    s.set(&c);
-    settings::save(&dir, &s)?;
+    settings::change(&dir, |s| s.set(&c))?;
     docker::choose(c, app.state::<Shell>().starting.load(Ordering::SeqCst));
     app.state::<Shell>().picked.store(true, Ordering::SeqCst);
     Ok(())
@@ -569,8 +610,35 @@ fn engine_prefix(choice: &docker::Choice, docker_host: bool) -> Vec<String> {
 /// About → Pierside's engine → Settings → Use from your terminal: the context, the pipe, the CLI.
 #[tauri::command]
 async fn cli_context_status(app: AppHandle) -> Result<cli_context::Status, String> {
-    let offered = app.path().app_config_dir().map(|d| settings::load(&d).cli_context_offered).unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || cli_context::status(offered)).await.map_err(|e| e.to_string())
+    let dir = app.path().app_config_dir().ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = dir.as_deref().map(settings::load).unwrap_or_default();
+        let st = cli_context::status(s.cli_context_offered);
+        // Only while it is there: gone, it says nothing about what the user had chosen (`ensure_context`).
+        if let Some(dir) = dir.filter(|_| st.context == "ready" && s.cli_context_current != Some(st.current)) {
+            let _ = settings::change(&dir, |s| s.cli_context_current = Some(st.current));
+        }
+        st
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// `cli_context::ensure`; when the context was gone although it was the terminal's current one (an installer run
+/// by hand uninstalls the version before it, which takes the context away), the one-time prompt comes again.
+fn ensure_context(app: &AppHandle, dk: &std::path::Path) -> Result<(), String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let s = settings::load(&dir);
+    let again = cli_context::found(dk) == Ok(cli_context::Found::Missing)
+        && cli_context::offer_again(s.cli_context_offered, s.cli_context_current, cli_context::current_name().as_deref());
+    cli_context::ensure(dk)?;
+    let current = cli_context::is_current();
+    settings::change(&dir, |s| {
+        s.cli_context_current = Some(current);
+        if again {
+            s.cli_context_offered = false;
+        }
+    })
 }
 
 /// The switch: on makes the context (and serves the pipe while the app runs on the own engine),
@@ -578,9 +646,12 @@ async fn cli_context_status(app: AppHandle) -> Result<cli_context::Status, Strin
 #[tauri::command]
 async fn cli_context_set(app: AppHandle, enabled: bool) -> Result<(), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let mut s = settings::load(&dir);
-    s.cli_context = enabled;
-    settings::save(&dir, &s)?;
+    settings::change(&dir, |s| {
+        s.cli_context = enabled;
+        if !enabled {
+            s.cli_context_current = Some(false); // the user took it away
+        }
+    })?;
     cli_context::set_enabled(enabled);
     let own = own_engine::is_own(&docker::choice());
     if enabled && own {
@@ -592,7 +663,9 @@ async fn cli_context_set(app: AppHandle, enabled: bool) -> Result<(), String> {
         if enabled {
             let _ = cli_download::ensure(own && docker::find_own().is_none());
             let dk = docker::find().ok_or("There is no docker CLI to make the context with yet.")?;
-            cli_context::ensure(&dk)
+            cli_context::ensure(&dk)?;
+            *app.state::<Shell>().terminal.lock().unwrap() = control::Setup::Done;
+            Ok(())
         } else {
             docker::find().map(|dk| cli_context::remove(&dk)).unwrap_or(Ok(()))
         }
@@ -605,9 +678,12 @@ async fn cli_context_set(app: AppHandle, enabled: bool) -> Result<(), String> {
 #[tauri::command]
 async fn cli_context_use(app: AppHandle) -> Result<(), String> {
     cli_context_answered(app.clone())?;
-    tauri::async_runtime::spawn_blocking(|| {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
         let dk = docker::find().ok_or("The docker CLI isn't there yet.")?;
-        cli_context::use_ours(&dk)
+        cli_context::use_ours(&dk)?;
+        let _ = settings::change(&dir, |s| s.cli_context_current = Some(true));
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -617,23 +693,18 @@ async fn cli_context_use(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn cli_context_answered(app: AppHandle) -> Result<(), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let mut s = settings::load(&dir);
-    if !s.cli_context_offered {
-        s.cli_context_offered = true;
-        settings::save(&dir, &s)?;
-    }
-    Ok(())
+    settings::change(&dir, |s| s.cli_context_offered = true)
 }
 
 /// Download (or try again) the docker CLI for terminals.
 #[tauri::command]
 async fn cli_download(app: AppHandle) -> Result<(), String> {
-    let _ = app;
-    tauri::async_runtime::spawn_blocking(|| {
+    tauri::async_runtime::spawn_blocking(move || {
         cli_download::ensure(true)?;
         if let Some(dk) = docker::find() {
             if cli_context::enabled() {
-                cli_context::ensure(&dk)?;
+                ensure_context(&app, &dk)?;
+                *app.state::<Shell>().terminal.lock().unwrap() = control::Setup::Done;
             }
         }
         Ok(())
@@ -672,9 +743,7 @@ async fn own_engine_remove(app: AppHandle) -> Result<(), String> {
         shell.keep_distro(None); // stops it cleanly
         let done = own_engine::remove().and_then(|()| {
             let dir = app2.path().app_config_dir().map_err(|e| e.to_string())?;
-            let mut s = settings::load(&dir);
-            s.set(&docker::Choice::Context(None));
-            settings::save(&dir, &s)?;
+            settings::change(&dir, |s| s.set(&docker::Choice::Context(None)))?;
             docker::set_choice(docker::Choice::Context(None));
             Ok(())
         });
@@ -687,7 +756,7 @@ async fn own_engine_remove(app: AppHandle) -> Result<(), String> {
                     title: "Pierside's engine couldn't be removed".into(),
                     detail: e,
                     hint: Some("Try again from About, or remove it in a terminal: wsl --unregister pierside-engine".into()),
-                    installed: None, retry: false,
+                    installed: None, retry: false, undo: false,
                 }),
             },
         );
@@ -724,8 +793,14 @@ async fn own_engine_settings_apply(app: AppHandle, daemon: String, pool: Option<
     if !own_engine::is_own(&docker::choice()) {
         return Ok("saved".into());
     }
-    engine_job(&app, "Restarting Pierside's engine with the new settings", move |_, report| own_engine::restart_with(pool.as_deref(), report))?;
+    engine_job(&app, "Restarting Pierside's engine with the new settings", move |app, report| own_engine::restart_with(pool.as_deref(), report, &|| ending(app)))?;
     Ok("restarting".into())
+}
+
+/// The start screen, after a start that failed with settings not tried out yet: the ones before go back in.
+#[tauri::command]
+fn own_engine_settings_undo(app: AppHandle) -> Result<(), String> {
+    engine_job(&app, "Putting the earlier settings back", |app, report| own_engine::undo_settings(report, &|| ending(app)))
 }
 
 /// Compacts the engine's disk (ext4.vhdx): free space trimmed, the distro stopped (`shutdown_wsl`:
@@ -749,7 +824,9 @@ async fn own_engine_compact(app: AppHandle, shutdown_wsl: bool) -> Result<Option
         if own {
             app.state::<Shell>().keep_distro(None); // stops dockerd cleanly
         }
-        let _ = own_engine::stop();
+        if let Err(e) = own_engine::stop() {
+            return Outcome::CompactFailed { error: e };
+        }
         if let Err(e) = own_engine::terminate(shutdown_wsl) {
             return Outcome::CompactFailed { error: e };
         }
@@ -764,7 +841,7 @@ async fn own_engine_compact(app: AppHandle, shutdown_wsl: bool) -> Result<Option
         }
     };
     if own {
-        engine_job(&app, "Preparing to compact Pierside's engine", job)?;
+        engine_job(&app, "Preparing to compact Pierside's engine", move |app, report| Some(job(app, report)))?;
         return Ok(None);
     }
     tauri::async_runtime::spawn_blocking(move || job(&app, &|_| {})).await.map(Some).map_err(|e| e.to_string())
@@ -786,12 +863,17 @@ fn own_engine_open_wslconfig(app: AppHandle) -> Result<(), String> {
     app.opener().open_path(p.to_string_lossy(), Some("notepad")).map_err(|e| e.to_string())
 }
 
+/// The app is quitting, or Windows ends the session: the own engine is stopped, and must not come up again.
+fn ending(app: &AppHandle) -> bool {
+    app.state::<Shell>().quitting.load(Ordering::SeqCst) || docker::session_ending()
+}
+
 /// Sends the window to the start screen with `first` as its step and runs `job` there (no other start
-/// meanwhile), keeps its outcome for the UI (own_engine_take_result), then starts as usual.
+/// meanwhile), keeps its outcome for the UI (own_engine_take_result; None: the app is ending), then starts as usual.
 fn engine_job(
     app: &AppHandle,
     first: &str,
-    job: impl FnOnce(&AppHandle, &dyn Fn(&str)) -> own_engine::Outcome + Send + 'static,
+    job: impl FnOnce(&AppHandle, &dyn Fn(&str)) -> Option<own_engine::Outcome> + Send + 'static,
 ) -> Result<(), String> {
     let shell = app.state::<Shell>();
     if shell.starting.swap(true, Ordering::SeqCst) {
@@ -809,9 +891,13 @@ fn engine_job(
     let app2 = app.clone();
     std::thread::spawn(move || {
         let shell = app2.state::<Shell>();
-        let report = |t: &str| shell.report(&app2, Status::Step(backend::Step::new(t)));
-        let outcome = job(&app2, &report);
-        own_engine::record(&outcome);
+        let report = |t: &str| {
+            let hint = "The engine's containers get the time they ask for to stop, up to 5 minutes.";
+            shell.report(&app2, Status::Step(backend::Step::new(t).slow(40, hint, false)))
+        };
+        if let Some(outcome) = job(&app2, &report) {
+            own_engine::record(&outcome);
+        }
         shell.starting.store(false, Ordering::SeqCst);
         launch(app2.clone());
     });
@@ -838,12 +924,8 @@ fn window_theme(app: AppHandle, mode: Option<String>) {
         let _ = w.set_theme(theme);
     }
     if let Ok(dir) = app.path().app_config_dir() {
-        let mut s = settings::load(&dir);
         let mode = theme.map(|t| if t == tauri::Theme::Dark { "dark" } else { "light" }.to_string());
-        if s.theme != mode {
-            s.theme = mode;
-            let _ = settings::save(&dir, &s);
-        }
+        let _ = settings::change(&dir, |s| s.theme = mode);
     }
 }
 
@@ -867,14 +949,20 @@ fn reconnect_now(app: &AppHandle) {
     launch(app.clone());
 }
 
+/// Off the main thread, like its end: asking a distro for its paths takes up to 20 s.
 #[tauri::command]
-fn docker_cli(shell: State<'_, Shell>, args: Vec<String>, cwd: Option<String>, on_event: Channel<bridge::CliEvent>) -> u32 {
-    bridge::start(shell.runs.clone(), shell.cli(), args, cwd, on_event)
+async fn docker_cli(app: AppHandle, args: Vec<String>, cwd: Option<String>, on_event: Channel<bridge::CliEvent>) -> Result<u32, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let shell = app.state::<Shell>();
+        bridge::start(shell.runs.clone(), shell.cli(), args, cwd, on_event)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn docker_cli_kill(shell: State<'_, Shell>, id: u32) {
-    shell.runs.kill(id);
+async fn docker_cli_kill(app: AppHandle, id: u32) {
+    let _ = tauri::async_runtime::spawn_blocking(move || app.state::<Shell>().runs.kill(id)).await;
 }
 
 /// The Claude Code / Devin CLI setup helper (hostbin.rs); off the main thread, it may take a while.
@@ -934,6 +1022,19 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
     update::install(app).await
 }
 
+/// What the app itself has to tell the user, once (notices.rs).
+#[tauri::command]
+fn app_notices() -> Vec<notices::Notice> {
+    notices::take()
+}
+
+/// The page's edits that aren't saved and its running uploads, whenever they change: quitting asks about them.
+/// Not async, so that the calls stay in the page's order.
+#[tauri::command]
+fn unsaved_work(app: AppHandle, edits: Vec<String>, uploads: Vec<String>) {
+    *app.state::<Shell>().unsaved.lock().unwrap() = unsaved::Unsaved::new(&edits, &uploads);
+}
+
 /// Why the update Pierside was closed for wasn't installed (update::refused), once.
 #[tauri::command]
 fn update_take_error() -> Option<String> {
@@ -980,9 +1081,7 @@ fn save_on_close(app: &AppHandle, choice: tray::OnClose) -> Result<(), String> {
     }
     tray::apply(app, choice == tray::OnClose::Tray)?;
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let mut s = settings::load(&dir);
-    s.on_close = Some(choice);
-    settings::save(&dir, &s)
+    settings::change(&dir, |s| s.on_close = Some(choice))
 }
 
 /// The window's close button, Alt+F4, the taskbar's Close window (Windows; the close itself was stopped).
@@ -991,9 +1090,43 @@ fn close_requested(app: &AppHandle) {
     let on_splash = app.get_webview_window("main").and_then(|w| w.url().ok()).is_none_or(|u| is_splash(&u));
     match tray::on_close(s.on_close, s.started_once == Some(true), on_splash) {
         tray::Close::Hide => tray::hide(app),
-        tray::Close::Quit => quit(app),
+        tray::Close::Quit => quit_asking(app),
         tray::Close::Ask => ask_on_close(app),
     }
+}
+
+/// Quits, after a question when the page has something that would be lost (the window's close, the tray's
+/// Quit). `pierside stop`, an update and Windows ending the session use `quit` itself: nobody can answer there,
+/// or the page has asked already.
+pub(crate) fn quit_asking(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+    const QUIT: &str = "Quit anyway";
+    let shell = app.state::<Shell>();
+    let losing = shell.unsaved.lock().unwrap().losing();
+    let Some(losing) = losing.filter(|_| !shell.quitting.load(Ordering::SeqCst)) else {
+        quit(app);
+        return;
+    };
+    tray::show(app); // from the tray: the window has what is asked about
+    if shell.asking.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut dialog = app
+        .dialog()
+        .message(format!("{losing}\n\nQuitting Pierside now loses this."))
+        .title("Quit and lose this?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(QUIT.into(), "Cancel".into()));
+    if let Some(w) = app.get_webview_window("main") {
+        dialog = dialog.parent(&w);
+    }
+    let app = app.clone();
+    dialog.show_with_result(move |r| {
+        app.state::<Shell>().asking.store(false, Ordering::SeqCst);
+        if matches!(&r, MessageDialogResult::Ok) || matches!(&r, MessageDialogResult::Custom(b) if b == QUIT) {
+            quit(&app);
+        }
+    });
 }
 
 /// The first close: keep running in the tray, or quit. Cancel keeps the window and asks again next time.
@@ -1011,10 +1144,12 @@ fn ask_on_close(app: &AppHandle) {
         }
         docker::Choice::Context(_) => "Your containers keep running either way.".to_string(),
     };
+    let losing = app.state::<Shell>().unsaved.lock().unwrap().losing();
+    let losing = losing.map(|l| format!("{l}\n\nQuitting loses this; keeping Pierside running doesn't.\n\n")).unwrap_or_default();
     let mut dialog = app
         .dialog()
         .message(format!(
-            "{effect}\n\nPierside can keep running in the tray, next to the clock, and go on sending the desktop notifications you switched on.\n\nYou can change this later in About."
+            "{losing}{effect}\n\nPierside can keep running in the tray, next to the clock, and go on sending the desktop notifications you switched on.\n\nYou can change this later in About."
         ))
         .title("Keep Pierside running?")
         .buttons(MessageDialogButtons::YesNoCancelCustom(KEEP.into(), QUIT.into(), "Cancel".into()));
@@ -1073,6 +1208,12 @@ pub(crate) fn quit(app: &AppHandle) {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         stop_all(&app);
+        // What was starting the own engine then stops what came up after that. Ending before it has would
+        // take the distro away from the engine's containers.
+        let since = std::time::Instant::now();
+        while own_engine::is_own(&docker::choice()) && shell.starting.load(Ordering::SeqCst) && !docker::session_ending() && since.elapsed() < own_engine::STOP_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         if shell.reopen.load(Ordering::SeqCst) {
             std::env::set_var(autostart::REOPENED, "1");
             app.request_restart();
@@ -1218,7 +1359,7 @@ fn still_ours(app: &AppHandle, url: &Url) -> bool {
     let b = shell.backend.lock().unwrap().clone();
     match b {
         // Short: this runs on the main thread. An older backend can't prove itself.
-        Some(b) => b.old || backend::identify(b.port, &b.token, std::time::Duration::from_secs(2)) == backend::Identity::Ours,
+        Some(b) => b.still(std::time::Duration::from_secs(2)) == backend::Identity::Ours,
         None => false,
     }
 }
@@ -1232,6 +1373,11 @@ fn window_flags() -> tauri_plugin_window_state::StateFlags {
 /// `pierside-app --uninstall-cleanup`, run by the uninstaller (nsis/hooks.nsh) before Tauri starts.
 pub fn uninstall_cleanup() {
     cli_download::uninstall_cleanup();
+}
+
+/// `pierside-app --install-command`, run by the installer (nsis/hooks.nsh) before Tauri starts.
+pub fn install_command() {
+    user_path::install_command();
 }
 
 pub fn run() {
@@ -1259,6 +1405,9 @@ pub fn run() {
         quitting: AtomicBool::new(false),
         reopen: AtomicBool::new(false),
         asking: AtomicBool::new(false),
+        unsaved: Mutex::default(),
+        exec_restarted: AtomicBool::new(false),
+        terminal: Mutex::new(control::Setup::Unknown),
     };
     let app = tauri::Builder::default()
         // First, so a second start ends before it does anything else.
@@ -1287,6 +1436,7 @@ pub fn run() {
             own_engine_remove,
             own_engine_settings,
             own_engine_settings_apply,
+            own_engine_settings_undo,
             own_engine_compact,
             own_engine_take_result,
             own_engine_open_wslconfig,
@@ -1306,6 +1456,8 @@ pub fn run() {
             update_check,
             update_install,
             update_take_error,
+            app_notices,
+            unsaved_work,
             autostart_get,
             autostart_set,
             close_behavior_get,
@@ -1317,7 +1469,15 @@ pub fn run() {
             let port = app.state::<Shell>().port.clone();
             let nav_app = app.handle().clone();
             let new_app = app.handle().clone();
-            let stored = app.path().app_config_dir().map(|dir| settings::load(&dir)).unwrap_or_default();
+            let config = app.path().app_config_dir().ok();
+            if let Some(told) = config.as_deref().and_then(settings::check) {
+                notices::add("warning", told);
+            }
+            let version = app.package_info().version.to_string();
+            // The first start after an update shows the window: it gets the arguments of the start before it, and who
+            // has just pressed Update waits for Pierside to come back. (A .deb is updated without Pierside.)
+            let updated = config.as_deref().is_some_and(|dir| settings::updated(dir, &version)) && update::by_itself(&version);
+            let stored = config.as_deref().map(settings::load).unwrap_or_default();
             let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Pierside")
                 // The UI's last choice of colours, so the start screen and the frame match it.
@@ -1347,8 +1507,17 @@ pub fn run() {
                     // The start screen's own address, for going back to it (reconnect, choose_context).
                     // Taken from its load: right after build() the hidden window is still at about:blank.
                     let url = payload.url();
+                    if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                        // What the page before had open is gone.
+                        *w.app_handle().state::<Shell>().unsaved.lock().unwrap() = Default::default();
+                    }
                     if is_splash(url) {
                         let shell = w.app_handle().state::<Shell>();
+                        // Its list of engines is closed in a page that has just loaded (F5 with the list open): a
+                        // start that waits for the choice would wait for ever.
+                        if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                            shell.hold.store(false, Ordering::SeqCst);
+                        }
                         let mut splash = shell.splash.lock().unwrap();
                         if splash.is_none() {
                             *splash = Some(url.clone());
@@ -1367,6 +1536,7 @@ pub fn run() {
                 .visible(false)
                 .build()?;
             menu::only_editing_items(&w);
+            sessionend::watch(&w);
             // Hidden until the saved size and place are applied, so it doesn't open at the default and jump.
             let _ = w.restore_state(window_flags());
             let in_tray = tray::SUPPORTED && stored.on_close == Some(tray::OnClose::Tray);
@@ -1387,9 +1557,21 @@ pub fn run() {
                 use tauri_plugin_notification::NotificationExt;
                 let clicked = app.handle().clone();
                 let _ = app.notification().on_action(move |_| bring_up(&clicked));
+            } else {
+                // Closing quits; only what would be lost is asked about first.
+                let closing = app.handle().clone();
+                w.on_window_event(move |e| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                        if closing.state::<Shell>().unsaved.lock().unwrap().losing().is_some() {
+                            api.prevent_close();
+                            quit_asking(&closing);
+                        }
+                    }
+                });
             }
-            // A start at sign-in stays in the tray or the taskbar (About → Start minimized).
-            if autostart::at_sign_in() && stored.start_minimized {
+            // A start at sign-in stays in the tray or the taskbar (About → Start minimized), and so does
+            // `pierside start --minimized`.
+            if !updated && ((autostart::at_sign_in() && stored.start_minimized) || autostart::asked_minimized()) {
                 if in_tray {
                     tray::hide(app.handle());
                 } else {
@@ -1407,15 +1589,16 @@ pub fn run() {
             if let Ok(dir) = app.path().app_local_data_dir() {
                 own_engine::set_dir(dir.join("engine"));
             }
-            let version = app.package_info().version.to_string();
             std::thread::spawn(move || autostart::refresh(&version));
             // A docker CLI downloaded before: updated when this build carries another version, and
             // kept on PATH.
+            cli_download::take_back();
             if cli_download::installed_docker().is_some() {
                 std::thread::spawn(|| {
                     let _ = cli_download::ensure(false);
                 });
             }
+            control::serve(app.handle());
             launch(app.handle().clone());
             Ok(())
         })
@@ -1424,8 +1607,9 @@ pub fn run() {
     app.run(|app, event| {
         if let RunEvent::Exit = event {
             // On Windows every end of our own goes through `quit` or the updater's stop_all first, so
-            // this is Windows ending the session (WM_ENDSESSION; tao exits the process afterwards).
-            let unasked = cfg!(windows) && !app.state::<Shell>().quitting.load(Ordering::SeqCst);
+            // this is Windows ending the session (WM_ENDSESSION; tao exits the process afterwards), or an
+            // installer closing only this app the same way: then everything is ended as by a quit.
+            let unasked = cfg!(windows) && !app.state::<Shell>().quitting.load(Ordering::SeqCst) && !sessionend::only_this_app();
             if unasked || docker::session_ending() {
                 docker::session_ends();
                 sessionend::begin(app);

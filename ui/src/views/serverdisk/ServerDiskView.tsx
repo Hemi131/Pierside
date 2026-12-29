@@ -44,6 +44,7 @@ import { onEngine } from "../engines/engineApi";
 import { useEngine } from "../../hooks/useEngine";
 import { navigate } from "../../hooks/useRoute";
 import { MONO } from "../../theme";
+import { visible } from "../../utils/visible";
 import { formatBytes } from "../../utils/format";
 
 interface Filesystem {
@@ -91,6 +92,8 @@ const parent = (p: string) => (p === "/" ? "/" : p.slice(0, p.lastIndexOf("/")) 
 const isSize = (m: Measured | undefined): m is Size => !!m && m !== "pending" && !("error" in m);
 const fullness = (percent: number) => (percent >= 90 ? "error" : percent >= 75 ? "warning" : "primary");
 
+const ROWS_MAX = 2000; // drawn at most, the biggest first: a table with 100,000 rows freezes the window
+
 export function ServerDiskView({ path }: { path?: string }) {
   const { engine } = useEngine();
   const { toast } = useFeedback();
@@ -99,6 +102,7 @@ export function ServerDiskView({ path }: { path?: string }) {
   const [error, setError] = useState<string | null>(null);
   const [entries, setEntries] = useState<FsEntry[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
+  const [cutOff, setCutOff] = useState(false); // the folder has more than the backend listed
   // Sizes are kept while the page is open, so going back up doesn't measure again.
   const [sizes, setSizes] = useState<Record<string, Measured>>({});
   const known = useRef(sizes);
@@ -146,6 +150,7 @@ export function ServerDiskView({ path }: { path?: string }) {
       while (next < todo.length && run.current === mine) {
         const p = todo[next++];
         const result: Measured = await api.get<Size>(onEngine(`/hostdisk/size?path=${encodeURIComponent(p)}`, meta?.id)).catch((e) => ({ error: (e as Error).message }));
+        if (run.current !== mine && !isSize(result)) return; // stopped: not measured, rather than "couldn't"
         setSizes((s) => ({ ...s, [p]: result }));
       }
     };
@@ -167,10 +172,11 @@ export function ServerDiskView({ path }: { path?: string }) {
     if (!path || meta?.type !== "ssh") return;
     let gone = false;
     api
-      .get<{ entries: FsEntry[] }>(onEngine(`/hostfs/files?path=${encodeURIComponent(path)}`, meta?.id))
+      .get<{ entries: FsEntry[]; truncated?: boolean }>(onEngine(`/hostfs/files?path=${encodeURIComponent(path)}`, meta?.id))
       .then((r) => {
         if (gone) return;
         setEntries(r.entries);
+        setCutOff(!!r.truncated);
         void measure(r.entries.filter((e) => e.type === "dir").map((e) => join(path, e.name)));
       })
       .catch((e) => !gone && setListError((e as Error).message));
@@ -402,7 +408,7 @@ export function ServerDiskView({ path }: { path?: string }) {
                         <TableCell sx={{ width: "34%" }}>
                           <Typography sx={{ fontWeight: 500 }}>{r.label}</Typography>
                           <Typography variant="body2" color="text.secondary" sx={{ fontFamily: MONO, fontSize: 12, wordBreak: "break-all" }}>
-                            {r.path}
+                            {visible(r.path)}
                           </Typography>
                         </TableCell>
                         <TableCell>
@@ -508,7 +514,7 @@ export function ServerDiskView({ path }: { path?: string }) {
                   </TableRow>
                 </TableHead>
                 <TableBody>
-                  {rows.map(({ e, p, m, bytes }) => {
+                  {rows.slice(0, ROWS_MAX).map(({ e, p, m, bytes }) => {
                     const dir = e.type === "dir";
                     return (
                       <TableRow key={p} hover={dir} onClick={dir ? () => go(p) : undefined} sx={{ cursor: dir ? "pointer" : "default" }}>
@@ -516,7 +522,7 @@ export function ServerDiskView({ path }: { path?: string }) {
                           {dir ? <FolderIcon sx={{ fontSize: 18, color: "primary.main" }} /> : e.type === "link" ? <LinkIcon sx={{ fontSize: 18 }} color="action" /> : <InsertDriveFileOutlinedIcon sx={{ fontSize: 18 }} color="action" />}
                         </TableCell>
                         <TableCell sx={{ fontFamily: MONO, fontSize: 12.5, wordBreak: "break-all" }}>
-                          {e.name}
+                          {visible(e.name)}
                           {dir ? "/" : ""}
                         </TableCell>
                         <TableCell>
@@ -540,6 +546,12 @@ export function ServerDiskView({ path }: { path?: string }) {
                   })}
                 </TableBody>
               </Table>
+            )}
+            {(cutOff || rows.length > ROWS_MAX) && (
+              <Typography variant="body2" color="text.secondary" sx={{ px: 2, py: 1 }}>
+                {rows.length > ROWS_MAX && `The first ${ROWS_MAX.toLocaleString()} of ${rows.length.toLocaleString()} are shown. `}
+                {cutOff && `Only the first ${(entries ?? []).length.toLocaleString()} entries were read: this folder has too many for Pierside to list.`}
+              </Typography>
             )}
           </Box>
         </Paper>

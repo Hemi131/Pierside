@@ -57,6 +57,7 @@ export function ScannerSourceDialog({ open, engineId, onClose }: { open: boolean
       return;
     setSaving(true);
     setError(null);
+    let closed = false;
     try {
       await saveScannerSettings({
         engine: current.engine,
@@ -68,6 +69,7 @@ export function ScannerSourceDialog({ open, engineId, onClose }: { open: boolean
       });
       toast("success", `Scanner settings of ${name} saved`);
       onClose();
+      closed = true;
       if (switchedOn) await javaDatabase(current.engine, true);
       if (
         switchedOff &&
@@ -80,7 +82,8 @@ export function ScannerSourceDialog({ open, engineId, onClose }: { open: boolean
       )
         await javaDatabase(current.engine, false);
     } catch (e) {
-      setError((e as Error).message);
+      if (closed) toast("error", `Java database of ${name}: ${(e as Error).message}`);
+      else setError((e as Error).message);
     } finally {
       setSaving(false);
     }

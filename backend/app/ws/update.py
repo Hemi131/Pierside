@@ -20,7 +20,7 @@ from app.services.docker_client import get_docker
 from app.services.engines import engines
 from app.services.forwards import forwards
 from app.services.notifications import notifications
-from app.services.recreate import SWARM_TASK_LABEL, RecreateError, auto_removed, recreate, start
+from app.services.recreate import SWARM_TASK_LABEL, RecreateError, auto_removed, platform_of, recreate, start
 from app.ws.common import accept_authorized
 from app.ws.logs import run_until_disconnect
 from app.ws.pull import PullError, pull_with_progress
@@ -83,7 +83,7 @@ async def ws_update(ws: WebSocket):
     async def run():
         nonlocal info, name
         try:
-            await pull_with_progress(ref, ws.send_json, docker=docker, engine_id=engine_id)
+            await pull_with_progress(ref, ws.send_json, docker=docker, engine_id=engine_id, platform=await platform_of(docker, info))
         except PullError as e:
             _record(engine_id, name, ref, None, f"the pull failed: {e}")
             await ws.send_json({"type": "error", "message": f"The pull failed: {e}"})

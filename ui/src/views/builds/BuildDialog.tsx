@@ -31,9 +31,11 @@ import FolderOpenOutlinedIcon from "@mui/icons-material/FolderOpenOutlined";
 import { host } from "../../host";
 import { buildFacts, buildName, buildUnavailable, cliLine, cliOutput, commandArgs, startBuild, whereName, type BuildFacts, type BuildKind, type BuildRecipe } from "../../api/builds";
 import { parseBakeList, parseBakePrint, parseTargets } from "../../api/buildParse";
+import { cleanRecipe } from "../../api/buildCommands";
 import { resolveIn } from "../../api/compose";
 import { navigate } from "../../hooks/useRoute";
 import { usePersistentState } from "../../hooks/usePersistentState";
+import { DialogBoundary } from "../../components/ErrorBoundary";
 import { useFeedback } from "../../components/Feedback";
 import { copyText, shellFor } from "../../utils/format";
 import { MONO } from "../../theme";
@@ -67,7 +69,11 @@ const subscribe = (cb: () => void) => {
 
 export function BuildDialogHost() {
   const req = useSyncExternalStore(subscribe, () => current);
-  return req ? <BuildDialog key={req.seq} req={req} /> : null;
+  return req ? (
+    <DialogBoundary key={req.seq} onClose={closeBuild}>
+      <BuildDialog req={req} />
+    </DialogBoundary>
+  ) : null;
 }
 
 const PLATFORMS = ["linux/amd64", "linux/arm64", "linux/arm/v7", "linux/arm/v6", "linux/386", "linux/ppc64le", "linux/s390x", "linux/riscv64"];
@@ -79,7 +85,7 @@ function BuildDialog({ req }: { req: BuildRequest }) {
   const where = whereName(type, engine?.name);
   const { toast } = useFeedback();
   const [saved, setSaved] = usePersistentState<BuildRecipe>(`builds.last.${kind}.${type}`, { folder: "" });
-  const [r, setR] = useState<BuildRecipe>(() => req.recipe ?? saved);
+  const [r, setR] = useState<BuildRecipe>(() => req.recipe ?? cleanRecipe(saved));
   const [facts, setFacts] = useState<BuildFacts | null>(null);
   const [factsError, setFactsError] = useState<string | null>(null);
   const [more, setMore] = useState(!!(r.platforms?.length || r.noCache || r.pull || r.extra || r.set?.length));

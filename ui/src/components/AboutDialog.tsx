@@ -6,6 +6,7 @@ import { api, openExternal } from "../api/ddclient";
 import { getImageUpdateSettings, setImageUpdateChecks } from "../api/imageUpdates";
 import { canReadLogins, getRegistrySettings, setUseLogins } from "../api/registries";
 import { host } from "../host";
+import { mayLeave } from "../api/unsaved";
 import type { AutostartState, OnClose, OwnEngineStatus } from "../host/types";
 import { copyText, formatBytes } from "../utils/format";
 import { MONO, setThemeChoice, ThemeChoice, useThemeChoice } from "../theme";
@@ -57,6 +58,10 @@ function AppUpdate({ latest }: { latest: string | null }) {
   const [state, setState] = useState<"checking" | "ready" | "none" | "installing" | "failed">(update ? "checking" : "none");
   const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState("");
+  const [ownEngine, setOwnEngine] = useState(false); // the app runs on it, so the update stops it
+  useEffect(() => {
+    void host.dockerPrefix?.().then((p) => setOwnEngine(p[0] === "wsl.exe" && p[2] === "pierside-engine"));
+  }, []);
 
   useEffect(() => {
     if (!update) return;
@@ -67,6 +72,7 @@ function AppUpdate({ latest }: { latest: string | null }) {
   }, [update, latest]);
 
   const install = async () => {
+    if (!(await mayLeave())) return; // an unsaved edit ends with the app
     setState("installing");
     try {
       await update!.install((done, total) => setProgress(total ? Math.round((done / total) * 100) : null));
@@ -81,7 +87,8 @@ function AppUpdate({ latest }: { latest: string | null }) {
     return (
       <Box sx={{ mt: 1.5 }}>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-          Pierside downloads the new version, installs it and starts again. Your engines, keys and settings are kept, and the backend is updated on the next start.
+          Pierside downloads the new version, installs it and starts again. Your engines, keys and settings are kept, and the backend is updated on the next start. Compose
+          runs, builds and shells under way end{ownEngine ? ", and the containers on Pierside's own engine stop until the new version has started" : ""}.
         </Typography>
         {state === "installing" ? (
           <LinearProgress variant={progress === null ? "indeterminate" : "determinate"} value={progress ?? 0} />
@@ -477,7 +484,7 @@ export function VersionFooter() {
                   {engineText} Another engine's backend keeps its own settings.
                 </Typography>
               </Box>
-              <Button size="small" variant="outlined" onClick={() => host.chooseContext?.()}>
+              <Button size="small" variant="outlined" onClick={() => void mayLeave().then((ok) => ok && host.chooseContext?.())}>
                 Change…
               </Button>
             </Stack>

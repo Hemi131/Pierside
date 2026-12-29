@@ -7,6 +7,8 @@ MaxSessions), so a few of those block everything else on it. Here the channel is
 
 import asyncio
 
+from app.lazy import asyncssh
+
 MAX_BYTES = 32 * 1024 * 1024
 
 
@@ -14,8 +16,11 @@ class TooMuch(Exception):
     """The command wrote more than `limit` bytes."""
 
 
-async def run(conn, command: str, data: bytes | None = None, seconds: float = 60, limit: int = MAX_BYTES) -> tuple[int | None, bytes, bytes]:
-    """(exit code or None, stdout, stderr). Raises TimeoutError and TooMuch."""
+async def run(conn, command: str, data: bytes | None = None, seconds: float | None = 60, limit: int = MAX_BYTES, kill: bool = True) -> tuple[int | None, bytes, bytes]:
+    """(exit code or None, stdout, stderr). Raises TimeoutError and TooMuch.
+    `seconds` None: no time limit (the connection's keepalive ends it when the server is gone).
+    Cut off, the command is killed: closing its channel alone leaves one that writes nothing running, and OpenSSH
+    counts its session until it ends. `kill=False` for one that changes something and must tidy up after itself."""
     left = [limit]
 
     async def read(stream) -> bytes:
@@ -46,4 +51,13 @@ async def run(conn, command: str, data: bytes | None = None, seconds: float = 60
         for r in readers:
             r.cancel()
         if proc is not None:
+            if kill and proc.exit_status is None:
+                stop(proc)
             proc.close()
+
+
+def stop(proc) -> None:
+    try:
+        proc.kill()
+    except (OSError, asyncssh.Error):
+        pass  # it, or the connection, has ended

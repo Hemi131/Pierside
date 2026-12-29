@@ -103,7 +103,7 @@ mod icon {
             .show_menu_on_left_click(false)
             .on_menu_event(|app, e| match e.id().as_ref() {
                 "open" => crate::bring_up(app),
-                "quit" => crate::quit(app),
+                "quit" => crate::quit_asking(app),
                 _ => {}
             })
             .on_tray_icon_event(|tray, e| {

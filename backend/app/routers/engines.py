@@ -2,20 +2,27 @@
 status of any engine without switching to it."""
 
 import asyncio
+import logging
 import re
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, field_validator
 
 from app.services import containers as containers_svc
-from app.services import builds, credentials, docker_client, imageupdates, recreate, scanner
+from app.services import builds, credentials, docker_client, imageupdates, recreate, remotecli, scanner
+from app.services.mcp_folders import folders as mcp_folders
 from app.services.mcp_access import clients as mcp_clients, profiles as mcp_profiles
 from app.services.engines import LOCAL_ID, EngineConfig, EngineError, NeedsSignIn, engines, key_path, probe, server_host_key
-from app.services.helper import forget_helpers, remove_all_helpers
+from app.services.helper import forget_helpers, remove_all_helpers, stale_helpers
 from app.services.hub import hub
+from app.services.notifications import notifications
 from app.services.watch import watch
 from app.services.composereg import registry as composereg
 from app.services.forwards import forwards
+
+log = logging.getLogger("pierside.engines")
+LEFT_BEHIND_S = 5  # to list what an earlier stay left on an engine, during the switch to it
+LEFT_LATER_S = 60  # the same in the background
 
 router = APIRouter(prefix="/engines", tags=["engines"])
 
@@ -165,7 +172,7 @@ async def set_credentials(engine_id: str, p: Credentials):
         raise HTTPException(400, f"Connection test failed: {e or type(e).__name__}")
     engines.set_credentials(engine_id, key_text, p.passphrase, "" if stored_key else p.password, p.remember)
     reconnected = None
-    if engine_id == engines.active_id and (engines.tunnel is None or engines.tunnel.server is None):
+    if engine_id == engines.active_id and (engines.tunnel is None or not engines.tunnel.connected):
         # The active engine never connected (signed out since the backend started): connect it now.
         try:
             await engines.activate(engine_id, _switch)
@@ -184,6 +191,7 @@ async def forget_credentials(engine_id: str, what: str):
         raise HTTPException(404, "Unknown engine")
     try:
         await engines.forget(engine_id, what)
+        remotecli.close_engine(engine_id)
     except EngineError as e:
         raise _err(e)
     if engine_id == engines.active_id:
@@ -210,10 +218,15 @@ async def remove_engine(engine_id: str):
         engines.remove(engine_id)
     except EngineError as e:
         raise _err(e)
+    from app.services import hostfs
+
+    hostfs.forget_engine(engine_id)  # what was allowed there (root terminal, Docker for Server files)
     composereg.forget_engine(engine_id)  # its remembered compose projects go with it
     await forwards.remove_for_engine(engine_id)  # and its port forwards
     mcp_profiles.forget_engine(engine_id)  # and the AI access connections set up for it
+    remotecli.close_engine(engine_id)  # its builds, pushes and Compose runs
     await mcp_clients.close(engine_id)  # also a pull or Compose run still going on it
+    mcp_folders.forget_engine(engine_id)  # and the folders those connections could write to there
     await watch.forget(engine_id)  # and its background watching
     scanner.forget_engine(engine_id)  # and where its scanner came from
     imageupdates.forget_engine(engine_id)  # and its image update results
@@ -248,7 +261,60 @@ async def _switch(url: str) -> None:
         invalidate_sizes()
     except Exception:
         pass
-    await hub.restart()
+    await asyncio.gather(hub.restart(), _sweep_left_behind())
+
+
+_sweeping: set[asyncio.Task] = set()
+_unswept = False  # the active engine couldn't say what was left on it: asked again when it answers
+
+
+def sweep_later() -> None:
+    """The active engine didn't list its leftovers at the backend's start (away, or too slow to wait for)."""
+    global _unswept
+    _unswept = True
+
+
+def engine_answers(was_lost: bool) -> None:
+    """The active engine answers (the hub, each time it connects): what could only wait for that."""
+    from app.ws.exec import end_left_behind  # late, as in _before_switch
+
+    notifications.engine_answers(engines.active_id)
+    if was_lost:
+        recreate.engine_ready(engines.active_id)
+    jobs = [end_left_behind(engines.active_id, docker_client.get_docker())]
+    if _unswept:
+        jobs.append(_sweep_left_behind(LEFT_LATER_S))
+    for job in jobs:
+        task = asyncio.create_task(job, name="engine-answers")
+        _sweeping.add(task)
+        task.add_done_callback(_sweeping.discard)
+
+
+async def _sweep_left_behind(limit: float = LEFT_BEHIND_S) -> None:
+    """What an earlier stay on this engine couldn't remove (Pierside was ended there, the server was out of
+    reach): listed now, for at most a moment, and removed in the background. As at the backend's own start,
+    only what is listed goes."""
+    global _unswept
+    from app.services import snapshot
+
+    _unswept = False
+    try:
+        async with asyncio.timeout(limit):
+            helpers, images = await asyncio.gather(stale_helpers(before=True), snapshot.stale_images(before=True))
+    except Exception as e:
+        log.debug("can't look for what was left on this engine: %s", e)
+        _unswept = True
+        return
+    if not helpers and not images:
+        return
+
+    async def sweep(docker) -> None:
+        await remove_all_helpers(only=helpers)
+        await snapshot.sweep_images(only=images, docker=docker)  # after their throwaways
+
+    task = asyncio.create_task(sweep(docker_client.get_docker()), name="left-behind")
+    _sweeping.add(task)
+    task.add_done_callback(_sweeping.discard)
 
 
 class CancelSwitch(BaseModel):
@@ -262,17 +328,29 @@ async def cancel_switch(body: CancelSwitch):
     return {"cancelled": engines.cancel_switch(body.engine)}
 
 
+async def _would_lose(engine_id: str) -> list[dict]:
+    """What a switch away (or a reconnect, which keeps the shells) would break off or delete, in any window."""
+    from app.services import hostfs, snapshot
+
+    return [*(await snapshot.unwritten() if engine_id != engines.active_id else []), *hostfs.under_way()]
+
+
 @router.post("/{engine_id}/activate")
-async def activate_engine(engine_id: str):
+async def activate_engine(engine_id: str, lose: bool = False):
+    """`lose`: the user was shown what the switch loses (409 wouldLose) and wants it all the same."""
     # Signed out (imported without its secrets, a password kept only until a restart, refused): the UI
     # asks the user to sign in and switches then (main.py's NeedsSignIn handler: 409 needsCredentials).
     try:
         engines.require_signed_in(engine_id)
+        if not lose and (losing := await _would_lose(engine_id)):
+            raise HTTPException(409, {"message": "Switching now would lose work on the current engine", "wouldLose": losing})
         await engines.activate(engine_id, _switch, _before_switch)
     except NeedsSignIn as e:
         raise sign_in_needed(e)
     except EngineError as e:
         raise _err(e)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(502, f"Couldn't connect: {e}")
     recreate.engine_ready(engine_id)

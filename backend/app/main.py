@@ -16,7 +16,7 @@ from app.config import WS_TOKEN, public_port
 from app.security import DEV_ORIGINS
 from app.routers import downloads as downloads_router
 from app.routers import builds as builds_router, commands, compose, glance, hostperf, containers, imageupdates as imageupdates_router, engines as engines_router, forwards as forwards_router, hostdisk, hostfs, images, mcp, networks, notifications as notifications_router, projects, registries, scans, settingsxfer as settingsxfer_router, standalone, swarm, system, volumes
-from app.services import hostenv, pageengine, recreate, scanjobs, scanner, scanstore, snapshot, volumecopy, volumexfer
+from app.services import busy, hostenv, pageengine, recreate, scanjobs, scanner, scanstore, snapshot, volumecopy, volumexfer
 from app.services.docker_client import POOL_WAIT_S, close_docker, get_docker
 from app.services.engines import LOCAL_URL, NeedsSignIn, engines
 from app.services.hub import hub
@@ -52,22 +52,29 @@ _leftovers: asyncio.Task | None = None
 _cleanup: asyncio.Task | None = None
 
 
-async def _quietly(what: str, coro) -> list[str]:
+LIST_S = 5  # for each listing: an engine that hangs must not keep the backend from serving
+
+
+async def _quietly(what: str, coro, active: bool = False) -> list[str]:
+    """`active`: on the active engine, asked again once it answers."""
     try:
-        return await coro
+        async with asyncio.timeout(LIST_S):
+            return await coro
     except Exception as e:  # never hold up startup for this
-        log.debug("can't list %s: %s", what, e)
+        log.debug("can't list %s: %s", what, e or type(e).__name__)
+        if active:
+            engines_router.sweep_later()
         return []
 
 
 async def _find_leftovers() -> tuple[list[str], list[str], list[str], list[str], list[str]]:
     async with aiodocker.Docker(url=LOCAL_URL) as docker:
         found = await asyncio.gather(
-            _quietly("helpers", stale_helpers()),  # stale helpers from a previous run (active engine)
+            _quietly("helpers", stale_helpers(), active=True),  # stale helpers from a previous run (active engine)
             _quietly("script sandboxes", stale_sandboxes(docker)),  # on the local engine, whatever engine is active
             _quietly("scanner containers", scanner.stale(docker)),  # a scan cut short (SSH engines: before their first scan)
             _quietly("transfer helpers", volumexfer.stale(docker)),  # volume backup / copy helpers
-            _quietly("snapshot images", snapshot.stale_images()),  # stopped containers' snapshots (active engine)
+            _quietly("snapshot images", snapshot.stale_images(), active=True),  # stopped containers' snapshots (active engine)
         )
     return found[0], found[1], found[2], found[3], found[4]
 
@@ -170,6 +177,11 @@ async def engine_changed_handler(_req: Request, _exc: pageengine.EngineChanged):
     return JSONResponse(status_code=409, content={"detail": pageengine.DETAIL})
 
 
+@app.exception_handler(busy.Busy)
+async def busy_handler(_req: Request, exc: busy.Busy):
+    return JSONResponse(status_code=exc.status, content={"detail": str(exc)})
+
+
 @app.exception_handler(aiodocker.DockerError)
 async def docker_error_handler(_req: Request, exc: aiodocker.DockerError):
     msg = exc.message.get("message") if isinstance(exc.message, dict) else str(exc.message)
@@ -239,6 +251,7 @@ app.include_router(compose.router)
 app.include_router(forwards_router.router)
 app.include_router(volumes.router)
 app.include_router(downloads_router.router)
+app.include_router(downloads_router.states)
 app.include_router(hostfs.router)
 app.include_router(hostdisk.router)
 app.include_router(networks.router)

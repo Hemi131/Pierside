@@ -154,11 +154,36 @@ pub fn remove(dk: &Path) -> Result<(), String> {
 
 /// `remove` with whichever docker CLI there is (the own engine removed, Pierside uninstalled).
 pub fn forget() {
-    if let Some(dk) = docker::find() {
-        if let Err(e) = remove(&dk) {
-            eprintln!("docker context {NAME}: {e}");
-        }
+    let done = match docker::find() {
+        Some(dk) => remove(&dk),
+        None => config_dir().map_or(Ok(()), |c| remove_files(&c)),
+    };
+    if let Err(e) = done {
+        eprintln!("docker context {NAME}: {e}");
     }
+}
+
+/// What `docker context rm -f` does to our context, without a docker CLI: its two folders, and no longer
+/// the CLI's current one.
+fn remove_files(config: &Path) -> Result<(), String> {
+    let meta = meta_file(config);
+    let Ok(text) = std::fs::read(&meta) else { return Ok(()) };
+    let ours = serde_json::from_slice::<serde_json::Value>(&text).is_ok_and(|v| {
+        v["Name"] == NAME && v["Endpoints"]["docker"]["Host"].as_str().is_some_and(is_our_endpoint)
+    });
+    let Some(dir) = meta.parent().filter(|_| ours) else { return Ok(()) };
+    std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some(id) = dir.file_name() {
+        let _ = std::fs::remove_dir_all(config.join("contexts").join("tls").join(id));
+    }
+    crate::cli_download::change_config(&config.join("config.json"), |text| {
+        let Some(mut v) = text.and_then(|t| serde_json::from_slice::<serde_json::Value>(t).ok()) else { return Ok(None) };
+        if v["currentContext"] != NAME {
+            return Ok(None);
+        }
+        v.as_object_mut().map(|o| o.remove("currentContext"));
+        crate::cli_download::config_text(&v).map(Some)
+    })
 }
 
 /// Make ours the CLI's current context (`docker context use`): only when the user asks.
@@ -198,6 +223,17 @@ pub fn current_name() -> Option<String> {
 pub fn current_in_config(text: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(text).ok()?;
     v.get("currentContext")?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
+pub fn is_current() -> bool {
+    current_name().as_deref() == Some(NAME)
+}
+
+/// Whether the one-time prompt comes once more for a context that was gone: `was` = it was the terminal's
+/// current one when last seen (None: never kept, so it may have been), `now` = what the terminal uses instead.
+/// Not for who chose another context meanwhile: `docker context rm -f` leaves none (`default`).
+pub fn offer_again(offered: bool, was: Option<bool>, now: Option<&str>) -> bool {
+    offered && was.unwrap_or(true) && now.is_none_or(|n| n == "default")
 }
 
 /// The app is about to use the CLI's context (or one named `pierside`) and it is ours: it would reach
@@ -250,7 +286,7 @@ pub fn status(offered: bool) -> Status {
         enabled: enabled(),
         context: context.into(),
         detail,
-        current: current_name().as_deref() == Some(NAME),
+        current: is_current(),
         pipe: cli_pipe::state(),
         cli: dk.map(|p| p.display().to_string()),
         own_cli: docker::find_own().is_some(),
@@ -266,6 +302,18 @@ mod tests {
 
     fn out(code: i32, stdout: &str, stderr: &str) -> Output {
         Output { code: Some(code), stdout: stdout.into(), stderr: stderr.into() }
+    }
+
+    #[test]
+    fn offers_a_lost_context_again() {
+        // Installed over by hand: it was the current one, the uninstaller left `default`.
+        assert!(offer_again(true, Some(true), None));
+        assert!(offer_again(true, Some(true), Some("default")));
+        assert!(offer_again(true, None, None), "never kept: once");
+        assert!(!offer_again(true, Some(false), None), "\"Not now\", or another one was in use");
+        assert!(!offer_again(true, Some(true), Some("rancher-desktop")), "another one was chosen meanwhile");
+        assert!(!offer_again(true, Some(true), Some(NAME)), "still selected: nothing to ask");
+        assert!(!offer_again(false, Some(true), None), "the prompt is still to come anyway");
     }
 
     #[test]
@@ -317,6 +365,32 @@ mod tests {
             follow_in(&dir, served).unwrap();
             assert_eq!(host(), "tcp://10.0.0.5:2376");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removed_without_a_docker_cli() {
+        let dir = std::env::temp_dir().join(format!("pierside-forget-test-{}", std::process::id()));
+        let (meta, config) = (meta_file(&dir), dir.join("config.json"));
+        let write = |host: &str, current: &str| {
+            std::fs::create_dir_all(meta.parent().unwrap()).unwrap();
+            std::fs::write(&meta, format!(r#"{{"Name":"pierside","Metadata":{{}},"Endpoints":{{"docker":{{"Host":"{host}"}}}}}}"#)).unwrap();
+            std::fs::write(&config, format!(r#"{{"credsStore":"wincred","currentContext":"{current}"}}"#)).unwrap();
+        };
+        write("tcp://10.0.0.5:2376", "pierside"); // someone else's
+        remove_files(&dir).unwrap();
+        assert!(meta.exists());
+        assert_eq!(current_in_config(&std::fs::read(&config).unwrap()).as_deref(), Some("pierside"));
+        write(&off_endpoint(), "other");
+        remove_files(&dir).unwrap();
+        assert!(!meta.parent().unwrap().exists());
+        assert_eq!(current_in_config(&std::fs::read(&config).unwrap()).as_deref(), Some("other"));
+        write(ENDPOINT, "pierside");
+        remove_files(&dir).unwrap();
+        let left = std::fs::read(&config).unwrap();
+        assert_eq!(current_in_config(&left), None);
+        assert!(String::from_utf8_lossy(&left).contains("wincred"));
+        remove_files(&dir).unwrap(); // nothing there
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -218,8 +218,12 @@ _TYPES = {
 }
 
 
-# %F type | %s size | %Y mtime | %A mode | %U user | %G group | %n name (last, so it may contain SEP)
-_FORMAT = SEP.join(["%F", "%s", "%Y", "%A", "%U", "%G", "%n"])
+# %F type | %s size | %Y mtime | %A mode | %U user | %G group | %u, %g their numbers | %n name (last, so it may contain SEP)
+_FORMAT = SEP.join(["%F", "%s", "%Y", "%A", "%U", "%G", "%u", "%g", "%n"])
+_FIELDS = 8  # before the name
+# Names for users and groups by number: (users, groups) -> what each is called. For a listing made in a helper container,
+# whose own user list has nothing to do with the files.
+Names = Callable[[set[str], set[str]], Awaitable[tuple[dict[str, str], dict[str, str]]]]
 _SEP = SEP.encode()
 
 
@@ -239,40 +243,78 @@ def _name(raw: bytes) -> tuple[str, bool]:
         return raw.decode("utf-8", "backslashreplace"), False
 
 
-async def list_dir(cid: str | None, root: str, path: str, run: Runner | None = None) -> dict:
+async def numbers_only(_users: set[str], _groups: set[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Names for a volume: it has no user list, and each container that uses it may call 1000 something else."""
+    return {}, {}
+
+
+async def _name_owners(entries: list[dict], names: Names | None) -> None:
+    """Each entry's "owner" as names; `names` None: the ones `stat` found are the right ones."""
+    users: dict[str, str] = {}
+    groups: dict[str, str] = {}
+    ids = [e.pop("_ids", None) for e in entries]
+    if names:
+        users, groups = await names({i[0] for i in ids if i}, {i[1] for i in ids if i})
+        users, groups = {"0": "root", **users}, {"0": "root", **groups}
+    for e, i in zip(entries, ids):
+        if i and names:
+            e["owner"] = f"{users.get(i[0], i[0])}:{groups.get(i[1], i[1])}"
+
+
+# Of a listing: what comes after it isn't shown, instead of the whole folder being refused (Y4-2). Together below
+# MAX_OUTPUT and sshrun's limit. About 200,000 entries with names of 40 characters.
+LIST_BYTES = 24 * 1024 * 1024
+LINKS_BYTES = 6 * 1024 * 1024
+
+
+async def list_dir(cid: str | None, root: str, path: str, run: Runner | None = None, names: Names | None = None) -> dict:
+    """The folder's entries, folders first. `truncated`: there are more, which nobody has seen."""
     full = confine(root, path)
     end = _record_end()
     # "$P/" (trailing slash) makes find follow the start path when it is a symlink to a directory.
     script = (
         'P="$1"; [ -d "$P" ] || ' + _MISSING_OR_DENIED + '; [ -r "$P" ] && [ -x "$P" ] || { echo "permission denied" >&2; exit 3; }; '
         + _NEED_FIND_STAT
-        + 'find "$P/" -mindepth 1 -maxdepth 1 -exec stat -c "$2" {} + 2>/dev/null; '
+        + 'find "$P/" -mindepth 1 -maxdepth 1 -exec stat -c "$2" {} + 2>/dev/null | head -c "$5"; printf "@@NEXT@@%s\\n" "$4"; '
         # For symlinks, report whether the target is a directory (so the UI can navigate into it).
-        'find "$P/" -mindepth 1 -maxdepth 1 -type l -exec sh -c \'for l; do [ -d "$l" ] && printf "@@LINKDIR@@%s%s\\n" "$l" "$0"; done\' "$4" {} + 2>/dev/null; true'
+        'find "$P/" -mindepth 1 -maxdepth 1 -type l -exec sh -c \'for l; do [ -d "$l" ] && printf "@@LINKDIR@@%s%s\\n" "$l" "$0"; done\' "$4" {} + 2>/dev/null | head -c "$6"; true'
     )
     runner = run or (lambda cmd: _exec(cid, cmd))
-    out = await run_script(runner, script, full, _FORMAT + end, "not a directory", end, path=path, missing="not a directory", what="Listing the folder")
+    out = await run_script(runner, script, full, _FORMAT + end, "not a directory", end, str(LIST_BYTES), str(LINKS_BYTES), path=path, missing="not a directory", what="Listing the folder")
     found = []  # (its path as printed, the entry)
     link_dirs = set()
-    for record in out.split(end.encode() + b"\n"):
+    sep = end.encode() + b"\n"
+    listed, _, links = out.partition(b"@@NEXT@@" + sep)
+    truncated = len(listed) >= LIST_BYTES
+    if truncated:  # the last record is cut somewhere
+        listed = listed[: listed.rfind(sep) + len(sep)] if sep in listed else b""
+    for record in [*listed.split(sep), *links.split(sep)]:
         if record.startswith(b"@@LINKDIR@@"):
             link_dirs.add(posixpath.normpath(record[len(b"@@LINKDIR@@") :]))
         elif e := _entry(record, root):
-            found.append((posixpath.normpath(record.split(_SEP, 6)[6]), e))
+            found.append((posixpath.normpath(record.split(_SEP, _FIELDS)[_FIELDS]), e))
     for name, e in found:
         e["linkToDir"] = e["type"] == "link" and name in link_dirs
     entries = [e for _, e in found]
     if cid is not None and full == "/" and _snapshot_routed(cid):  # Pierside's tools in the snapshot
         entries = [e for e in entries if e["name"] != ".pierside"]
+    await _name_owners(entries, names)
     entries.sort(key=lambda e: (not (e["type"] == "dir" or e["linkToDir"]), e["name"].lower()))
     rel = "/" + posixpath.relpath(full, root) if full != root else "/"
-    return {"path": rel, "entries": entries}
+    return {"path": rel, "entries": entries, **({"truncated": True} if truncated else {})}
 
 
 def _snapshot_routed(cid: str) -> bool:
     from app.services import snapshot
 
     return snapshot.routed(cid)
+
+
+def with_timeout(seconds: str) -> str:
+    """Shell: sets $T to what stops a program after `seconds`, as this `timeout` takes it ("8 PROG" in GNU's and newer
+    BusyBox, "-t 8 PROG" before BusyBox 1.30), or to nothing. Finding the program isn't enough: the wrong form
+    runs nothing."""
+    return f'T=""; if timeout 8 true 2>/dev/null; then T="timeout {seconds}"; elif timeout -t 8 true 2>/dev/null; then T="timeout -t {seconds}"; fi; '
 
 
 SEARCH_LIMIT = 500  # most matches returned
@@ -282,11 +324,12 @@ _GLOB = str.maketrans({"\\": "\\\\", "*": "\\*", "?": "\\?", "[": "\\["})
 
 def _entry(record: bytes, root: str) -> dict | None:
     """One record of `stat -c` output (_FORMAT) as an entry (path relative to root). `unusable`: see _name."""
-    parts = record.split(_SEP, 6)
-    if len(parts) != 7:
+    parts = record.split(_SEP, _FIELDS)
+    if len(parts) != _FIELDS + 1:
         return None
-    ftype, size, mtime, mode, user, group = (p.decode("utf-8", "backslashreplace") for p in parts[:6])
-    name, usable = _name(posixpath.normpath(parts[6]))
+    ftype, size, mtime, mode, user, group, uid, gid = (p.decode("utf-8", "backslashreplace") for p in parts[:_FIELDS])
+    name, usable = _name(posixpath.normpath(parts[_FIELDS]))
+    user, group = uid if user == "UNKNOWN" and uid else user, gid if group == "UNKNOWN" and gid else group  # `stat`'s word for no name
     return {
         **({} if usable else {"unusable": True}),
         "name": posixpath.basename(name),
@@ -296,11 +339,12 @@ def _entry(record: bytes, root: str) -> dict | None:
         "mtime": int(mtime) if mtime.isdigit() else None,
         "mode": mode,
         "owner": f"{user}:{group}",
+        "_ids": (uid, gid),  # for _name_owners, which takes it out
         "linkToDir": False,
     }
 
 
-async def search_names(cid: str | None, root: str, path: str, query: str, run: Runner | None = None) -> dict:
+async def search_names(cid: str | None, root: str, path: str, query: str, run: Runner | None = None, names: Names | None = None) -> dict:
     """Files and folders below `path` whose name contains `query` (any case), at most SEARCH_LIMIT.
     Never looks into /proc, /sys or /dev, doesn't follow symbolic links, and leaves out what the
     user running it may not read ("skipped" says that happened)."""
@@ -316,7 +360,7 @@ async def search_names(cid: str | None, root: str, path: str, query: str, run: R
     script = (
         'P="$1"; [ -d "$P" ] || ' + _MISSING_OR_DENIED + '; [ -r "$P" ] && [ -x "$P" ] || { echo "permission denied" >&2; exit 3; }; '
         + _NEED_FIND_STAT
-        + 'T=""; command -v timeout >/dev/null 2>&1 && T="timeout $4"; '
+        + with_timeout("$4") +
         # From "/" find prints "//proc", hence both spellings. Its complaints come along on the same
         # stream (they start with "find:", paths with "/"), which tells us when folders were skipped.
         # Names with a line break are left out: their second line would read as another path.
@@ -344,12 +388,14 @@ async def search_names(cid: str | None, root: str, path: str, query: str, run: R
         name, ok = _name(raw)
         if ok:
             usable.append(name)
-        elif e := _entry(_SEP * 6 + raw, root):  # `stat` can't be given this name: listed without its details
+        elif e := _entry(_SEP * _FIELDS + raw, root):  # `stat` can't be given this name: listed without its details
+            e.pop("_ids")
             entries.append({**e, "owner": ""})
     end = _record_end()
     for i in range(0, len(usable), 100):
         _code, stat_out, _err = await runner(["stat", "-c", _FORMAT + end, "--", *usable[i : i + 100]])
         entries += [e for e in (_entry(record, root) for record in stat_out.split(end.encode() + b"\n")) if e]
+    await _name_owners(entries, names)
     rel = "/" + posixpath.relpath(full, root) if full != root else "/"
     entries.sort(key=lambda e: (e["path"].count("/"), e["path"].lower()))
     return {"path": rel, "query": query, "entries": entries, "truncated": truncated, "timedOut": timed_out, "skipped": skipped}

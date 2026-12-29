@@ -35,10 +35,10 @@ import time
 
 import aiodocker
 
-from app.services import hostfs
+from app.services import hostenv, hostfs
 from app.services.docker_client import get_docker, query_json
 from app.services.fsbrowse import FsError
-from app.services.helper import HELPER_IMAGE, HELPER_LABEL, _ensure_image, helper_labels
+from app.services.helper import HELPER_IMAGE, HELPER_LABEL, _ensure_image, _remove, helper_labels
 
 log = logging.getLogger("pierside.hostperf")
 
@@ -401,10 +401,7 @@ async def _release() -> None:
     async with _s.helper_lock:
         cid, _s.helper = _s.helper, None
     if cid:
-        try:
-            await get_docker().containers.container(cid).delete(force=True)
-        except Exception:
-            pass
+        await _remove(cid)
 
 
 async def _users() -> dict[int, str]:
@@ -429,7 +426,7 @@ async def _containers() -> dict[str, dict]:
         labels = c.get("Labels") or {}
         out[c["Id"]] = {
             "id": c["Id"][:12],
-            "name": (c.get("Names") or ["/"])[0].lstrip("/"),
+            "name": hostenv.own_name(c),
             "project": labels.get("com.docker.compose.project"),
             "service": labels.get("com.docker.compose.service"),
         }
@@ -667,7 +664,7 @@ async def act(engine: str, pid: int, start: int, action: str) -> dict:
     if signal is None and action != "lower":
         raise FsError("Unknown action", 400)
     args = [str(int(pid)), str(int(start)), signal or "lower"]
-    code, _out, err = await hostfs.ssh_run(["sh", "-c", _ACT, "sh", *args])
+    code, _out, err = await hostfs.ssh_run(["sh", "-c", _ACT, "sh", *args], changes=True)
     text = err.decode("utf-8", "replace").strip()
     via = "ssh"
     denied = lambda t: "not permitted" in t.lower() or "permission denied" in t.lower()  # noqa: E731

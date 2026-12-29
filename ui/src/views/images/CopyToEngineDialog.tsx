@@ -20,6 +20,7 @@ interface CopyJob {
   imageArch: string;
   targetEngine?: { os: string; arch: string; version: string };
   state: "running" | "done" | "error" | "cancelled";
+  cancelling?: boolean;
   phase: "connecting" | "transferring" | "loading";
   bytes: number;
   error: string | null;
@@ -67,8 +68,10 @@ export function CopyToEngineDialog({ image, open, onClose }: { image: string | n
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, image]);
 
+  const starting = useRef(false); // one copy per click, also when two come before the first answer
   const start = async () => {
-    if (!image || !target) return;
+    if (!image || !target || starting.current) return;
+    starting.current = true;
     setError(null);
     try {
       const j = await api.post<CopyJob>("/images/copy", { image, target });
@@ -76,6 +79,8 @@ export function CopyToEngineDialog({ image, open, onClose }: { image: string | n
       setJobId(j.id);
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      starting.current = false;
     }
   };
 
@@ -163,15 +168,15 @@ export function CopyToEngineDialog({ image, open, onClose }: { image: string | n
               )}
             </Box>
           )}
-          <OtherCopies jobs={elsewhere.map((j) => ({ id: j.id, text: `${j.image} to ${j.targetName}`, bytes: j.bytes }))} onCancel={cancel} lost={lost} />
+          <OtherCopies jobs={elsewhere.map((j) => ({ id: j.id, text: `${j.image} to ${j.targetName}`, bytes: j.bytes, cancelling: j.cancelling }))} onCancel={cancel} lost={lost} />
           {error && <Alert severity="error">{error}</Alert>}
         </Stack>
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2 }}>
         {running ? (
           <>
-            <Button variant="outlined" color="error" onClick={() => job && cancel(job.id)}>
-              Cancel copy
+            <Button variant="outlined" color="error" onClick={() => job && cancel(job.id)} disabled={job.cancelling}>
+              {job.cancelling ? "Cancelling…" : "Cancel copy"}
             </Button>
             <Button variant="outlined" onClick={onClose}>
               Continue in background

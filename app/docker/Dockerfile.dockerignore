@@ -1,9 +1,14 @@
 *
 !LICENSE
 !NOTICE
+!THIRD_PARTY_NOTICES.md
+!backend/deb_sources.py
 !app/
 app/node_modules
 app/src-tauri/target
 app/src-tauri/gen
 app/src-tauri/binaries
 app/src-tauri/licenses
+# Built locally, large, not used here (and BuildKit refuses some of the sources' files).
+app/engine/out
+app/engine/sources

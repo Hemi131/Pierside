@@ -123,12 +123,19 @@ export interface CliContextStatus {
 /** How a settings change or a compaction that went through the start screen ended. */
 export type OwnEngineOutcome =
   | { kind: "applied"; pool: string | null }
+  | { kind: "undone" }
   | { kind: "reverted"; error: string }
   | { kind: "failed"; error: string }
   | { kind: "compacted"; before: number; after: number }
   | { kind: "compactRefused" }
   | { kind: "compactInUse" }
   | { kind: "compactFailed"; error: string };
+
+/** Something the desktop app itself has to say (notices.rs). */
+export interface AppNotice {
+  severity: Severity;
+  text: string;
+}
 
 export interface Host {
   kind: HostKind;
@@ -144,6 +151,8 @@ export interface Host {
   /** Error report to POST /diag (needs no token); never throws. */
   diag(body: unknown): void;
   openExternal(url: string): void;
+  /** What the app itself has to say: what waits, and what comes. Returns the end of listening. */
+  appNotices?(show: (n: AppNotice) => void): () => void;
 
   /** A system notification shown by the host itself, whether or not the page reports itself focused. */
   /** Rejects, with the reason for the user, when the system didn't show it (Linux without a notification service, Docker Desktop). */
@@ -241,4 +250,6 @@ export interface Host {
   /** Closing or reloading the page can ask the user first (`beforeunload`). Electron refuses silently instead,
    *  and the app loads its own pages in the window, which mustn't wait for an answer. */
   asksBeforeClosing?: boolean;
+  /** Told what isn't saved or sent yet, so that the program around the UI asks before it quits. */
+  unsavedWork?(edits: string[], uploads: string[]): void;
 }

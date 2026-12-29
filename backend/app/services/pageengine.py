@@ -3,14 +3,15 @@
 A page shows one engine; another window can switch the backend to a different one meanwhile. Volumes,
 images, projects and stacks are addressed by name, and the same names are usual on a test and a production
 server, so a click on the old page must not run on the new engine. The UI therefore sends the engine its page
-shows with every changing request (`?pageEngine=<id>`, ui/src/api/pageEngine.ts), and:
+shows with every changing request, and with those that read the engine's things (`?pageEngine=<id>`,
+ui/src/api/pageEngine.ts), and:
 
   - `PageEngine` (ASGI, inside the token check) refuses the request with 409 when another one is active;
   - `docker_client.get_docker()` calls `check()`, so a switch in the middle of a request refuses its next step
     too, instead of running it on the other engine.
 
 It holds only while the request runs: work started in the background goes on by its own rules (take the client
-once, or know the engine's id). Requests without the parameter aren't bound (reads, the MCP server, older pages).
+once, or know the engine's id). Requests without the parameter aren't bound (Pierside's own settings, the MCP server, older pages).
 """
 
 import json
@@ -19,6 +20,9 @@ from urllib.parse import parse_qs
 
 PARAM = "pageEngine"
 MESSAGE = "Pierside was switched to another engine, so nothing more was done here. Look at the page again before you repeat this."
+
+
+READ_MESSAGE = "Pierside was switched to another engine, which this page doesn't show."
 
 
 class EngineChanged(Exception):
@@ -68,7 +72,8 @@ class PageEngine:
             return await self.app(scope, receive, send)
         if not is_active(engine):
             await send({"type": "http.response.start", "status": 409, "headers": [(b"content-type", b"application/json")]})
-            await send({"type": "http.response.body", "body": json.dumps({"detail": DETAIL}).encode()})
+            detail = {**DETAIL, "message": READ_MESSAGE} if scope.get("method") == "GET" else DETAIL
+            await send({"type": "http.response.body", "body": json.dumps({"detail": detail}).encode()})
             return
         binding = _Binding(engine)
         reset = _binding.set(binding)

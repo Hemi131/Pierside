@@ -7,6 +7,8 @@
 //   model can trigger, sends an answer. The notification only brings the person back.
 // - Only short-lived answers (see answersFor in match.ts). Lasting trust, "Add to connection", scripts
 //   and change plans are answered in Pierside's own window.
+// - The token goes only to a backend that has just proved it knows it (proof.ts): another program can be
+//   on the port. That needs Pierside 2.9.0.
 // - The backend's token stays in this module's memory: never in $.state, a log, a toast, a
 //   notification or a result.
 
@@ -15,8 +17,9 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Question, View } from '../types'
 import { findServers, parsePort, type PiersideServer } from './config'
-import { anchorOf, answersFor, codesIn, isOurs, keyOf, tooLong, type Answer, type Call } from './match'
+import { anchorOf, answersFor, codesIn, connOf, isOurs, keyOf, tooLong, type Answer, type Call } from './match'
 import { dueNotifications, headlineOf, notificationText, statusText } from './notify'
+import { PROOF_AGE_MS, proves } from './proof'
 import { ARM_MS, BAND, Shown, shownKey } from './timing'
 
 const EMPTY: View = { questions: [], armed: [], note: null, anchors: {}, placed: [] }
@@ -27,14 +30,16 @@ const POLL_MS = 1000
 const LINGER_MS = 600_000
 const RUN_TIMEOUT_MS = 10_000
 
-type Conn = { port: number; token: string }
+/** `at`: when it last proved itself or answered. */
+type Conn = { port: number; token: string; at: number }
 type ResolveArg = Parameters<EngineInterface['ui']['resolve']>[0]
 
 // Module state: a reload starts it over, which only means asking Pierside again.
 let servers: PiersideServer[] = []
 let notifications = true
 const conns = new Map<string, Conn>()
-const codes = new Set<string>()
+/** Codes and running calls, both by connection (connOf). */
+const codes = new Map<string, Set<string>>()
 const inFlight = new Map<string, Call[]>()
 /** When a question first came from Pierside (for the notification, not for the buttons: see `shown`). */
 const seenAt = new Map<string, number>()
@@ -53,6 +58,10 @@ function backendKey(s: PiersideServer): string {
   return `${s.prefix.join(' ')}|${s.container}`
 }
 
+function connKey(s: PiersideServer): string {
+  return connOf({ backend: backendKey(s), profileId: s.profileId })
+}
+
 async function loadServers($: EngineInterface): Promise<void> {
   const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
   const cwd = await $.session.cwd()
@@ -63,8 +72,15 @@ async function loadServers($: EngineInterface): Promise<void> {
       return null
     }
   }
-  const claudeJson = home ? await readOr(`${home}/.claude.json`) : null
+  // Where Claude Code keeps it: CLAUDE_CONFIG_DIR, else the home folder.
+  const dir = (await $.env.get('CLAUDE_CONFIG_DIR')) || home
+  const claudeJson = dir ? await readOr(`${dir}/.claude.json`) : null
   servers = findServers(typeof claudeJson === 'string' ? claudeJson : null, cwd)
+}
+
+/** Whether the backend that has this token answers on the port; the token isn't sent. */
+function isPierside($: EngineInterface, port: number, token: string): Promise<boolean> {
+  return proves(token, port, (path) => $.http.fetch(`http://127.0.0.1:${port}${path}`, { timeoutMs: PROOF_AGE_MS, redirect: 'manual' }))
 }
 
 async function connect($: EngineInterface, s: PiersideServer): Promise<Conn | null> {
@@ -75,8 +91,8 @@ async function connect($: EngineInterface, s: PiersideServer): Promise<Conn | nu
     if (!p) return null
     const token = await run(['exec', s.container, 'cat', '/run/pierside-token'])
     const t = token.exitCode === 0 ? token.stdout.trim() : ''
-    if (!t) return null
-    return { port: p, token: t }
+    if (!t || !(await isPierside($, p, t))) return null
+    return { port: p, token: t, at: await $.clock.now() }
   } catch {
     return null
   }
@@ -87,6 +103,10 @@ async function call($: EngineInterface, s: PiersideServer, path: string, body?: 
   const key = backendKey(s)
   for (let attempt = 0; attempt < 2; attempt++) {
     let c = conns.get(key)
+    if (c && (await $.clock.now()) - c.at > PROOF_AGE_MS && !(await isPierside($, c.port, c.token))) {
+      conns.delete(key)
+      c = undefined
+    }
     if (!c) {
       const fresh = await connect($, s)
       if (!fresh) return null
@@ -103,6 +123,7 @@ async function call($: EngineInterface, s: PiersideServer, path: string, body?: 
         conns.delete(key)
         continue
       }
+      c.at = await $.clock.now()
       return r
     } catch {
       conns.delete(key)
@@ -157,7 +178,7 @@ async function tick($: EngineInterface): Promise<void> {
       await notifyWaiting($, [], now)
       return
     }
-    const ours = { profiles: new Set(servers.map((s) => s.profileId)), codes, inFlight }
+    const ours = { connections: new Set(servers.map(connKey)), codes, inFlight }
     const questions: Question[] = []
     let unreachable: string | null = null
     const done = new Set<string>()
@@ -167,7 +188,7 @@ async function tick($: EngineInterface): Promise<void> {
       done.add(key)
       const r = await call($, s, '/mcp-access/requests')
       if (!r || !r.ok) {
-        if ((inFlight.get(s.profileId) ?? []).length > 0) unreachable = s.name
+        if ((inFlight.get(connKey(s)) ?? []).length > 0) unreachable = s.name
         continue
       }
       let list: unknown
@@ -177,7 +198,8 @@ async function tick($: EngineInterface): Promise<void> {
         continue
       }
       if (!Array.isArray(list)) continue
-      for (const q of list as Question[]) {
+      for (const raw of list as Question[]) {
+        const q: Question = { ...raw, backend: key }
         if (isOurs(q, ours) && !answered.has(keyOf(q)) && !questions.some((x) => keyOf(x) === keyOf(q))) questions.push(q)
       }
     }
@@ -185,7 +207,7 @@ async function tick($: EngineInterface): Promise<void> {
     for (const q of questions) {
       if (!seenAt.has(keyOf(q))) seenAt.set(keyOf(q), now)
       if (q.kind === 'session' || q.kind === 'access') lingerUntil = Math.max(lingerUntil, now + LINGER_MS)
-      anchors[keyOf(q)] = anchorOf(q, inFlight.get(q.profileId) ?? [])
+      anchors[keyOf(q)] = anchorOf(q, inFlight.get(connOf(q)) ?? [])
     }
     const running = runningIds()
     for (const id of [...placedNow]) if (!running.has(id)) placedNow.delete(id)
@@ -226,9 +248,9 @@ async function answer($: EngineInterface, q: Question, a: Answer, place: string)
   // The press itself is the check: an allowing answer needs the question to have been on screen, and no
   // answer a moment ago (the second half of a double click).
   const now = await $.clock.now()
-  if (a.allows && !shown.ready(place, k, now)) return
+  if (a.allows ? !shown.ready(place, k, now) : shown.justAnswered(now)) return
   shown.answer(now)
-  const s = servers.find((x) => x.profileId === q.profileId)
+  const s = servers.find((x) => connKey(x) === connOf(q)) // the backend that asked, never another with the same connection
   if (!s) return
   const r = await call($, s, `/mcp-access/requests/${encodeURIComponent(q.id)}`, { decision: a.decision, createdAt: q.createdAt, answeredIn: 'Claude Code' })
   if (r?.ok) {
@@ -266,7 +288,7 @@ function questionBox($: EngineInterface, e: ResolveArg, q: Question, v: View, mo
   const elsewhere =
     q.kind === 'session'
       ? 'To trust it for longer, answer in Pierside.'
-      : q.kind === 'access'
+      : q.kind === 'access' && !tooLong(q)
         ? 'To add it to the connection for good, answer in Pierside.'
         : q.kind === 'script' || q.kind === 'plan'
           ? "Review it and answer in Pierside's window."
@@ -346,18 +368,18 @@ export const register: Register = (on, options) => {
       s = serverOfTool(e.tool)
     }
     if (!s) return next(e)
-    const profile = s.profileId
+    const conn = connKey(s)
     const record: Call = { id: e.tool_use_id, tool: e.tool.slice(`mcp__${s.toolPrefix}__`.length), startedAt: await $.clock.now() }
-    inFlight.set(profile, [...(inFlight.get(profile) ?? []), record])
+    inFlight.set(conn, [...(inFlight.get(conn) ?? []), record])
     void tick($)
     try {
       const result = await next(e)
-      if (typeof result.text === 'string') codesIn(result.text).forEach((c) => codes.add(c))
+      if (typeof result.text === 'string') codes.set(conn, new Set([...(codes.get(conn) ?? []), ...codesIn(result.text, result.isError === true)]))
       return result
     } finally {
       inFlight.set(
-        profile,
-        (inFlight.get(profile) ?? []).filter((c) => c !== record),
+        conn,
+        (inFlight.get(conn) ?? []).filter((c) => c !== record),
       )
       placedNow.delete(record.id)
       void tick($)
@@ -393,9 +415,9 @@ export const register: Register = (on, options) => {
     if (ids.length === 0) return next(e)
     const v = await read($, view)
     const mine = ids.flatMap((id) => questionsOf(v, id))
-    for (const id of ids) markPlaced($, id, questionsOf(v, id).length > 0, v)
+    for (const id of ids) markPlaced($, id, questionsOf(v, id).length > 0 && p.onScreen !== null, v)
+    await markDrawn($, `group ${ids[0]}`, p.onScreen !== null ? (mine[0] ?? null) : null)
     if (mine.length === 0) return next(e)
-    await markDrawn($, `group ${ids[0]}`, mine[0]!)
     const group = await next(e)
     const { Box } = $.ui.resolve(e)
     return (
@@ -415,7 +437,7 @@ export const register: Register = (on, options) => {
       return !anchor || !v.placed.includes(anchor)
     })
     const q = rest[0]
-    await markDrawn($, BAND, e.props.hasSurvey ? null : (q ?? null))
+    await markDrawn($, BAND, e.props.hasSurvey || e.props.isCollapsed ? null : (q ?? null)) // collapsed: nothing of it is on screen
     if (e.props.hasSurvey || (!q && !v.note)) return next(e)
     const { Box, Text } = $.ui.resolve(e)
     if (!q) {

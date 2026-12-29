@@ -17,8 +17,11 @@ export interface OutputLine {
 /** Exit code reported for a command stopped with cancel() (never mistaken for success). */
 export const CANCELLED = -2;
 
+/** The connection to the server was lost while the command ran: how it ended isn't known (the output says so). */
+export const LOST = -3;
+
 export interface Run {
-  done: Promise<number>; // exit code, or CANCELLED
+  done: Promise<number>; // exit code, CANCELLED or LOST
   cancel: () => void;
 }
 
@@ -88,6 +91,7 @@ export function pollJob(start: () => Promise<{ id: string }>, base: string, seen
       since = r.next;
       if (r.state !== "running") {
         if (seenRef !== null) markJobSeen(`${seenRef}${id}`); // watched to its end: the notification center's entry is read
+        if (r.state === "lost") return LOST;
         const code = r.state === "cancelled" ? CANCELLED : (r.code ?? -1);
         return stopped && code !== 0 ? CANCELLED : code; // 0 = it had finished before the cancel arrived
       }

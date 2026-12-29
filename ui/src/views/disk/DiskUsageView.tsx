@@ -190,8 +190,8 @@ export function DiskUsageView() {
     if (!ok) return;
     setBusy(def.kind);
     try {
-      const r = await api.post<{ deleted: number; spaceReclaimed: number }>(`/system/prune/${def.kind}`);
-      toast("success", `${def.label}: ${r.deleted} removed, ${formatBytes(r.spaceReclaimed)} reclaimed`);
+      const r = await api.post<{ deleted: number; spaceReclaimed: number; kept?: string[] }>(`/system/prune/${def.kind}`);
+      toast("success", `${def.label}: ${r.deleted} removed, ${formatBytes(r.spaceReclaimed)} reclaimed${r.kept?.length ? `. Kept, as Pierside is working on ${r.kept.length === 1 ? "it" : "them"}: ${r.kept.join(", ")}` : ""}`);
     } catch (e) {
       toast("error", (e as Error).message);
     } finally {

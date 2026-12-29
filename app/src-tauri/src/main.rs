@@ -8,5 +8,10 @@ fn main() {
         pierside_app_lib::uninstall_cleanup();
         return;
     }
+    // The installer: the `pierside` command (bin\pierside.exe) on the user's PATH.
+    if std::env::args().nth(1).as_deref() == Some("--install-command") {
+        pierside_app_lib::install_command();
+        return;
+    }
     pierside_app_lib::run();
 }

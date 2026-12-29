@@ -23,6 +23,7 @@ whoever may write in the folder could swap that name for a link, and root's chow
 it. A new folder, which can't be held open like that, is given with `chown -h`.
 """
 
+import logging
 import posixpath
 import secrets
 import tarfile
@@ -32,7 +33,10 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 import aiodocker
 
 from app.services.docker_client import STREAM_TIMEOUT, get_docker
-from app.services.fsbrowse import _MISSING_OR_DENIED, PREVIEW_LIMIT, FsError, confine, read_preview, run_in, run_script, version_of
+from app.services.engines import engines
+from app.services.fsbrowse import _MISSING_OR_DENIED, PREVIEW_LIMIT, FsError, confine, exec_with, read_preview, run_in, run_script, version_of
+
+log = logging.getLogger("pierside.fswrite")
 
 MAX_UPLOAD = 4 * 1024**3
 MAX_EDIT = PREVIEW_LIMIT  # what the preview shows is what can be edited
@@ -111,8 +115,13 @@ async def _as_root_then_user(change: Callable[[str], Awaitable], owner: Owner):
 # A disk that fills up meanwhile would leave it cut short, so its old contents are kept as "$B" (a new file)
 # first and put back when that happens; without room for them nothing is changed. If even that fails, "$B"
 # stays and the message names it. Signals wait until the file is whole again. Also hostfs's.
+# `set -C` refuses a regular file that is there, but opens a FIFO or a link to one, whose maker would then read
+# the old contents: before anything is written, the open "$B" must be a regular, empty file of ours (as root on
+# a share that maps root to nobody: of the owner "$P" got).
 OVERWRITE = (
     '( : >> "$F" ) || exit 1; trap "" HUP INT TERM; umask 077; set -C; { set +C; '
+    'if ! { [ -f /proc/self/fd/8 ] && [ ! -s /proc/self/fd/8 ] && { [ -O /proc/self/fd/8 ] || [ "$(stat -L -c %u /proc/self/fd/8)" = "$(stat -L -c %u -- "$P")" ]; }; }; then '
+    'echo "Something else is at $B, so $F wasn\'t changed" >&2; exit 1; fi; '
     'cat -- "$F" >&8 || { rm -f -- "$B"; echo "Its old contents couldn\'t be kept meanwhile, so $F wasn\'t changed" >&2; exit 1; }; '
     'if ! cat -- "$P" > "$F"; then '
     'if cat /proc/self/fd/8 > "$F"; then rm -f -- "$B"; echo "$F has its old contents again" >&2; '
@@ -162,8 +171,11 @@ _PLACE = (
 _RECEIVE = _PART + 'if [ -e "$4" ]; then umask 077; else umask 022; fi; set -C; { set +C; head -c "$3" >&9 || exit 1; ' + _PUT + '} 9> "$2" || exit 1'
 
 
-async def upload(cid: str, directory: str, name: str, size: int, body: AsyncIterator[bytes], root: str = "/", owner: Owner = None) -> str:
+async def upload(cid: str, directory: str, name: str, size: int, body: AsyncIterator[bytes], root: str = "/", owner: Owner = None, archive: bool = True) -> str:
+    """`archive=False`: never through the archive API, which mounts a host folder again by its path for every
+    call, so whoever can put a link there meanwhile chooses where it writes (hostfs)."""
     directory = confine(root, directory)
+    engine = engines.active_id
     if size > MAX_UPLOAD:
         raise FsError("Files larger than 4 GB can't be uploaded here", 413)
     name = _check_name(name)
@@ -172,7 +184,7 @@ async def upload(cid: str, directory: str, name: str, size: int, body: AsyncIter
     user, fast, old = await _as_root_then_user(lambda user: _probe(cid, directory, name, user), owner)
     part = _temp_name("part")
     chunks = _Body(body, size)
-    if fast:
+    if fast and archive:
         info = _new_entry(part, owner)
         info.size = size
         if old:
@@ -180,9 +192,13 @@ async def upload(cid: str, directory: str, name: str, size: int, body: AsyncIter
         try:
             await _put_archive(cid, directory, _tar(info, chunks), keep_owner=owner is not None)
         except Exception as e:
-            await _remove(cid, posixpath.join(directory, part), user)
+            await _remove(cid, posixpath.join(directory, part), user, engine)
             raise chunks.error or _put_failed(e)
-        await run_script(_runner(cid, user), _PLACE, directory, part, str(size), name, "", path=target, what="Putting the upload in place")
+        try:
+            await run_script(_runner(cid, user), _PLACE, directory, part, str(size), name, "", path=target, what="Putting the upload in place")
+        except Exception:
+            await _remove(cid, posixpath.join(directory, part), user, engine)  # refused before its script ran (an engine switch)
+            raise
     else:
         try:
             await run_script(_runner(cid, user, chunks), _RECEIVE, directory, part, str(size), name, _chown_arg(user, owner), path=target, what="The upload")
@@ -197,11 +213,12 @@ async def _probe(cid: str, directory: str, name: str, user: str) -> tuple[str, b
     created there through exec, as `user`; if the archive API finds that same file, it writes where the
     container looks. The probe is always removed."""
     probe = _temp_name("probe")
+    engine = engines.active_id
     out = await run_script(_runner(cid, user), _PROBE, directory, probe, name, path=directory, what="Preparing the upload")
     try:
         return user, await _archive_has(cid, posixpath.join(directory, probe)), out.strip() == b"old"
     finally:
-        await _remove(cid, posixpath.join(directory, probe), user)
+        await _remove(cid, posixpath.join(directory, probe), user, engine)
 
 
 async def _archive_has(cid: str, path: str) -> bool:
@@ -214,13 +231,25 @@ async def _archive_has(cid: str, path: str) -> bool:
         return False
 
 
-async def _remove(cid: str, path: str, user: str) -> None:
-    """Remove a temporary file with plain `rm` (no shell needed). Never raises: the change's own error is
-    the one to report."""
+async def _remove(cid: str, path: str, user: str, engine: str) -> None:
+    """Remove a temporary file with plain `rm` (no shell needed), on the engine it was made on: another one may be
+    active by now, and then it goes through a connection of its own. Never raises: the change's own error is the
+    one to report."""
+    from app.services.engine_client import close_engine, open_engine
+
+    rm = ["rm", "-f", "--", path]
     try:
-        await run_in(cid, ["rm", "-f", "--", path], user=user)
-    except Exception:
-        pass
+        if engines.active_id == engine:
+            await run_in(cid, rm, user=user)
+            return
+        docker = tunnel = None
+        try:
+            docker, tunnel = await open_engine(engine, f"tidy-{secrets.token_hex(4)}")
+            await exec_with(docker, cid, rm, user=user)
+        finally:
+            await close_engine(docker, tunnel)
+    except Exception as e:
+        log.info("can't remove %s after an upload that broke off: %s", posixpath.basename(path), e)
 
 
 def _new_entry(name: str, owner: Owner) -> tarfile.TarInfo:

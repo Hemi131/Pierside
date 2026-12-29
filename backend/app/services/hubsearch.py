@@ -269,21 +269,32 @@ async def tags(ref_text: str, page: int = 0, q: str = "", engine_id: str | None 
     page = max(0, min(int(page), 200))
     q = (q or "").strip()[:MAX_QUERY]
     hub = _hub_repo(ref)
-    key = ("tags", ref.name, page, q.lower(), None if hub else engine_id)
-    hit = _recall(key)
+    # Hub's own answer is the same for everyone; one read with an engine's login is that engine's only.
+    hub_key, key = ("tags", ref.name, page, q.lower(), None), ("tags", ref.name, page, q.lower(), engine_id)
+    hit = (_recall(hub_key) if hub else None) or _recall(key)
     if hit is not None:
         return hit
+    hidden = False
     if hub:
         namespace, name = hub
         params = {"page": page + 1, "page_size": TAG_PAGE_SIZE, "ordering": "last_updated", **({"name": q} if q else {})}
         async with _session() as http:
             try:
                 body = await _get_json(http, f"{HUB}/v2/namespaces/{namespace}/repositories/{name}/tags", params)
-                return _remember(key, {"ref": ref.name, "source": "hub", "page": page, "pageSize": TAG_PAGE_SIZE, **parse_tags(body)})
+                return _remember(hub_key, {"ref": ref.name, "source": "hub", "page": page, "pageSize": TAG_PAGE_SIZE, **parse_tags(body)})
+            except registry.NotFound:
+                hidden = True  # or it doesn't exist: Hub says the same for both, the registry with a login doesn't
             except (ShapeChanged, aiohttp.ClientError, asyncio.TimeoutError, ValueError, registry.RateLimited, registry.Unreachable) as e:
                 # Hub's web API failed: the registry's own list still names the tags.
                 log.info("Docker Hub's tag list for %s failed, asking the registry: %s", ref.name, e)
-    names = await _registry_tags(ref, engine_id)
+    try:
+        names = await _registry_tags(ref, engine_id)
+    except (registry.AuthRequired, registry.NotFound) as e:
+        if hidden:
+            raise registry.NotFound(f"Docker Hub has no repository {ref.repo}, or it is private and the engine's docker login can't read it") from e
+        if isinstance(e, registry.NotFound):
+            raise registry.NotFound("The registry has no such repository") from e
+        raise
     if q:
         names = [n for n in names if q.lower() in n.lower()]
     names.sort(key=lambda n: (n != "latest", n))

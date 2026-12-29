@@ -14,7 +14,7 @@
  */
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { api } from "./ddclient";
-import { CANCELLED, pollJob, runDockerCli, type OutputLine, type Run } from "./cli";
+import { CANCELLED, LOST, pollJob, runDockerCli, type OutputLine, type Run } from "./cli";
 import { markJobSeen } from "./notifications";
 import { host } from "../host";
 import { hostInfo } from "../hooks/useHostInfo";
@@ -245,7 +245,7 @@ function prune() {
 function finish(b: Live, code: number) {
   b.code = code;
   b.endedAt = Date.now();
-  b.state = code === 0 ? "done" : code === CANCELLED ? "stopped" : "failed";
+  b.state = code === 0 ? "done" : code === CANCELLED ? "stopped" : code === LOST ? "lost" : "failed";
   if (b.flush !== undefined) {
     window.clearTimeout(b.flush);
     flushLines(b);

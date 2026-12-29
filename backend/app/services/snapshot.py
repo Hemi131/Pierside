@@ -52,7 +52,7 @@ from typing import NamedTuple
 
 import aiodocker
 
-from app.services import debughelper
+from app.services import debughelper, helper
 from app.services.docker_client import STREAM_TIMEOUT, get_docker
 from app.services.helper import HELPER_IDLE_S, HELPER_LABEL, OWNER_LABEL, busy, helper_labels, install_id, lease
 
@@ -169,7 +169,7 @@ async def take(docker: aiodocker.Docker, cid: str) -> Snap:
     gen = generation(info)
     if _after_inspect is not None:
         await _after_inspect()
-    labels = [f"LABEL {HELPER_LABEL}={SNAPSHOT_LABEL}", f"LABEL {OWNER_LABEL}={install_id()}", f"LABEL {HELPER_LABEL}.snapshot={info['Id']}"]
+    labels = [f"LABEL {HELPER_LABEL}={SNAPSHOT_LABEL}", f"LABEL {OWNER_LABEL}={install_id()}", f"LABEL {helper.RUN_LABEL}={helper._run}", f"LABEL {HELPER_LABEL}.snapshot={info['Id']}"]
     image = (await docker._query_json("commit", method="POST", params={"container": info["Id"], "pause": "false", "changes": "\n".join(labels)}, data={}))["Id"]
     try:
         after = await inspect(docker, info["Id"])
@@ -268,28 +268,27 @@ async def run_in(docker: aiodocker.Docker, sid: str, cmd: list[str], stdin=None,
     return await exec_with(docker, sid, [BUSYBOX, *cmd], user="0", stdin=stdin, env=[NO_PATH, *(env or [])])
 
 
-async def _remove_container(docker: aiodocker.Docker, cid: str | None, volumes: bool = False) -> None:
-    if not cid:
-        return
-    try:
-        await docker._query_json(f"containers/{cid}", method="DELETE", params={"force": "true", "v": "true" if volumes else "false"})
-    except (aiodocker.DockerError, OSError, asyncio.TimeoutError):
-        pass
+async def _remove_container(docker: aiodocker.Docker, cid: str | None) -> None:
+    if cid:
+        await helper.discard(docker, cid, [_container(cid)])
+
+
+def _container(cid: str) -> helper.Step:
+    return f"containers/{cid}", {"force": "true", "v": "true"}  # with its anonymous volume (TOOLS)
 
 
 async def _remove_image(docker: aiodocker.Docker, image: str) -> None:
     """Delete a commit of ours (never forced: one still in use stays, and goes with the next sweep)."""
-    try:
-        await docker._query_json(f"images/{image}", method="DELETE")
-    except (aiodocker.DockerError, OSError, asyncio.TimeoutError):
-        pass
+    await helper.discard(docker, image, [(f"images/{image}", {})])
 
 
 async def discard(snap: Snap, *containers: str | None) -> None:
-    for cid in containers:
-        await _remove_container(snap.docker, cid, volumes=True)
+    """The throwaways, then the commit they are made from; tried again later when the engine can't be reached."""
+    steps = [_container(cid) for cid in containers if cid]
     if snap.commit:
-        await _remove_image(snap.docker, snap.image)
+        steps.append((f"images/{snap.image}", {}))
+    if steps:
+        await helper.discard(snap.docker, snap.image, steps)
 
 
 # ---- archive API: stat, and one entry from a throwaway into the container -----------------------------
@@ -657,6 +656,23 @@ async def close(sid: str) -> None:
         await discard(shell.snap, shell.sid, shell.pristine)
 
 
+async def unwritten(seconds: float = 3) -> list[dict]:
+    """The snapshot shells, open or kept, with changes nobody wrote back: what an engine switch would delete.
+    `files` None: the engine didn't say in time."""
+
+    async def one(shell: Shell) -> dict:
+        try:
+            async with asyncio.timeout(seconds):
+                files = sum(not c["applied"] for c in await changes(shell))
+        except aiodocker.DockerError as e:
+            files = 0 if e.status == 404 else None
+        except Exception:
+            files = None
+        return {"kind": "snapshot", "name": (shell.snap.info.get("Name") or shell.snap.cid[:12]).lstrip("/"), "files": files}
+
+    return [x for x in await asyncio.gather(*(one(s) for s in _shells.values() if s.snap.commit)) if x["files"] != 0]
+
+
 _KINDS = {0: "modified", 1: "added", 2: "deleted"}
 
 
@@ -767,11 +783,12 @@ def forget() -> None:
     _shells.clear()
 
 
-async def stale_images(docker: aiodocker.Docker | None = None) -> list[str]:
-    """Commits of this install on the active engine (a previous run's, at startup)."""
+async def stale_images(docker: aiodocker.Docker | None = None, before: bool = False) -> list[str]:
+    """Commits of this install on the active engine (a previous run's, at startup). `before`: as in
+    helper.stale_helpers."""
     docker = docker or get_docker()
     filters = json.dumps({"label": [f"{HELPER_LABEL}={SNAPSHOT_LABEL}", f"{OWNER_LABEL}={install_id()}"]})
-    return [i["Id"] for i in await docker._query_json("images/json", params={"filters": filters}) or []]
+    return [i["Id"] for i in await docker._query_json("images/json", params={"filters": filters}) or [] if not before or helper.from_before(i.get("Labels"))]
 
 
 async def sweep_images(only: list[str] | None = None, docker: aiodocker.Docker | None = None) -> None:

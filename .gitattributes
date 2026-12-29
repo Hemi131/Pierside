@@ -5,6 +5,8 @@
 Makefile text eol=lf
 # Read by backend/licenses.sh (a CR would become part of the last licence name).
 backend/licenses-allowed.txt text eol=lf
+# Installed by the image build.
+backend/*.txt text eol=lf
 # docker-desktop/Dockerfile has a heredoc, whose end marker must be the whole line.
 Dockerfile text eol=lf
 *.dockerignore text eol=lf

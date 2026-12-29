@@ -1,7 +1,7 @@
 import { ReactNode } from "react";
 import { Box, Button, CircularProgress, Stack, Typography } from "@mui/material";
 import { navigate } from "../hooks/useRoute";
-import { activateEngine, isSignedOut, requestSignIn } from "../views/engines/engineApi";
+import { activateEngine, isSignedOut, requestSignIn, switchFailed } from "../views/engines/engineApi";
 import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
 import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
 import { useEngine } from "../hooks/useEngine";
@@ -21,7 +21,7 @@ export function EngineGate({ children }: { children: ReactNode }) {
         </Typography>
         <Stack direction="row" spacing={1} justifyContent="center" sx={{ mt: 2 }}>
           {remote && (
-            <Button variant="contained" onClick={() => void activateEngine("local").catch((e) => window.alert((e as Error).message))}>
+            <Button variant="contained" onClick={() => void activateEngine("local").catch((e) => switchFailed(e, (m) => window.alert(m)))}>
               Switch to local engine
             </Button>
           )}
@@ -44,7 +44,7 @@ export function EngineGate({ children }: { children: ReactNode }) {
           <Button variant="contained" onClick={() => void requestSignIn(engine.engine!.id)}>
             Sign in…
           </Button>
-          <Button variant="outlined" onClick={() => void activateEngine("local").catch((e) => window.alert((e as Error).message))}>
+          <Button variant="outlined" onClick={() => void activateEngine("local").catch((e) => switchFailed(e, (m) => window.alert(m)))}>
             Switch to local engine
           </Button>
           <Button variant="outlined" onClick={() => navigate("engines")}>
@@ -64,7 +64,7 @@ export function EngineGate({ children }: { children: ReactNode }) {
           {engine.error}
         </Typography>
         <Stack direction="row" spacing={1} justifyContent="center">
-          <Button variant="contained" onClick={() => void activateEngine("local").catch((e) => window.alert((e as Error).message))}>
+          <Button variant="contained" onClick={() => void activateEngine("local").catch((e) => switchFailed(e, (m) => window.alert(m)))}>
             Switch to local engine
           </Button>
           <Button variant="outlined" onClick={() => navigate("engines")}>

@@ -4,7 +4,8 @@ Compose labels every container with its project's config files and working direc
 labels vanish with the containers (`docker compose down`). This registry records them while the
 project exists, so Pierside can bring a project back up later, and keeps the Up/Down options the
 user chose. Labels an image could have brought are not believed (composelabels.py): an entry's `source` says who
-vouches for its location, and without one the user is asked before it is used. Stored in the extension's data volume next to the engine registry.
+vouches for its location, and without one the user is asked before it is used; `optionsFrom` says it for the
+options, which no label vouches for. Stored in the extension's data volume next to the engine registry.
 
 The user can switch off keeping projects whose containers are gone (`keepRemoved`, compose-settings.json):
 then `observe` forgets a project once a listing shows none of its containers, except one that was never
@@ -24,6 +25,14 @@ log = logging.getLogger("pierside.compose")
 
 REGISTRY = os.path.join(DATA_DIR, "compose.json")
 SETTINGS = os.path.join(DATA_DIR, "compose-settings.json")  # apart: compose.json's keys are engine ids
+
+
+def unset_env_file(options: object) -> None:
+    """Up to 2.7.2 the options stored an env file field nobody filled in as "". Since then that means "none, not
+    the recorded ones either" and is only stored when the user emptied it; `optionsFrom` tells such options apart."""
+    up = options.get("up") if isinstance(options, dict) else None
+    if isinstance(up, dict) and up.get("envFile") == "":
+        del up["envFile"]
 
 
 class ComposeRegistry:
@@ -66,7 +75,12 @@ class ComposeRegistry:
         self._loaded = True
         try:
             with open(REGISTRY, encoding="utf-8") as f:
-                self.data = json.load(f)
+                data = json.load(f)
+            for projects in data.values():
+                for entry in projects.values():
+                    if not entry.get("optionsFrom"):
+                        unset_env_file(entry.get("options"))
+            self.data = data
         except FileNotFoundError:
             pass
         except Exception as e:
@@ -123,13 +137,17 @@ class ComposeRegistry:
         if self._place(entry, loc, "compose"):
             self._save()
 
-    def confirm(self, engine_id: str, name: str, shown: dict) -> dict:
-        """The user says the location they were shown is theirs. KeyError: not remembered; ValueError: it is
-        another one by now."""
+    def confirm(self, engine_id: str, name: str, shown: dict, options: dict | None = None) -> dict:
+        """The user says the location and the options they were shown are theirs. KeyError: not remembered;
+        ValueError: they are others by now. Without `options` (none were sent) only the location is confirmed."""
         self._load()
         entry = self.data.get(engine_id, {})[name]
         if not composelabels.same(entry, shown):
             raise ValueError("The project's Compose file changed meanwhile, so nothing was confirmed. Look again.")
+        if options is not None:
+            if composelabels.up_options(options) != composelabels.up_options(entry.get("options")):
+                raise ValueError("The project's options changed meanwhile, so nothing was confirmed. Look again.")
+            entry["optionsFrom"] = "user"
         entry["source"] = "user"
         self._save()
         return entry
@@ -149,6 +167,7 @@ class ComposeRegistry:
             entry["workingDir"] = working_dir
         if options is not None:
             entry["options"] = options
+            entry["optionsFrom"] = "user"
         self._save()
         return entry
 

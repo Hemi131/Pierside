@@ -38,7 +38,7 @@ from dataclasses import replace
 from typing import Any
 
 from app.services import composelabels, credentials, hostenv, hostfs, imageupdates, mcp_question, scanner, updates
-from app.services.composereg import registry as composereg
+from app.services.composereg import registry as composereg, unset_env_file
 from app.services.engines import LOCAL_ID, EngineConfig, engines, fingerprint, key_path
 from app.services.forwards import forwards
 from app.services.mcp_access import CONFIRM_MODES, Profile, approvals, bad_entry, profiles
@@ -288,7 +288,7 @@ def export(sections: list[str], password: str | None = None, view_prefs: dict | 
         out["compose"] = {
             "keepRemoved": composereg.keep_removed,
             "engines": {
-                eid: {name: {"configFiles": e.get("configFiles") or [], "workingDir": e.get("workingDir") or "", "envFiles": e.get("envFiles") or [], "options": e.get("options") or {}} for name, e in projects.items()}
+                eid: {name: {"configFiles": e.get("configFiles") or [], "workingDir": e.get("workingDir") or "", "envFiles": e.get("envFiles") or [], "options": e.get("options") or {}, "optionsFrom": e.get("optionsFrom")} for name, e in projects.items()}
                 for eid, projects in composereg.data.items()
                 if eid in known and projects
             },
@@ -468,11 +468,13 @@ def _to_check(file: dict, emap: dict, secret: dict, proven: set[str]) -> list[st
 
 def _check_ssh(data: Any, emap: dict, file: dict) -> dict:
     items = _ssh_entries(file)
-    notes = []
+    notes, shown = [], []
     for e in items:
         m = emap[e["id"]] if e["id"] in emap else None
         if m is None:
             continue
+        if m["how"] == "new" and e.get("publicHost"):  # its address is shown with the engines; this one is where a click on a port leads
+            shown.append({"label": m["toName"], "lines": [f"Links to its published ports open {e['publicHost']}"]})
         if m["how"] == "existing":
             notes.append(f"{e['name']}: already here as {m['toName']}; kept as it is.")
         elif m["toName"] != m["name"]:
@@ -480,7 +482,7 @@ def _check_ssh(data: Any, emap: dict, file: dict) -> dict:
         if e.get("secretNotSaved") is True and m["how"] != "existing":
             what = "its key's passphrase" if e.get("authKind") == "key" else "its password"
             notes.append(f"{e['name']}: {what} wasn't remembered by Pierside, so it isn't in the file: sign in to it after importing.")
-    return {"count": len(items), "conflicts": [], "notes": notes}
+    return {"count": len(items), "conflicts": [], "notes": notes, "items": shown}
 
 
 def _apply_ssh(data: dict, emap: dict, chosen: set, secret: dict) -> dict:
@@ -720,19 +722,30 @@ def _clean_commands(data: Any) -> list[dict]:
     return out
 
 
-def _command_match(c: dict, existing: list[dict]) -> int | None:
-    for i, e in enumerate(existing):
-        if (c["id"] and e.get("id") == c["id"]) or str(e.get("label", "")).casefold() == c["label"].casefold():
-            return i
-    return None
+def _command_matches(items: list[dict], here: list[dict]) -> list[int | None]:
+    """For each command of the file, the one here that it is: by id, else by name and scope (two commands may
+    share a name: "Logs" for one image, "Logs" for another). Each one here is matched once, and `here` is
+    the list before the import, so a file's own commands never match each other."""
+    found: list[int | None] = [None] * len(items)
+    free = dict(enumerate(here))
+    same_name = lambda c, e: str(e.get("label", "")).casefold() == c["label"].casefold() and e.get("scope") == c["scope"]  # noqa: E731
+    for same in (
+        lambda c, e: bool(c["id"]) and e.get("id") == c["id"],
+        lambda c, e: same_name(c, e) and e.get("command") == c["command"],
+        same_name,
+    ):
+        for n, c in enumerate(items):
+            if found[n] is None and (i := next((i for i, e in free.items() if same(c, e)), None)) is not None:
+                found[n] = i
+                del free[i]
+    return found
 
 
 def _check_commands(data: Any, emap: dict, file: dict) -> dict:
     items = _clean_commands(data)
     existing = _commands()
     conflicts = []
-    for c in items:
-        i = _command_match(c, existing)
+    for c, i in zip(items, _command_matches(items, existing)):
         if i is not None:
             same = existing[i].get("command") == c["command"] and existing[i].get("scope") == c["scope"] and existing[i].get("run") == c["run"]
             if not same:
@@ -759,8 +772,8 @@ def _apply_commands(data: list, emap: dict, chosen: set, secret: dict) -> dict:
     _, max_commands = _command_model()
     res = _result()
     existing = _commands()
-    for c in _clean_commands(data):
-        i = _command_match(c, existing)
+    items = _clean_commands(data)
+    for c, i in zip(items, _command_matches(items, existing)):
         if i is not None:
             if f"commands:{c['id'] or c['label']}" in chosen:
                 existing[i] = {**c, "id": existing[i].get("id") or c["id"] or pysecrets.token_hex(6)}
@@ -794,6 +807,8 @@ def _check_compose(data: Any, emap: dict, file: dict) -> dict:
             if to is None:
                 lost += 1
                 continue
+            if not e.get("optionsFrom"):
+                unset_env_file(e.get("options"))
             items.append({"label": f"{name} ({emap[eid]['toName']})", "lines": _project_lines(e)})
             old = composereg.data.get(to, {}).get(name)
             if old is not None and (not composelabels.same(old, e) or (old.get("options") or {}) != (e.get("options") or {})):
@@ -803,7 +818,7 @@ def _check_compose(data: Any, emap: dict, file: dict) -> dict:
         conflicts.append(
             {"key": "compose:keepRemoved", "label": "Keep projects whose containers are gone", "detail": f"Here: {'on' if composereg.keep_removed else 'off'}; in the file: {'on' if data['keepRemoved'] else 'off'}."}
         )
-    ask = ["Pierside asks you once about each project's file before it uses it."] if items else []
+    ask = ["Pierside asks you once about each project's file, and about its env files, profiles and extra arguments, before it uses them."] if items else []
     return {"count": count, "conflicts": conflicts, "notes": ask + _skipped_engines_note(lost), "items": items}
 
 
@@ -830,12 +845,16 @@ def _apply_compose(data: dict, emap: dict, chosen: set, secret: dict) -> dict:
                 continue
             old = composereg.data.get(to, {}).get(name)
             entry = {"configFiles": list(e.get("configFiles") or []), "workingDir": str(e.get("workingDir") or ""), "envFiles": list(e.get("envFiles") or []), "options": e.get("options") if isinstance(e.get("options"), dict) else {}}
+            if not e.get("optionsFrom"):
+                unset_env_file(entry["options"])  # from an older version
             if old is None:
                 # lastSeen 0: remembered without having been seen here (like Open compose file), so it is offered while it is down
-                composereg.data.setdefault(to, {})[name] = {**entry, "lastSeen": 0}
+                composereg.data.setdefault(to, {})[name] = {**entry, "lastSeen": 0, "optionsFrom": "import"}
                 res["added"] += 1
                 changed = True
             elif f"compose:{to}:{name}" in chosen:
+                if entry["options"] != (old.get("options") or {}):
+                    old["optionsFrom"] = "import"  # apart from `source`: seeing the project run vouches for its file only
                 old.update(entry)
                 old.pop("source", None)  # like a new one: the user is asked before its first use
                 res["replaced"] += 1
@@ -852,7 +871,7 @@ def _apply_compose(data: dict, emap: dict, chosen: set, secret: dict) -> dict:
 def _check_alerts(data: Any, emap: dict, file: dict) -> dict:
     _need(isinstance(data, dict), "the alert settings aren't an object")
     for k in ("background", "serverAlerts", "imageUpdateAlerts"):
-        _need(isinstance(data.get(k, []), list), f"{k} isn't a list")
+        _need(isinstance(data.get(k, []), list) and all(_str(e) for e in data.get(k, [])), f"{k} isn't a list of engines")
     ids = [*data.get("background", []), *data.get("serverAlerts", []), *data.get("imageUpdateAlerts", [])]
     conflicts = []
     if data.get("interval") in INTERVALS and data["interval"] != watch.interval:
@@ -964,6 +983,8 @@ def _check_server(data: Any, emap: dict, file: dict) -> dict:
     _need(isinstance(data, dict) and isinstance(data.get("consent", {}), dict) and isinstance(data.get("rootTerminal", {}), dict), "the server access settings aren't an object")
     here = _server_access(hostfs._load())
     conflicts, lost, count = [], 0, 0
+    items: dict[str, dict] = {}
+    may = {"consent": "Server files may use Docker, which works as root, where SSH is denied", "rootTerminal": "the root terminal is allowed"}
     for kind, label in (("consent", "Server files: use Docker where SSH is denied"), ("rootTerminal", "Root terminal")):
         for eid, v in data.get(kind, {}).items():
             _need(isinstance(v, bool), "a server access entry isn't true or false")
@@ -971,9 +992,14 @@ def _check_server(data: Any, emap: dict, file: dict) -> dict:
             to = _mapped(emap, eid)
             if to is None:
                 lost += 1
-            elif to in here[kind] and here[kind][to] != v:
+                continue
+            item = items.setdefault(to, {"label": emap[eid]["toName"], "lines": [], "warnings": []})
+            item["lines"].append(f"{label}: {'allowed' if v else 'refused'}")
+            if v and here[kind].get(to) is not True:
+                item["warnings"].append(may[kind])
+            if to in here[kind] and here[kind][to] != v:
                 conflicts.append({"key": f"serverAccess:{kind}:{to}", "label": f"{label} ({emap[eid]['toName']})", "detail": f"Here: {'allowed' if here[kind][to] else 'refused'}; in the file: {'allowed' if v else 'refused'}."})
-    return {"count": count, "conflicts": conflicts, "notes": _skipped_engines_note(lost)}
+    return {"count": count, "conflicts": conflicts, "notes": _skipped_engines_note(lost), "items": list(items.values())}
 
 
 def _apply_server(data: dict, emap: dict, chosen: set, secret: dict) -> dict:
@@ -1002,21 +1028,25 @@ def _apply_server(data: dict, emap: dict, chosen: set, secret: dict) -> dict:
 def _check_forwards(data: Any, emap: dict, file: dict) -> dict:
     _need(isinstance(data, list), "the port forwards aren't a list")
     used = {f["hostPort"] for f in forwards.items.values()}
-    notes, lost = [], 0
+    notes, items, lost = [], [], 0
     for f in data:
         _need(
             isinstance(f, dict) and f.get("kind") in ("container", "remote") and isinstance(f.get("hostPort"), int) and isinstance(f.get("targetPort"), int)
             and isinstance(f.get("target"), dict) and _str(f["target"].get("name")),
             "a port forward is damaged",
         )  # fmt: skip
+        to_where = f"port {f['targetPort']} of the container {f['target']['name']}"
         if f["kind"] == "remote":
             _need(isinstance(f.get("remote"), dict) and _str(f["remote"].get("host")) and isinstance(f["remote"].get("port"), int), "a remote port forward is damaged")
+            to_where += f" on {(emap.get(f['remote'].get('engineId')) or {}).get('toName')} ({f['remote']['host']}:{f['remote']['port']} there)" if _str(f["remote"].get("engineId")) else ""
             if _mapped(emap, f["remote"].get("engineId")) is None:
                 lost += 1
                 continue
         if f["hostPort"] in used:
             notes.append(f"localhost:{f['hostPort']} is forwarded here already, so {f['target']['name']}:{f['targetPort']} is skipped.")
-    return {"count": len(data), "conflicts": [], "notes": notes + _skipped_engines_note(lost)}
+            continue
+        items.append({"label": f"localhost:{f['hostPort']}", "lines": [f"Leads to {to_where}"]})
+    return {"count": len(data), "conflicts": [], "notes": notes + _skipped_engines_note(lost), "items": items}
 
 
 async def _apply_forwards(data: list, emap: dict, chosen: set, secret: dict) -> dict:
@@ -1090,6 +1120,18 @@ APPLY = {
 # ---- preview and import -------------------------------------------------------------------------------
 
 
+def _checked(sid: str, file: dict, emap: dict) -> dict:
+    """One section's check. It names what it knows can be wrong; a value of a kind nobody thought of there is
+    the file's fault too, not Pierside's."""
+    try:
+        return CHECKS[sid](file["sections"][sid], emap, file)
+    except TransferError:
+        raise
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError) as e:
+        log.warning("settings file: %s can't be read: %s: %s", sid, type(e).__name__, e)
+        raise TransferError(f"The settings file is damaged: {LABELS[sid]} can't be read.") from None
+
+
 _RAW = ("key", "id", "to")  # sent back to the backend, not read by the user
 
 
@@ -1120,7 +1162,7 @@ def preview(file: Any, password: str | None = None, sections: list[str] | None =
     emap = map_engines(file, with_new="sshEngines" in chosen)
     out = []
     for sid in present:
-        info = CHECKS[sid](file["sections"][sid], emap, file)
+        info = _checked(sid, file, emap)
         out.append({"id": sid, "label": LABELS[sid], "default": DEFAULTS[sid], "items": [], **info})
     local = emap.get(LOCAL_ID)
     notes = []
@@ -1163,7 +1205,7 @@ async def run_import(file: Any, password: str | None, sections: list[str], repla
             raise TransferError("Choose at least one section to import.")
         emap = map_engines(file, with_new="sshEngines" in chosen)
         for sid in chosen:
-            CHECKS[sid](file["sections"][sid], emap, file)
+            _checked(sid, file, emap)
         if "sshEngines" in chosen and not addresses_checked and _to_check(file, emap, secret, proven):
             raise TransferError("Check the addresses and fingerprints of the file's SSH engines first: nothing in the file proves them.")
         keys = set(replace_keys)

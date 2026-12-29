@@ -13,7 +13,7 @@ from fastapi import APIRouter, WebSocket
 from app.routers.images import split_ref
 from app.services import credentials, registry
 from app.services.credentials import helper_key
-from app.services.docker_client import stream_json_lines
+from app.services.docker_client import get_docker, stream_json_lines
 from app.services.engines import LOCAL_ID, engines
 from app.services.notifications import notifications
 from app.ws.common import accept_authorized
@@ -30,9 +30,11 @@ _AUTH_ERROR = credentials.AUTH_ERROR
 LOGIN_WAIT_S = 20  # how long a pull waits for the user's / server's docker login
 
 
-async def _pull_once(ref: str, send, docker, auth: str | None) -> str:
+async def _pull_once(ref: str, send, docker, auth: str | None, platform: str | None = None) -> str:
     repo, tag = split_ref(ref)
     params = {"fromImage": ref} if tag == "<digest>" else {"fromImage": repo, "tag": tag}
+    if platform:
+        params["platform"] = platform
     layers: dict[str, dict] = {}
     status = ""
     last_sent = 0.0
@@ -80,9 +82,10 @@ def login_hint(engine_id: str, server: str) -> str:
     return ""
 
 
-async def pull_with_progress(ref: str, send, docker=None, engine_id: str | None = None) -> str:
+async def pull_with_progress(ref: str, send, docker=None, engine_id: str | None = None, platform: str | None = None) -> str:
     """Pull on the active engine (or `docker`, the engine `engine_id`), sending {"type": "progress",
-    "status", "layers"} messages (throttled); returns the last status. Raises PullError.
+    "status", "layers"} messages (throttled); returns the last status. Raises PullError. `platform`: only when it
+    isn't the engine's own (recreate.platform_of).
 
     With the engine's docker login (services/credentials.py) when one is known; when the registry
     wants one, asks for it (LOGIN_WAIT_S) and tries once more."""
@@ -91,7 +94,7 @@ async def pull_with_progress(ref: str, send, docker=None, engine_id: str | None 
     server = credentials.server_of(parsed) if parsed else None
     cred = credentials.cached(engine_id, server) if server else None
     try:
-        return await _pull_once(ref, send, docker, cred.engine_auth(helper_key(server)) if cred and server else None)
+        return await _pull_once(ref, send, docker, cred.engine_auth(helper_key(server)) if cred and server else None, platform)
     except PullError as e:
         if not server or not _AUTH_ERROR.search(str(e)):
             raise
@@ -104,11 +107,25 @@ async def pull_with_progress(ref: str, send, docker=None, engine_id: str | None 
         if fresh is None:
             raise PullError(str(e) + login_hint(engine_id, server)) from None
     try:
-        return await _pull_once(ref, send, docker, fresh.engine_auth(helper_key(server)))
+        return await _pull_once(ref, send, docker, fresh.engine_auth(helper_key(server)), platform)
     except PullError as e:
         if _AUTH_ERROR.search(str(e)):
             credentials.refused(engine_id, server, fresh)
             raise PullError(f"{e} (your docker login for {server} was refused)") from None
+        raise
+
+
+async def pull_here(ref: str, send) -> str:
+    """pull_with_progress on the engine that is active now. Another window can switch meanwhile, which closes this
+    engine's client: the pull ends then, and its second try with a login never goes to the other engine."""
+    engine_id, docker = engines.active_id, get_docker()
+    try:
+        return await pull_with_progress(ref, send, docker, engine_id)
+    except Exception:
+        if engines.active_id != engine_id:
+            raise PullError("Pierside was switched to another engine meanwhile, which ended this pull") from None
+        if get_docker() is not docker:
+            raise PullError("Pierside connected to this engine anew meanwhile, which ended this pull") from None
         raise
 
 
@@ -135,7 +152,7 @@ async def ws_pull(ws: WebSocket):
 
     async def pull():
         try:
-            status = await pull_with_progress(ref, ws.send_json, engine_id=engine_id)
+            status = await pull_here(ref, ws.send_json)
         except PullError as e:
             _record(ref, engine_id, str(e))
             await ws.send_json({"type": "error", "message": str(e)})

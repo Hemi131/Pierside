@@ -8,7 +8,7 @@ import { api } from "../api/ddclient";
 import { wsUrl } from "../api/ws";
 import { host } from "../host";
 import type { Container, ContainerStats, EngineEvent, EngineStatus, StatsTotals, WsMessage } from "../api/types";
-import { isSwitching, type EngineList } from "../views/engines/engineApi";
+import { isSwitching, onSwitching, type EngineList } from "../views/engines/engineApi";
 import { seenEngine, setMoved } from "../api/pageEngine";
 
 type Listener = (e: EngineEvent) => void;
@@ -29,11 +29,18 @@ const POLL_MS = 3000;
 
 /** Whether the backend is on another engine than the page shows. Then its lists aren't this page's: what the
  *  page shows stays, until it starts over (components/EngineMoved.tsx). */
+let lastSeen: EngineStatus["engine"];
 function elsewhere(meta: EngineStatus["engine"]): boolean {
+  lastSeen = meta ?? lastSeen;
   const other = seenEngine(meta?.id);
   if (!isSwitching()) setMoved(other && meta ? { id: meta.id, name: meta.name } : null);
   return other;
 }
+
+// This window's own switch failed: whether another window switched meanwhile counts now.
+onSwitching(() => {
+  if (!isSwitching() && lastSeen) elsewhere(lastSeen);
+});
 
 export function EngineProvider({ children }: { children: ReactNode }) {
   const [engine, setEngine] = useState<EngineStatus | null>(null);
@@ -50,16 +57,18 @@ export function EngineProvider({ children }: { children: ReactNode }) {
     let retryTimer: number | undefined;
     let pollTimer: number | undefined;
 
+    let polling = 0; // counts the times of polling: an answer from before the socket opened is older than what came through it
     const poll = async () => {
+      const mine = polling;
       try {
         // Engine meta too, so the engine's colour frame shows even without the WebSocket.
         const [list, engines] = await Promise.all([api.get<Container[]>("/containers?all=true"), api.get<EngineList>("/engines")]);
-        if (!disposed && !elsewhere(engines.active)) {
+        if (!disposed && mine === polling && !elsewhere(engines.active)) {
           setContainers(list);
           setEngine((e) => ({ ...(e?.ok ? e : { ok: true }), engine: engines.active }));
         }
       } catch (e) {
-        if (!disposed) setEngine({ ok: false, error: (e as Error).message });
+        if (!disposed && mine === polling) setEngine({ ok: false, error: (e as Error).message });
       }
     };
     const startPolling = () => {
@@ -69,6 +78,7 @@ export function EngineProvider({ children }: { children: ReactNode }) {
       pollTimer = window.setInterval(poll, POLL_MS);
     };
     const stopPolling = () => {
+      polling++;
       if (pollTimer !== undefined) window.clearInterval(pollTimer);
       pollTimer = undefined;
     };

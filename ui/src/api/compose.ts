@@ -6,11 +6,12 @@
  * Every command runs detached (`up -d`): the output is shown while it runs, the logs afterwards.
  */
 import { api } from "./ddclient";
-import { CANCELLED, pollJob, runDockerCli, type OutputLine, type Run } from "./cli";
+import { CANCELLED, LOST, pollJob, runDockerCli, type OutputLine, type Run } from "./cli";
 import { host } from "../host";
 import { hostInfo } from "../hooks/useHostInfo";
 import { commandFor, resolveIn, type Shell, splitArgs } from "./cliArgs";
-import { type ComposeLocation, type DownOptions, downArgs, envFilesOf, projectArgs, type UpOptions, upArgs } from "./composeArgs";
+import { type ComposeLocation, type DownOptions, downArgs, envFilesOf, projectArgs, pullSteps, pullText, type UpOptions, upArgs } from "./composeArgs";
+import { explainComposeError, keptVolumes } from "./composeErrors";
 
 export interface ComposeOptions {
   up?: UpOptions;
@@ -29,6 +30,8 @@ export interface ComposeProject extends ComposeLocation {
   needsConfirm?: boolean;
   /** Some of its files are on another computer (a web or git address, a network share). */
   remote?: boolean;
+  /** Its location is known to be the user's; only the remembered options are in question. */
+  optionsOnly?: boolean;
   confirm?: { items: { label: string; value: string }[]; hidden: boolean } | null;
 }
 export interface ComposeProjects {
@@ -38,9 +41,10 @@ export interface ComposeProjects {
   keepRemoved?: boolean;
 }
 
-export { CANCELLED, type OutputLine, type Run };
+export { CANCELLED, LOST, type OutputLine, type Run };
 export { resolveIn, splitArgs };
-export { downArgs, envFilesOf, projectArgs, upArgs, type DownOptions, type UpOptions };
+export { downArgs, envFilesOf, projectArgs, pullSteps, pullText, upArgs, type DownOptions, type UpOptions };
+export { explainComposeError, keptVolumes };
 
 /** For display and copying: `docker compose …` with arguments quoted where needed. */
 export function commandLine(args: string[], shell: Shell = "sh"): string {
@@ -61,6 +65,28 @@ export function runCompose(engine: "local" | "ssh", args: string[], cwd: string,
   return runDockerCli(["compose", ...args], onLine);
 }
 
+/** Several commands in turn, the next only after one that went well: one run for the dialog. */
+export function runComposeSteps(engine: "local" | "ssh", steps: string[][], cwd: string, onLine: (l: OutputLine) => void): Run {
+  let now: Run | null = null;
+  let stopped = false;
+  const done = (async () => {
+    for (const args of steps) {
+      if (stopped) return CANCELLED;
+      now = runCompose(engine, args, cwd, onLine);
+      const code = await now.done;
+      if (code !== 0) return code;
+    }
+    return 0;
+  })();
+  return {
+    done,
+    cancel: () => {
+      stopped = true;
+      now?.cancel();
+    },
+  };
+}
+
 /** Run to completion and collect stdout (e.g. `config --services`). Rejects with stderr on failure. */
 export async function composeOutput(engine: "local" | "ssh", args: string[], cwd: string): Promise<string[]> {
   const out: string[] = [];
@@ -74,47 +100,14 @@ export function saveOptions(name: string, options: ComposeOptions) {
   return api.put(`/compose/projects/${encodeURIComponent(name)}`, { options });
 }
 
-/** The user says the location they were shown is theirs. Fails (409) when it is another one by now. */
+/** The user says the location and options they were shown are theirs. Fails (409) when they are others by now. */
 export async function confirmProject(p: ComposeProject): Promise<ComposeProject> {
-  const { configFiles, workingDir, envFiles } = p;
-  return { ...p, ...(await api.post<Partial<ComposeProject>>(`/compose/projects/${encodeURIComponent(p.name)}/confirm`, { configFiles, workingDir, envFiles })) };
+  const { configFiles, workingDir, envFiles, options } = p;
+  return { ...p, ...(await api.post<Partial<ComposeProject>>(`/compose/projects/${encodeURIComponent(p.name)}/confirm`, { configFiles, workingDir, envFiles, options })) };
 }
 
 export function setKeepRemoved(keepRemoved: boolean) {
   return api.put("/compose/settings", { keepRemoved });
-}
-
-/**
- * A plain-language explanation for common `docker compose` failures, from the command's output.
- * `where` names the machine ("this computer" / the SSH engine).
- */
-export function explainComposeError(output: string[], p: ComposeProject | null, where: string): string | null {
-  const text = output.join("\n");
-  // Without the plugin, the docker CLI parses `compose --ansi never …` as its own flags ("unknown flag:
-  // --ansi" + docker's top-level usage), or says 'compose' is not a docker command.
-  if (/'compose' is not a docker command|docker: unknown command: docker compose|unknown flag: --ansi|Usage:\s+docker \[OPTIONS\] COMMAND/i.test(text)) {
-    return `Docker Compose (v2) isn't installed on ${where}. Install the Compose plugin (e.g. the docker-compose-plugin package), then try again.`;
-  }
-  if (/(^|\s)docker: (command )?not found|docker: No such file or directory|'docker' is not recognized/i.test(text)) {
-    return `The docker CLI isn't available on ${where}${where === "this computer" ? "" : " for non-interactive SSH sessions (check PATH, e.g. /usr/local/bin or /snap/bin)"}.`;
-  }
-  if (/permission denied.*docker(\.sock)?|Got permission denied while trying to connect/i.test(text)) {
-    return `The user can't access the Docker socket on ${where}. Add it to the docker group (or use rootless Docker).`;
-  }
-  if (/Cannot connect to the Docker daemon|error during connect/i.test(text)) {
-    return `The Docker engine on ${where} isn't reachable.`;
-  }
-  if (/can't cd to|cd: .*(No such file|can't)|chdir .*no such file|The directory name is invalid/i.test(text) && p) {
-    return `The project folder ${p.workingDir} doesn't exist on ${where} any more.`;
-  }
-  const env = /couldn't find env file: (.+)/i.exec(text);
-  if (env) {
-    return `The project was started with the env file ${env[1].trim()}, which isn't there any more. Nothing was changed. Put it back, or change Env files under the options.`;
-  }
-  if (/no such file or directory|cannot find the (file|path)|The system cannot find|no configuration file provided/i.test(text) && p) {
-    return `The compose file isn't where it was (${p.configFiles.join(", ")}). If the project moved, use Open compose file to point Pierside at it, or Forget the project.`;
-  }
-  return null;
 }
 
 /** Local runs need paths of this computer: a project started from WSL/Linux records /home/... paths. */

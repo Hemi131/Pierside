@@ -29,6 +29,20 @@ export interface BuildRecipe {
   set?: string[];
 }
 
+/** A recipe from the stored settings, which can come from an imported file: only what has the right shape. */
+export function cleanRecipe(x: unknown): BuildRecipe {
+  const r = (x && typeof x === "object" && !Array.isArray(x) ? x : {}) as Record<string, unknown>;
+  const out: BuildRecipe = { folder: typeof r.folder === "string" ? r.folder : "" };
+  for (const k of ["dockerfile", "target", "extra"] as const) if (typeof r[k] === "string") out[k] = r[k] as string;
+  for (const k of ["noCache", "pull"] as const) if (typeof r[k] === "boolean") out[k] = r[k] as boolean;
+  for (const k of ["tags", "platforms", "bakeFiles", "bakeTargets", "set"] as const) {
+    const v = r[k];
+    if (Array.isArray(v)) out[k] = v.filter((s): s is string => typeof s === "string");
+  }
+  if (Array.isArray(r.buildArgs)) out.buildArgs = r.buildArgs.filter((a) => a && typeof a.name === "string" && typeof a.value === "string");
+  return out;
+}
+
 /** A run Pierside kept (backend services/builds.py). */
 export interface StoredRun {
   id: string;
@@ -39,7 +53,7 @@ export interface StoredRun {
   startedAt: number; // s
   duration: number; // s
   code: number;
-  state: "done" | "cancelled";
+  state: "done" | "cancelled" | "lost";
   refs: BuildRef[];
   images: string[];
   lines: number;
@@ -101,7 +115,7 @@ export function cliLine(args: string[], shell: Shell = "sh", cwd = ""): string {
 
 // ---- the list ---------------------------------------------------------------------------------------------
 
-export type LiveState = "running" | "done" | "failed" | "stopped";
+export type LiveState = "running" | "done" | "failed" | "stopped" | "lost";
 
 /** What the list needs of a build running (or run) in this window (api/builds.ts LiveBuild). */
 export interface LiveLike {
@@ -132,7 +146,13 @@ export interface BuildRow<L extends LiveLike = LiveLike> {
   records: HistoryRecord[];
 }
 
-const LIVE_STATUS: Record<LiveState, RecordStatus> = { running: "running", done: "completed", failed: "failed", stopped: "canceled" };
+const LIVE_STATUS: Record<LiveState, RecordStatus> = { running: "running", done: "completed", failed: "failed", stopped: "canceled", lost: "lost" };
+
+/** A run whose connection was lost: BuildKit's own record of it knows more, once it is there. */
+const known = (s: RecordStatus, records: HistoryRecord[]): RecordStatus => {
+  if (s !== "lost" || !records.length) return s;
+  return records.find((r) => r.status !== "completed")?.status ?? "completed";
+};
 
 function sumSteps(records: HistoryRecord[]) {
   if (!records.length) return null;
@@ -172,7 +192,7 @@ export function mergeRows<L extends LiveLike>(runs: StoredRun[], lives: L[], rec
       id: b.id,
       name: b.name,
       kind: b.kind,
-      status: LIVE_STATUS[b.state],
+      status: known(LIVE_STATUS[b.state], recs),
       createdAt: b.startedAt,
       durationMs: (b.endedAt ?? now) - b.startedAt,
       steps: sumSteps(recs) ?? (c.total ? { total: c.total, completed: c.finished, cached: c.cached } : null),
@@ -189,7 +209,7 @@ export function mergeRows<L extends LiveLike>(runs: StoredRun[], lives: L[], rec
       id: run.id,
       name: run.name,
       kind: run.kind,
-      status: run.state === "cancelled" ? "canceled" : run.code === 0 ? "completed" : "failed",
+      status: known(run.state === "lost" ? "lost" : run.state === "cancelled" ? "canceled" : run.code === 0 ? "completed" : "failed", recs),
       createdAt: run.startedAt * 1000,
       durationMs: run.duration * 1000,
       steps: sumSteps(recs),

@@ -3,6 +3,7 @@
 server -> {"type": "lines", "lines": [{t, k, s, m}, ...]}
           {"type": "status", "state": "streaming" | "stopped" | "removed"}
           {"type": "dropped", "count": n}      client too slow; oldest pending lines dropped
+          {"type": "unreadable", "services": [{svc, message}]}   merged logs: whose logs the engine refuses, and why (all of them, [] = none)
           {"type": "error", "message": str}
 """
 
@@ -11,10 +12,12 @@ import json
 import logging
 import time
 from collections import deque
+from collections.abc import Callable
 
 import aiodocker
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from app.services import hostenv
 from app.services.containers import SERVICE_LABEL, project_containers
 from app.services.docker_client import query_json
 from app.services.logs import LogLine, follow_container_logs, raw_log_lines, transient
@@ -76,12 +79,15 @@ class BatchedSender:
                 await self.ws.send_json({"type": "lines", "lines": self._next()})
 
 
-async def run_until_disconnect(ws: WebSocket, *coros) -> None:
-    """Run producer coroutines until they finish or the client disconnects, then cancel all."""
+async def run_until_disconnect(ws: WebSocket, *coros, on_message: Callable[[str], None] | None = None) -> None:
+    """Run producer coroutines until they finish or the client disconnects, then cancel all.
+    What the client sends meanwhile goes to `on_message`, if any."""
 
     async def drain():
         while True:
-            await ws.receive_text()
+            text = await ws.receive_text()
+            if on_message:
+                on_message(text)
 
     tasks = [asyncio.create_task(c) for c in coros] + [asyncio.create_task(drain())]
     try:
@@ -127,6 +133,7 @@ async def ws_container_logs(ws: WebSocket, cid: str):
 REORDER_HOLD_S = 0.3  # lines are held this long so streams that arrive slightly late sort correctly
 INITIAL_HOLD_S = 2.0  # at the start, the tails of all streams are held this long and sorted together
 PROJECT_POLL_S = 2.0
+UNREADABLE_RETRY_S = 60.0  # logs the engine refuses (--log-driver none) are asked for again after this, or when the container's state changes
 
 
 async def _look(ask):
@@ -183,7 +190,7 @@ def _service_labels(containers: list[dict]) -> dict[str, str]:
     """container id -> display name: service, or service-N when a service has several replicas."""
     by_service: dict[str, list[dict]] = {}
     for c in containers:
-        svc = (c.get("Labels") or {}).get(SERVICE_LABEL) or (c.get("Names") or ["/?"])[0].lstrip("/")
+        svc = (c.get("Labels") or {}).get(SERVICE_LABEL) or hostenv.own_name(c) or "?"
         by_service.setdefault(svc, []).append(c)
     out = {}
     for svc, cs in by_service.items():
@@ -202,33 +209,45 @@ async def ws_project_logs(ws: WebSocket, name: str):
     sender = BatchedSender(ws)
     reorder = ReorderBuffer(sender)
     followers: dict[str, asyncio.Task] = {}
+    unreadable: dict[str, tuple[str, str, float]] = {}  # container: why, its state then, when to ask again
 
-    async def follow(cid: str, label_of: dict[str, str]):
+    async def follow(cid: str, label_of: dict[str, str], state: str):
         try:
             async for batch in follow_container_logs(cid, tail=tail):
+                unreadable.pop(cid, None)
                 svc = label_of.get(cid, cid[:12])
                 for line in batch:
                     line["svc"] = svc  # type: ignore[typeddict-unknown-key]
                 reorder.add(batch)
-        except aiodocker.DockerError:
-            pass  # container removed
+        except aiodocker.DockerError as e:  # not a removed container: follow_container_logs just ends then
+            reason = e.message if isinstance(e.message, str) else str(e.message)
+            unreadable[cid] = (reason, state, time.monotonic() + UNREADABLE_RETRY_S)
         finally:
             followers.pop(cid, None)
 
     async def watch_project():
         labels: dict[str, str] = {}
         sent: list[str] | None = None
+        told: list[dict] = []
         while True:
             containers = await _look(lambda: project_containers(name))
             labels.clear()
             labels.update(_service_labels(containers))
             for c in containers:
-                if c["Id"] not in followers:
-                    followers[c["Id"]] = asyncio.create_task(follow(c["Id"], labels))
+                cid, state = c["Id"], c.get("State") or ""
+                why = unreadable.get(cid)
+                if cid not in followers and (not why or state != why[1] or time.monotonic() > why[2]):
+                    followers[cid] = asyncio.create_task(follow(cid, labels, state))
+            for cid in unreadable.keys() - labels.keys():
+                del unreadable[cid]
             services = sorted(set(labels.values()))
             if services != sent:
                 sent = services
                 await ws.send_json({"type": "services", "services": services})
+            now = sorted(({"svc": labels[cid], "message": why[0]} for cid, why in unreadable.items()), key=lambda u: u["svc"])
+            if now != told:
+                told = now
+                await ws.send_json({"type": "unreadable", "services": now})
             await asyncio.sleep(PROJECT_POLL_S)
 
     try:

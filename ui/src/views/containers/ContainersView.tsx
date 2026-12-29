@@ -261,7 +261,7 @@ export function ContainersView() {
               variant="contained"
               color="error"
               startIcon={<DeleteOutlineIcon />}
-              onClick={() => void deleteContainers(selectedContainers).then(() => setSelected(new Set()))}
+              onClick={() => void deleteContainers(selectedContainers).then((ok) => ok && setSelected(new Set()))}
             >
               Delete
             </Button>
